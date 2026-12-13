@@ -20,6 +20,7 @@ install -m 755 portchime-macos-arm64 "$HOME/.local/bin/portchime"
 {{ changelog }}
 '''
 git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
 changelog_path = "CHANGELOG.md"
 dependencies_update = false
 pr_name = "chore(release): publish Portchime {{ version }}"
