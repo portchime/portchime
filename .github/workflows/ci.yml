@@ -100,7 +100,7 @@ jobs:
         if: matrix.features != 'default'
         run: cargo package --frozen -p portchime --features '${{ matrix.features }}'
 
-      - name: Verify the crate contents and test the CLI archive offline
+      - name: Verify crate contents, license notices, and the standalone CLI offline
         if: matrix.features == 'default'
         run: bash ci/package.sh "$CLI_TARGET"
 

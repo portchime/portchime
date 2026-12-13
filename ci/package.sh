@@ -5,6 +5,7 @@ work=$(mktemp -d /tmp/portchime-package.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 export CARGO_NET_OFFLINE=true
 dist="$PWD/target/dist"
+licenses="$PWD/ci/licenses.py"
 
 package=(cargo package --locked -p portchime --target-dir "$work/target")
 if [[ -z ${CI:-} ]]; then
@@ -26,7 +27,9 @@ $name/Cargo.lock
 $name/Cargo.toml
 $name/Cargo.toml.orig
 $name/LICENSE
+$name/MUSL-COPYRIGHT
 $name/README.md
+$name/THIRD-PARTY.txt
 $name/src/config.rs
 $name/src/host/identity.rs
 $name/src/host/mod.rs
@@ -46,6 +49,9 @@ cp rust-toolchain.toml "$work/"
 cd "$work"
 mkdir source
 tar -xzf "$crate" -C source --strip-components=1
+# Check the lockfile in the published crate, which Cargo resolves separately.
+(cd source && python3 "$licenses") > notices
+diff -u source/THIRD-PARTY.txt notices
 install=(cargo install --locked --path source --root "$work/install" --target-dir "$work/build")
 target=${1:-}
 if [[ -n $target ]]; then
@@ -55,18 +61,21 @@ fi
 "${install[@]}"
 executable="$work/install/bin/portchime"
 
-if [[ -n $target ]]; then
-    bundle="$name-$target"
-    mkdir -p "stage/$bundle" unpacked
-    cp "$executable" source/README.md source/LICENSE "stage/$bundle/"
-    COPYFILE_DISABLE=1 tar -czf "$bundle.tar.gz" -C stage "$bundle"
-    tar -xzf "$bundle.tar.gz" -C unpacked
-    executable="$work/unpacked/$bundle/portchime"
+case "$target" in
+    aarch64-apple-darwin) asset=portchime-macos-arm64 ;;
+    x86_64-unknown-linux-musl) asset=portchime-linux-x86_64 ;;
+    *) asset= ;;
+esac
+if [[ -n $asset ]]; then
+    mv "$executable" "$work/$asset"
+    executable="$work/$asset"
 fi
 
 # An optional runner allows testing a cross-compiled binary locally.
 cli=("$@" "$executable")
 "${cli[@]}" --version | diff -u - <(echo "portchime ${name#portchime-}")
+"${cli[@]}" --licenses > LICENSES.txt
+test -s LICENSES.txt
 "${cli[@]}" init
 test -f portchime.yaml
 "${cli[@]}" config check
@@ -97,7 +106,7 @@ for action in check show; do
     fi
 done
 
-if [[ -n $target ]]; then
+if [[ -n $asset ]]; then
     mkdir -p "$dist"
-    mv "$bundle.tar.gz" "$dist/"
+    mv "$executable" LICENSES.txt "$dist/"
 fi

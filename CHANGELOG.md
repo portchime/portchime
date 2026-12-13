@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- GitHub Releases now provides standalone executables. Scripts that download and extract a versioned `.tar.gz` archive must download `portchime-macos-arm64` or `portchime-linux-x86_64`, verify the executable, and install it as `portchime` with execute permission. The license and third-party notices are available in `LICENSES.txt` and through `portchime --licenses`.
+
 ## [0.1.0-alpha.4](https://github.com/portchime/portchime/compare/v0.1.0-alpha.3...v0.1.0-alpha.4) - 2026-12-13
 
 ### Added

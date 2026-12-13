@@ -22,6 +22,21 @@ fn version_does_not_require_configuration() {
 }
 
 #[test]
+fn licenses_are_available_offline_without_a_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["--licenses"]);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(include_str!("../LICENSE")));
+    assert!(text.contains(include_str!("../MUSL-COPYRIGHT")));
+    assert!(text.contains("Copyright © WHATWG"));
+    assert!(text.contains("granit-parser modification notice"));
+    assert!(!text.contains("iroh v"));
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn init_creates_a_valid_file_and_preserves_user_edits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("portchime.yaml");

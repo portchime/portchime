@@ -8,33 +8,32 @@ Note that this alpha release is limited to creating, validating, and displaying 
 
 ### Precompiled CLI
 
-1. Open [GitHub Releases](https://github.com/portchime/portchime/releases) and download `SHA256SUMS` and the archive for the target platform into an empty directory. Note that releases through `0.1.0-alpha.2` require a source installation.
+1. Open [GitHub Releases](https://github.com/portchime/portchime/releases) and download `SHA256SUMS` and the executable for the target platform into an empty directory. Select both files from the same release because each version uses the same filenames.
 
-   | Platform | Archive |
+   | Platform | Executable |
    | --- | --- |
-   | Linux x86-64 | `portchime-<version>-x86_64-unknown-linux-musl.tar.gz` |
-   | macOS on Apple silicon | `portchime-<version>-aarch64-apple-darwin.tar.gz` |
+   | Linux x86-64 | `portchime-linux-x86_64` |
+   | macOS on Apple silicon | `portchime-macos-arm64` |
 
-2. From the download directory, compare the SHA-256 checksum with the entry for the archive in `SHA256SUMS`. Use the [GitHub CLI](https://cli.github.com/) to verify that the Portchime release workflow built the archive from `main`. Stop if either check fails.
+2. From the download directory, verify the checksum and use the [GitHub CLI](https://cli.github.com/) to confirm that the Portchime release workflow built the executable from `main`. On Linux, set `binary=portchime-linux-x86_64` in the first line. Stop if either check fails.
 
    ```sh
-   shasum -a 256 portchime-*.tar.gz
-   cat SHA256SUMS
-   gh attestation verify portchime-*.tar.gz --repo portchime/portchime \
+   binary=portchime-macos-arm64
+   grep "  $binary$" SHA256SUMS | shasum -a 256 -c -
+   gh attestation verify "$binary" --repo portchime/portchime \
      --signer-workflow portchime/portchime/.github/workflows/release.yml \
      --source-ref refs/heads/main
    ```
 
-3. Extract the verified archive and install the executable for the current user so that administrator access is unnecessary. Add `$HOME/.local/bin` to `PATH` if needed.
+3. Install the verified executable as `portchime` for the current user. The `-m 755` option sets execute permission because the download may omit it. Add `$HOME/.local/bin` to `PATH` if needed.
 
    ```sh
-   tar -xzf portchime-*.tar.gz
    mkdir -p "$HOME/.local/bin"
-   install -m 755 portchime-*/portchime "$HOME/.local/bin/portchime"
+   install -m 755 "$binary" "$HOME/.local/bin/portchime"
    "$HOME/.local/bin/portchime" --version
    ```
 
-The release workflow signs the macOS CLI with a Developer ID Application certificate and submits the executable to Apple for notarization. Note that the `0.1.0-alpha.3` GitHub download predates this step. If macOS prevents that version from running, use the source installation below.
+The release workflow signs the macOS CLI with a Developer ID Application certificate and submits the executable to Apple for notarization. Note that [0.1.0-alpha.3](https://github.com/portchime/portchime/blob/v0.1.0-alpha.3/README.md#precompiled-cli) and [0.1.0-alpha.4](https://github.com/portchime/portchime/blob/v0.1.0-alpha.4/README.md#precompiled-cli) use archives. Signing and notarization started with `0.1.0-alpha.4`. Versions through `0.1.0-alpha.2` require a source installation.
 
 ### From Source
 
@@ -80,4 +79,4 @@ See the [contribution guide](https://github.com/portchime/portchime/blob/main/CO
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+Portchime is licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0). Run `portchime --licenses` to read the license and third-party notices offline. The same text is available as `LICENSES.txt` on the release page.

@@ -4,8 +4,8 @@ umask 077
 
 : "${MACOS_P12_BASE64:?}" "${MACOS_P12_PASSWORD:?}" "${NOTARY_KEY_BASE64:?}"
 : "${NOTARY_KEY_ID:?}" "${NOTARY_ISSUER_ID:?}" "${RUNNER_TEMP:?}" "${TAG:?}"
-bundle="portchime-${TAG#v}-aarch64-apple-darwin"
-archive="$RUNNER_TEMP/unsigned/$bundle.tar.gz"
+asset=portchime-macos-arm64
+submission_zip="portchime-${TAG#v}-macos-arm64.zip"
 work=$(mktemp -d "$RUNNER_TEMP/sign.XXXXXXXX")
 keychain="$work/signing.keychain-db"
 search_list=()
@@ -27,16 +27,10 @@ cleanup() {
 trap cleanup EXIT
 cd "$work"
 
-# Copy only the three release files. Never unpack archive paths into the keychain directory.
-stage="$work/$bundle"
-mkdir "$stage"
-for file in portchime README.md LICENSE; do
-    tar -xOzf "$archive" "$bundle/$file" > "$stage/$file"
-    test -s "$stage/$file"
-done
-binary="$stage/portchime"
-chmod 755 "$stage" "$binary"
-chmod 644 "$stage/README.md" "$stage/LICENSE"
+# GitHub Actions restores downloaded artifacts without the executable bit.
+binary="$work/$asset"
+install -m 755 "$RUNNER_TEMP/unsigned/$asset" "$binary"
+test -s "$binary"
 
 printf '%s' "$MACOS_P12_BASE64" | base64 --decode > signing.p12
 printf '%s' "$NOTARY_KEY_BASE64" | base64 --decode > AuthKey.p8
@@ -67,11 +61,11 @@ cdhash=$(codesign -d --verbose=4 "$binary" 2>&1 | sed -n 's/^CDHash=//p')
 [[ $cdhash =~ ^[[:xdigit:]]{40}$ ]]
 
 # Apple accepts ZIP submissions and publishes tickets for standalone executables online.
-zip -q -X -j "$bundle.zip" "$binary"
+zip -q -X -j "$submission_zip" "$binary"
 notary() {
     xcrun notarytool "$@" --key "$work/AuthKey.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID"
 }
-submission=$(notary submit "$bundle.zip" --output-format json |
+submission=$(notary submit "$submission_zip" --output-format json |
     jq -er '.id | select(type == "string" and length > 0)')
 echo "Apple notarization submission $submission"
 if ! notary wait "$submission" --timeout 45m --output-format json; then
@@ -80,7 +74,7 @@ if ! notary wait "$submission" --timeout 45m --output-format json; then
 fi
 notary log "$submission" > report.json
 jq '{status, statusSummary, issues}' report.json
-digest=$(shasum -a 256 "$bundle.zip" | awk '{print $1}')
+digest=$(shasum -a 256 "$submission_zip" | awk '{print $1}')
 jq -e --arg id "$submission" --arg sha "$digest" --arg hash "$cdhash" '
     .status == "Accepted" and .jobId == $id and .sha256 == $sha and
     any(.ticketContents[]; .arch == "arm64" and .cdhash == $hash)
@@ -90,4 +84,4 @@ jq -e --arg id "$submission" --arg sha "$digest" --arg hash "$cdhash" '
 }
 
 mkdir "$RUNNER_TEMP/signed"
-COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/signed/$bundle.tar.gz" "$bundle"
+mv "$binary" "$RUNNER_TEMP/signed/$asset"

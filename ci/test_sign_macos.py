@@ -1,14 +1,13 @@
-"""Exercise the release archive and Apple approval checks without signing credentials."""
+"""Exercise the standalone executable and Apple approval checks without signing credentials."""
 
 import os
 import subprocess
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("sign-macos.sh")
-BUNDLE = "portchime-1.2.3-aarch64-apple-darwin"
+ASSET = "portchime-macos-arm64"
 
 
 class MacSigning(unittest.TestCase):
@@ -21,12 +20,9 @@ class MacSigning(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         unsigned = self.root / "unsigned"
         unsigned.mkdir()
-        self.archive = unsigned / f"{BUNDLE}.tar.gz"
-        with tarfile.open(self.archive, "w:gz") as archive:
-            for name in ("README.md", "LICENSE", "portchime"):
-                path = unsigned / name
-                path.write_text(name)
-                archive.add(path, arcname=f"{BUNDLE}/{name}")
+        self.binary = unsigned / ASSET
+        self.binary.write_bytes(b"portchime")
+        self.binary.chmod(0o644)
         self.command("security", """
 case $1 in
     list-keychains)
@@ -55,7 +51,8 @@ esac
         self.command("xcrun", """
 case $2 in
     submit)
-        test "$(unzip -p "$3" portchime)" = portchime-signed
+        test "$(unzip -Z1 "$3")" = portchime-macos-arm64
+        test "$(unzip -p "$3" portchime-macos-arm64)" = portchime-signed
         echo '{"id":"submission"}'
         ;;
     wait) test "$RESULT" != timeout ;;
@@ -87,22 +84,16 @@ esac
             self.assertEqual((self.root / "search-list").read_text().strip(), "/test/Original Keychain")
         return process
 
-    def test_only_signed_cli_and_original_documents_are_packaged(self):
+    def test_only_the_notarized_executable_is_published(self):
         process = self.sign("accept")
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
-        with tarfile.open(self.root / "signed" / self.archive.name) as archive:
-            files = {
-                item.name: archive.extractfile(item).read()
-                for item in archive if item.isfile()
-            }
-            self.assertEqual(files, {
-                f"{BUNDLE}/portchime": b"portchime-signed",
-                f"{BUNDLE}/LICENSE": b"LICENSE",
-                f"{BUNDLE}/README.md": b"README.md",
-            })
-            self.assertTrue(archive.getmember(f"{BUNDLE}/portchime").mode & 0o111)
+        signed = self.root / "signed" / ASSET
+        self.assertEqual(list(signed.parent.iterdir()), [signed])
+        self.assertEqual(signed.read_bytes(), b"portchime-signed")
+        self.assertTrue(os.access(signed, os.X_OK))
+        self.assertEqual(self.binary.read_bytes(), b"portchime")
 
-    def test_no_archive_without_matching_approval(self):
+    def test_no_executable_without_matching_approval(self):
         for failure in ("missing", "signing", "timeout", "reject", "archive", "ticket"):
             with self.subTest(failure=failure):
                 self.assertNotEqual(self.sign(failure).returncode, 0)

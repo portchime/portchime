@@ -12,7 +12,7 @@ services:
 "#;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(bin_name = "portchime", version, about)]
 struct Cli {
     /// Path to the YAML service configuration file
     #[arg(
@@ -35,6 +35,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the licenses and notices for the precompiled CLI
+    #[command(long_flag = "licenses")]
+    Licenses,
     /// Create a sample configuration if the file does not already exist
     Init,
     /// Validate or display the local service configuration
@@ -100,6 +103,20 @@ fn report_host(state: &str, services: usize) {
 fn run(cli: Cli) -> Result<(), String> {
     let path = cli.config.display();
     match cli.command {
+        Command::Licenses => {
+            let notices = concat!(
+                include_str!("../THIRD-PARTY.txt"),
+                "\nmusl (Linux only)\n\n",
+                include_str!("../MUSL-COPYRIGHT"),
+                "\n",
+                include_str!("../LICENSE"),
+            );
+            if let Err(err) = io::stdout().lock().write_all(notices.as_bytes())
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(format!("could not write licenses: {err}"));
+            }
+        }
         #[cfg(feature = "host")]
         Command::Host(command) => {
             use portchime::host;

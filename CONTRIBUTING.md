@@ -4,7 +4,7 @@ Portchime uses pull requests (PRs) to review changes, test the packaged command-
 
 ## Development Setup
 
-1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The release policy tests also require Python 3.11 or later to read the Cargo manifests. The signing tests use Bash, OpenSSL, `jq`, `shasum`, `tar`, `zip`, and `unzip` to exercise the packaging process without Apple credentials.
+1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The release policy tests also require Python 3.11 or later to read the Cargo manifests. The release tests use Bash, OpenSSL, `jq`, `shasum`, `sha256sum`, `zip`, and `unzip` to exercise signing and publication without Apple or GitHub credentials.
 2. Create a branch from the latest `main` so that the changes can be reviewed independently. Use a fork if you do not have write access to the repository.
 3. From the repository root, run `cargo fetch --locked` to download the dependencies recorded in `Cargo.lock`. Note that Cargo applies a [three-day minimum age](.cargo/config.toml) when selecting new dependency versions.
 4. Run `cargo run --locked -p portchime -- --help` to verify the build and review the available commands without installing the CLI.
@@ -24,6 +24,14 @@ bash ci/package.sh
 ```
 
 The [packaging check](ci/package.sh) compares the contents of the crate with the expected file list. If a file needs to ship with Portchime, include it in the expected list and verify that the [package manifest](crates/portchime/Cargo.toml) includes it. Explain why the file is needed in the PR.
+
+### Release Licenses
+
+Both downloads embed the same notices so that `portchime --licenses` works offline. The [notice generator](ci/licenses.py) reads the locked dependencies for both release targets. The list excludes build tools, tests, and optional features because the release executables use the default features.
+
+1. After a dependency change, run `python3 ci/licenses.py > crates/portchime/THIRD-PARTY.txt` and review the diff. Include any additional notices required by the dependency so that they accompany the executable.
+2. When updating Rust, check the version of musl used by the [Rust toolchain](https://github.com/rust-lang/rust/blob/1.100.1/src/ci/docker/scripts/musl.sh). The Linux executable links musl statically, so [MUSL-COPYRIGHT](crates/portchime/MUSL-COPYRIGHT) contains the [upstream notices for musl 1.2.5](https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT?h=v1.2.5).
+3. Run `bash ci/package.sh` to verify that the notices match the dependencies in the packaged crate. Note that `LICENSES.txt` covers the precompiled downloads. Builds with additional features may require additional notices.
 
 ## Pull Request Titles
 
