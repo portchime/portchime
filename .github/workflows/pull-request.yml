@@ -1,0 +1,31 @@
+name: Pull request
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-policy-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    name: Release policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Compare the proposed merge with its first parent on main.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test the release policy
+        run: python3 -B -m unittest discover -s ci
+      - name: Check the squash title and package version
+        env:
+          RELEASE_APP_SLUG: ${{ vars.RELEASE_APP_SLUG }}
+        run: python3 ci/release.py

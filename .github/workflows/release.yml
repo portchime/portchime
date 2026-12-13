@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  schedule:
+    - cron: "17 9 * * 2"
+      timezone: America/Chicago
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Check release eligibility
+    if: github.repository == 'portchime/portchime' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: release-plan-${{ github.event_name }}-${{ github.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read # Verify the app and repository that opened the PR.
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_APP_SLUG: ${{ vars.RELEASE_APP_SLUG }}
+        run: python3 ci/release.py
+
+  prepare:
+    name: Prepare release PR
+    needs: plan
+    if: needs.plan.outputs.action == 'prepare'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-pr
+    permissions:
+      contents: read
+    concurrency:
+      group: prepare-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # release-pr requires a local branch and the history back to the last release.
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - &toolchain
+        name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - &install-release-plz
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: release-plz@0.5.0
+          checksum: true
+          fallback: none
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or refresh the release PR
+        env:
+          GIT_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          EXPECTED_SLUG: ${{ vars.RELEASE_APP_SLUG }}
+        run: |
+          test "$APP_SLUG" = "$EXPECTED_SLUG"
+          release-plz release-pr
+
+  publish:
+    name: Publish Portchime
+    needs: plan
+    if: github.event_name == 'push' && needs.plan.outputs.action == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: crates-io
+    concurrency:
+      group: publish-${{ needs.plan.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write # Create the version tag and GitHub release.
+      pull-requests: read # release-plz verifies the PR associated with the commit.
+      id-token: write # Exchange the workflow identity for a temporary crates.io token.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - *toolchain
+      - *install-release-plz
+      - name: Publish the merged release with crates.io Trusted Publishing
+        env:
+          GIT_TOKEN: ${{ github.token }}
+        run: release-plz release
+      - name: Verify the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: gh release view "$TAG" --json url --jq .url
