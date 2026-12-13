@@ -110,6 +110,35 @@ class ReleasePolicy(unittest.TestCase):
         trusted["merge_commit_sha"] = "another-commit"
         self.assertEqual(self.plan("push", merged=[trusted]), "skip")
 
+    def test_retry_uses_the_original_release_merge_after_a_signing_fix(self):
+        self.prepare()
+        self.commit(pull_request()["title"])
+        source = release.git("rev-parse", "HEAD")
+        trusted = pull_request()
+        trusted.update(merged_at="2026-12-13", merge_commit_sha=source)
+        Path("ci").mkdir()
+        Path("ci/sign-macos.sh").write_text("sign")
+        self.commit("ci: correct keychain lookup")
+        with patch.object(release, "pulls", return_value=[trusted]) as pulls:
+            self.assertEqual(release.retry_source(REPO, APP, "v0.1.0-alpha.3"), source)
+            pulls.assert_called_once_with(REPO, f"commits/{source}/pulls")
+            with self.assertRaisesRegex(SystemExit, "current version"):
+                release.retry_source(REPO, APP, "v0.1.0-alpha.4")
+            release.git("tag", "v0.1.0-alpha.3", source)
+            with self.assertRaisesRegex(SystemExit, "existing tag"):
+                release.retry_source(REPO, APP, "v0.1.0-alpha.3")
+
+    def test_retry_rejects_an_unverified_merge_or_later_source_changes(self):
+        self.prepare()
+        self.commit(pull_request()["title"])
+        with patch.object(release, "pulls", return_value=[]):
+            with self.assertRaisesRegex(SystemExit, "merged release app PR"):
+                release.retry_source(REPO, APP, "v0.1.0-alpha.3")
+        Path("main.rs").write_text("fn main() {}")
+        self.commit("feat: another feature")
+        with self.assertRaisesRegex(SystemExit, "Only release automation"):
+            release.retry_source(REPO, APP, "v0.1.0-alpha.3")
+
     def test_refuses_to_refresh_an_unrelated_branch(self):
         with self.assertRaisesRegex(SystemExit, "author"):
             self.plan("workflow_dispatch", pending=[pull_request(author="contributor")])

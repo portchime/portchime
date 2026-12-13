@@ -8,9 +8,19 @@ bundle="portchime-${TAG#v}-aarch64-apple-darwin"
 archive="$RUNNER_TEMP/unsigned/$bundle.tar.gz"
 work=$(mktemp -d "$RUNNER_TEMP/sign.XXXXXXXX")
 keychain="$work/signing.keychain-db"
+search_list=()
+security list-keychains -d user > "$work/search-list"
+while IFS= read -r item; do
+    search_list+=("$item")
+done < <(sed -n 's/^[[:space:]]*"\(.*\)"$/\1/p' "$work/search-list")
+[[ ${#search_list[@]} -gt 0 ]]
+restore_keychains() {
+    security list-keychains -d user -s "${search_list[@]}" || return 1
+    security delete-keychain "$keychain"
+}
 cleanup() {
     if [[ -f $keychain ]]; then
-        security delete-keychain "$keychain" || echo "Could not delete temporary keychain" >&2
+        restore_keychains || echo "Could not restore the runner keychains" >&2
     fi
     rm -rf "$work"
 }
@@ -40,15 +50,18 @@ rm signing.p12
 security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
 unset password
 
+# An explicit find-identity lookup can succeed even when codesign cannot see the
+# temporary keychain through the runner's search list.
+security list-keychains -d user -s "$keychain" "${search_list[@]}"
 identity=$(security find-identity -v -p codesigning "$keychain" |
     awk '/"Developer ID Application: Seeded Solutions LLC \(/ {print $2}')
 if [[ ! $identity =~ ^[[:xdigit:]]{40}$ ]]; then
     echo "Expected one valid Seeded Solutions LLC Developer ID Application identity." >&2
     exit 1
 fi
-codesign --force --sign "$identity" --keychain "$keychain" --identifier com.portchime.cli \
+codesign --force --sign "$identity" --identifier com.portchime.cli \
     --options runtime --timestamp "$binary"
-security delete-keychain "$keychain"
+restore_keychains
 codesign --verify --strict "$binary"
 cdhash=$(codesign -d --verbose=4 "$binary" 2>&1 | sed -n 's/^CDHash=//p')
 [[ $cdhash =~ ^[[:xdigit:]]{40}$ ]]

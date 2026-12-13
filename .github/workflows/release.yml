@@ -5,6 +5,11 @@ on:
     - cron: "17 9 * * 2"
       timezone: America/Chicago
   workflow_dispatch:
+    inputs:
+      retry_tag:
+        description: "Leave blank to prepare a PR. To retry a failed release before tagging, enter its exact tag (e.g. v0.1.0-alpha.4)."
+        type: string
+        required: false
   push:
     branches: [main]
 
@@ -25,6 +30,7 @@ jobs:
     outputs:
       action: ${{ steps.plan.outputs.action }}
       tag: ${{ steps.plan.outputs.tag }}
+      source: ${{ steps.plan.outputs.source }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,6 +39,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          RETRY_TAG: ${{ inputs.retry_tag }}
           RELEASE_APP_SLUG: ${{ vars.RELEASE_APP_SLUG }}
         run: python3 ci/release.py
 
@@ -83,7 +90,7 @@ jobs:
   build:
     name: Package ${{ matrix.target }}
     needs: plan
-    if: github.event_name == 'push' && needs.plan.outputs.action == 'publish'
+    if: needs.plan.outputs.action == 'publish'
     strategy:
       fail-fast: false
       matrix:
@@ -104,7 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.plan.outputs.source }}
           persist-credentials: false
       - *toolchain
       - name: Build and test the packaged CLI
@@ -126,7 +133,7 @@ jobs:
   sign-macos:
     name: Sign and notarize the macOS CLI
     needs: [plan, build]
-    if: github.event_name == 'push' && needs.plan.outputs.action == 'publish'
+    if: needs.plan.outputs.action == 'publish'
     runs-on: macos-latest
     timeout-minutes: 60
     environment: macos-signing
@@ -171,7 +178,7 @@ jobs:
   publish:
     name: Publish Portchime
     needs: [plan, build, sign-macos]
-    if: github.event_name == 'push' && needs.plan.outputs.action == 'publish'
+    if: needs.plan.outputs.action == 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: crates-io
@@ -185,6 +192,7 @@ jobs:
       attestations: write # Store provenance for both downloads and the checksum file.
     env:
       TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_SHA: ${{ needs.plan.outputs.source }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -215,7 +223,11 @@ jobs:
       - name: Publish the merged release with crates.io Trusted Publishing
         env:
           GIT_TOKEN: ${{ github.token }}
-        run: release-plz release
+        # release-plz ties the crate and tag to the checked-out release PR merge.
+        run: |
+          git switch --detach "$RELEASE_SHA"
+          release-plz release
+          git switch --detach "$GITHUB_SHA"
       - name: Attach and verify the downloads before publishing the draft
         env:
           GH_TOKEN: ${{ github.token }}

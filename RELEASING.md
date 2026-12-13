@@ -67,7 +67,7 @@ After `release.yml` is on `main`, [add a Trusted Publisher](https://crates.io/cr
 
 ## Publishing a Release
 
-1. Review the scheduled release PR. To prepare a release outside the schedule, select [Actions > Release > Run workflow](https://github.com/portchime/portchime/actions/workflows/release.yml) on `main`. This skips the schedule and title filter. If the crate has no unpublished changes, release-plz may have no PR to open.
+1. Review the scheduled release PR. To prepare a release outside the schedule, select [Actions > Release > Run workflow](https://github.com/portchime/portchime/actions/workflows/release.yml) on `main` and leave `retry_tag` blank. This skips the schedule and title filter. If the crate has no unpublished changes, release-plz may have no PR to open.
 2. Review the [changelog](CHANGELOG.md) and the version increment. The release PR must update the changelog, the Portchime version in `crates/portchime/Cargo.toml`, and the matching entry in `Cargo.lock`. The PR and publishing checks reject other changes to either Cargo file so that dependency updates receive a separate review.
 3. Once the required checks pass, squash and merge the app's release PR. The workflow checks the app identity and merge commit again before starting the release builds.
 
@@ -96,6 +96,14 @@ Release-plz publishes the crate, creates the version tag, and opens a draft GitH
 
 If notarization fails, use the submission ID in the signing job log to check Apple's response. On a Mac with the `portchime-notarization` Keychain profile configured, run `xcrun notarytool info <id> --keychain-profile portchime-notarization`. Once processing finishes, use `log` in place of `info` to review any issues. Note that the job stops waiting after 45 minutes, but Apple continues processing. Rerunning the signing job creates a new timestamped signature and submission.
 
-1. Check [crates.io](https://crates.io/crates/portchime), the tag, and [GitHub Releases](https://github.com/portchime/portchime/releases) before retrying. If publication has not started, correct the failure and rerun the failed jobs on the original merge commit. A manual dispatch prepares a PR.
+1. Check [crates.io](https://crates.io/crates/portchime), the tag, and [GitHub Releases](https://github.com/portchime/portchime/releases) before retrying. For a transient failure, rerun the failed jobs on the original merge commit so that successful builds can be reused.
 2. If the crate and tag exist and the release is still a draft, rerun the failed publishing job. The original build artifacts are retained for seven days. After that, rerun all jobs for the original commit to rebuild the archives. The upload script can replace partial uploads on the draft and refuses to overwrite a published release.
 3. If the tag or draft is missing after publication, verify the commit in the crate's `.cargo_vcs_info.json` before restoring the missing tag or draft from that exact commit. If the tag exists but the crate is missing, investigate before proceeding because release-plz skips existing tags. A published crate version cannot be overwritten.
+
+### Retrying After a Workflow Fix
+
+Rerunning a failed job uses the workflow from the original commit. If the fix requires a change to the release automation, use the following procedure **only before the crate or tag has been published**.
+
+1. Merge the workflow fix into `main` so that the next run uses the corrected automation. The retry checks that only release automation, its tests, or its documentation changed since the release PR merged.
+2. Run **Release** on `main` with the exact intended tag in `retry_tag` (e.g. `v0.1.0-alpha.4`). This publishes the previously approved version. The workflow rejects an existing tag, a different version, or a manifest change that did not come from a verified release PR.
+3. Compare the **Release source** in the eligibility log with the release PR merge commit. Both builds, the published crate, and the tag use that commit. Note that the GitHub attestations identify the workflow commit on `main` that ran the retry.

@@ -8,8 +8,8 @@ base="repos/$GH_REPO"
 
 # A retry can find a tag or draft left by an earlier attempt. Never replace
 # downloads on a published release or attach them to a different commit.
-if [[ $(gh api "$base/commits/${TAG:?}" --jq .sha) != "${GITHUB_SHA:?}" ]]; then
-    echo "The release tag does not point to this workflow's commit." >&2
+if [[ $(gh api "$base/commits/${TAG:?}" --jq .sha) != "${RELEASE_SHA:?}" ]]; then
+    echo "The release tag does not point to the verified release PR merge." >&2
     exit 1
 fi
 release_id=$(gh release view "$TAG" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
