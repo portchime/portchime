@@ -134,3 +134,12 @@ fn oversized_files_are_rejected_even_if_the_prefix_is_valid() {
         assert!(!error.contains("127.0.0.1"));
     }
 }
+
+#[test]
+fn config_read_failure_keeps_the_offline_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["config", "check", "--config", "."]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.starts_with(b"error: could not read .: "));
+}

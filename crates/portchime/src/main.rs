@@ -1,5 +1,5 @@
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,6 +24,11 @@ struct Cli {
     )]
     config: PathBuf,
 
+    #[cfg(feature = "host")]
+    /// Private host directory (defaults to $HOME/.portchime)
+    #[arg(long, global = true, value_name = "DIR")]
+    profile: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -35,6 +40,29 @@ enum Command {
     /// Validate or display the local service configuration
     #[command(subcommand)]
     Config(ConfigCommand),
+    #[cfg(feature = "host")]
+    /// Manage a local host profile with remote access disabled
+    #[command(subcommand)]
+    Host(HostCommand),
+    #[cfg(feature = "host")]
+    /// Check the running local host and report unapplied changes
+    Status,
+}
+
+#[cfg(feature = "host")]
+#[derive(Subcommand)]
+enum HostCommand {
+    /// Create a profile and its protected identity for the selected configuration
+    Setup,
+    /// Verify the identity and start the host in the foreground
+    Run {
+        #[cfg(target_os = "macos")]
+        /// Allow macOS to ask for access to the existing key in an unlocked Keychain
+        #[arg(long)]
+        allow_keychain_prompt: bool,
+    },
+    /// Stop the local host
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -56,9 +84,64 @@ fn init(path: &Path) -> io::Result<()> {
     options.open(path)?.write_all(STARTER.as_bytes())
 }
 
+#[cfg(feature = "host")]
+fn profile(directory: Option<PathBuf>) -> Result<PathBuf, String> {
+    directory
+        .or_else(|| std::env::home_dir().map(|p| p.join(".portchime")))
+        .ok_or_else(|| "specify a profile directory with --profile".into())
+}
+
+#[cfg(feature = "host")]
+fn report_host(state: &str, services: usize) {
+    let suffix = if services == 1 { "" } else { "s" };
+    println!("Host {state} ({services} active service{suffix}). Remote access disabled.");
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let path = cli.config.display();
     match cli.command {
+        #[cfg(feature = "host")]
+        Command::Host(command) => {
+            use portchime::host;
+            let directory = profile(cli.profile)?;
+            match command {
+                HostCommand::Setup => {
+                    host::setup(&directory, &cli.config)?;
+                    println!("Created local host profile. Remote access disabled.");
+                }
+                HostCommand::Run {
+                    #[cfg(target_os = "macos")]
+                    allow_keychain_prompt,
+                } => {
+                    // Unix sockets inherit the process mask at bind time.
+                    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o177));
+                    let start = host::Host::start;
+                    #[cfg(target_os = "macos")]
+                    let start = if allow_keychain_prompt {
+                        host::Host::start_with_keychain_prompt
+                    } else {
+                        start
+                    };
+                    let host = start(&directory, &cli.config)?;
+                    report_host("ready", host.service_count());
+                    host.serve()?;
+                }
+                HostCommand::Stop => {
+                    host::stop(&directory)?;
+                    println!("Host stopped.");
+                }
+            }
+        }
+        #[cfg(feature = "host")]
+        Command::Status => {
+            let status = portchime::host::status(&profile(cli.profile)?)?;
+            report_host("running", status.services as usize);
+            if status.unapplied {
+                println!(
+                    "Configuration changed or invalid. The previous catalog remains active. Use host stop before restarting."
+                );
+            }
+        }
         Command::Init => {
             init(&cli.config).map_err(|err| match err.kind() {
                 io::ErrorKind::AlreadyExists => {
@@ -69,21 +152,7 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("Created {path}");
         }
         Command::Config(command) => {
-            let mut bytes = Vec::new();
-            // The extra byte distinguishes an oversized file from a valid prefix.
-            File::open(&cli.config)
-                .and_then(|file| {
-                    file.take(portchime::MAX_CONFIG_BYTES as u64 + 1)
-                        .read_to_end(&mut bytes)
-                })
-                .map_err(|err| format!("could not read {path}: {err}"))?;
-            if bytes.len() > portchime::MAX_CONFIG_BYTES {
-                return Err(format!("{path}: configuration exceeds 1 MiB"));
-            }
-            let source = std::str::from_utf8(&bytes)
-                .map_err(|_| format!("{path}: configuration must be UTF-8"))?;
-            let services =
-                portchime::parse_services(source).map_err(|err| format!("{path}: {err}"))?;
+            let services = portchime::read_services(&cli.config)?;
             match command {
                 ConfigCommand::Check => {
                     let count = services.len();

@@ -41,14 +41,14 @@ jobs:
         run: bash ci/features.sh
 
   check:
-    name: Check (${{ matrix.os }}${{ matrix.features == 'network' && ', network' || '' }})
+    name: Check (${{ matrix.os }}${{ matrix.features != 'default' && format(', {0}', matrix.features) || '' }})
     needs: dependencies
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        features: [default, network]
+        features: [default, network, host]
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -73,12 +73,18 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo fetch --locked
 
+      - name: Install native dependencies for the Linux host
+        if: matrix.features == 'host' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
+
       - name: Check formatting, lints, and tests
         shell: bash
         run: |
           flags=()
-          if [[ '${{ matrix.features }}' == network ]]; then
-            flags+=(--features network)
+          if [[ '${{ matrix.features }}' != default ]]; then
+            flags+=(--features '${{ matrix.features }}')
           fi
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --frozen "${flags[@]}" -- -D warnings
@@ -90,9 +96,9 @@ jobs:
           cargo clippy --frozen -p portchime-relay-tests --features relay --all-targets -- -D warnings
           cargo test --frozen -p portchime-relay-tests --features relay
 
-      - name: Verify the packaged network build offline
-        if: matrix.features == 'network'
-        run: cargo package --frozen -p portchime --features network
+      - name: Verify the packaged ${{ matrix.features }} build offline
+        if: matrix.features != 'default'
+        run: cargo package --frozen -p portchime --features '${{ matrix.features }}'
 
       - name: Verify the crate contents and test the CLI archive offline
         if: matrix.features == 'default'
