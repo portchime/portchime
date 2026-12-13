@@ -1,3 +1,4 @@
 /target/
-portchime.toml
+portchime.yaml
+portchime.yml
 .DS_Store

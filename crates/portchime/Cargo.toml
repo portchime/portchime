@@ -1,6 +1,6 @@
 [package]
 name = "portchime"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "A command-line utility for creating and validating local TCP service definitions"
@@ -13,7 +13,8 @@ include = ["src/**/*.rs", "tests/**/*.rs", "LICENSE"]
 
 [dependencies]
 clap = { version = "4.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
-toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+serde_core = { version = "1", default-features = false, features = ["std"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 
 [dev-dependencies]
 tempfile = "3"
