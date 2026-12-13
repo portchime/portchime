@@ -1,5 +1,16 @@
 //! Portchime parses and validates the configuration for local TCP services.
 
+#[cfg(all(feature = "host", not(any(target_os = "linux", target_os = "macos"))))]
+compile_error!("The host feature requires macOS or Linux.");
+
+mod config;
+pub use config::read_services;
+
+#[cfg(all(feature = "host", any(target_os = "linux", target_os = "macos")))]
+pub mod host;
+#[cfg(all(feature = "host", any(target_os = "linux", target_os = "macos")))]
+mod state;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 

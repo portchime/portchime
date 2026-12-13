@@ -27,10 +27,16 @@ $name/Cargo.toml
 $name/Cargo.toml.orig
 $name/LICENSE
 $name/README.md
+$name/src/config.rs
+$name/src/host/identity.rs
+$name/src/host/mod.rs
+$name/src/host/paths.rs
 $name/src/lib.rs
 $name/src/main.rs
+$name/src/state/mod.rs
 $name/src/transport/mod.rs
 $name/tests/cli.rs
+$name/tests/profile.rs
 $name/tests/transport.rs
 $name/tests/transport/support.rs
 FILES

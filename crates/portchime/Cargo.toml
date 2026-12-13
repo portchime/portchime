@@ -12,6 +12,16 @@ categories = ["command-line-utilities"]
 include = ["src/**/*.rs", "tests/**/*.rs", "LICENSE"]
 
 [features]
+host = [
+    "dep:core-foundation",
+    "dep:dbus-secret-service",
+    "dep:ed25519-compact",
+    "dep:getrandom",
+    "dep:nix",
+    "dep:rusqlite",
+    "dep:security-framework",
+    "dep:zeroize",
+]
 network = ["dep:iroh", "dep:iroh-relay", "dep:noq", "dep:rustls", "dep:tokio", "dep:tokio-rustls"]
 
 [[test]]
@@ -31,3 +41,17 @@ tokio-rustls = { version = "0.26", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ed25519-compact = { version = "2.6.1", default-features = false, optional = true }
+getrandom = { version = "0.4", optional = true }
+nix = { version = "0.32", features = ["fs", "socket", "user"], optional = true }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"], optional = true }
+zeroize = { version = "1.9", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+security-framework = { version = "3.7", default-features = false, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { version = "4.2", features = ["crypto-openssl"], optional = true }
