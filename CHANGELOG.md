@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2](https://github.com/portchime/portchime/compare/v0.1.0-alpha.1...v0.1.0-alpha.2) - 2026-12-13
+
+### Other
+
+- Switch service configuration from TOML to YAML and add CI ([#1](https://github.com/portchime/portchime/pull/1))
+
 ### Breaking Changes
 
 - Portchime no longer reads `portchime.toml`. After upgrading, run `portchime init` to create `portchime.yaml`, then copy the service names and destinations into the YAML `services` mapping. Run `portchime config check` to validate the result.
