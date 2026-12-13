@@ -34,7 +34,7 @@ Note that this alpha release is limited to creating, validating, and displaying 
    "$HOME/.local/bin/portchime" --version
    ```
 
-Note that the macOS download has no Apple Developer ID signature or notarization. If macOS prevents the binary from running, use the source installation below.
+The release workflow signs the macOS CLI with a Developer ID Application certificate and submits the executable to Apple for notarization. Note that the `0.1.0-alpha.3` GitHub download predates this step. If macOS prevents that version from running, use the source installation below.
 
 ### From Source
 
