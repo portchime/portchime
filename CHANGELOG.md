@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4](https://github.com/portchime/portchime/compare/v0.1.0-alpha.3...v0.1.0-alpha.4) - 2026-12-13
+
+### Added
+
+- *(host)* add secure local host profiles ([#9](https://github.com/portchime/portchime/pull/9))
+- add configurable transport policy ([#8](https://github.com/portchime/portchime/pull/8))
+
+### Other
+
+- *(release)* sign and notarize the macOS CLI ([#12](https://github.com/portchime/portchime/pull/12))
+
 ## [0.1.0-alpha.3](https://github.com/portchime/portchime/compare/v0.1.0-alpha.2...v0.1.0-alpha.3) - 2026-12-13
 
 ### Other
