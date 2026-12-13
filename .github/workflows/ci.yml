@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "27 8 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dependencies:
+    name: Dependency policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The installer must have a checksum for the selected cargo-deny release.
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deny@0.22.3
+          checksum: true
+          fallback: none
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Check advisories, licenses, and sources across all targets
+        run: cargo deny --locked --all-features --config ci/deny.toml check advisories licenses sources
+
+  check:
+    name: Check (${{ matrix.os }})
+    needs: dependencies
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Include the pull request merge commit's parents for the baseline.
+          fetch-depth: 2
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Check formatting, lints, and tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --frozen -- -D warnings
+          cargo test --workspace --frozen
+
+      - name: Install and test the packaged CLI offline
+        run: bash ci/package.sh
+
+      - name: Measure config check against the base revision
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          # Compare with the base actually used to create this merge commit.
+          base_sha=$(git rev-parse --verify HEAD^1)
+          baseline=()
+          if git cat-file -e "$base_sha:ci/benchmark.py" 2>/dev/null; then
+            base=$(mktemp -d)
+            git archive "$base_sha" | tar -x -C "$base"
+            (cd "$base" && cargo build --locked --release -p portchime)
+            baseline=("$base/target/release/portchime")
+          else
+            echo "::notice::The base revision has no benchmark. Recording candidate latency only."
+          fi
+          cargo build --frozen --release -p portchime
+          python3 ci/benchmark.py "${baseline[@]}" target/release/portchime

@@ -1,0 +1,12 @@
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+exceptions = [{ crate = "encoding_rs", allow = ["BSD-3-Clause"] }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
