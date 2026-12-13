@@ -11,11 +11,37 @@ use crate::state::State;
 use crate::transport::{Error, pairing::Listener};
 
 type Approval = (UnixStream, String);
+type Prompt = (Admin, String);
+
+// Retain only the most recent result, without the invitation or peer identity.
+// A cancel command can succeed only if it actually stopped a pending invitation.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Withdrawn,
+    Ended(Reason),
+    Saved(u8),
+    Failed,
+}
+
+impl Outcome {
+    fn status(self) -> u8 {
+        match self {
+            Self::Withdrawn => Reason::Cancelled as u8,
+            Self::Ended(reason) => reason as u8,
+            Self::Saved(OK) => COMPLETED,
+            Self::Saved(FAILED) => CLIENT_WRITE_FAILED,
+            Self::Saved(DELIVERED) => DELIVERED,
+            Self::Saved(_) => SAVED,
+            Self::Failed => FAILED,
+        }
+    }
+}
 
 pub(crate) struct Server {
     key: SecretKey,
     state: Arc<Mutex<State>>,
     pending: Option<Pending>,
+    last: Option<Outcome>,
     #[cfg(test)]
     pub(crate) lifetime: Duration,
 }
@@ -25,7 +51,7 @@ pub(crate) struct Server {
 struct Pending {
     approval: mpsc::Sender<Approval>,
     cancel: oneshot::Sender<()>,
-    worker: thread::JoinHandle<bool>,
+    worker: thread::JoinHandle<Outcome>,
 }
 
 impl Server {
@@ -34,6 +60,7 @@ impl Server {
             key,
             state: Arc::new(Mutex::new(state)),
             pending: None,
+            last: None,
             #[cfg(test)]
             lifetime: LIFETIME,
         }
@@ -57,11 +84,10 @@ impl Server {
         let Ok(arg) = std::str::from_utf8(arg) else {
             return;
         };
-        if op == INVITE
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.worker.is_finished())
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.cancel.is_closed() || p.worker.is_finished())
         {
             self.stop();
         }
@@ -74,13 +100,14 @@ impl Server {
                 let _ = stream.write_all(&[FAILED]);
             }
             APPROVE if validate(arg).is_ok() => {
-                if let Some(pending) = &self.pending {
-                    match pending.approval.try_send((stream, arg.to_owned())) {
-                        Ok(()) => return,
-                        Err(error) => stream = error.into_inner().0,
-                    }
+                let Some(pending) = &self.pending else {
+                    let status = self.last.map_or(CONFLICT, Outcome::status);
+                    let _ = stream.write_all(&[status]);
+                    return;
+                };
+                if let Err(error) = pending.approval.try_send((stream, arg.to_owned())) {
+                    let _ = error.into_inner().0.write_all(&[CONFLICT]);
                 }
-                let _ = stream.write_all(&[CONFLICT]);
             }
             CANCEL if arg.is_empty() => {
                 let status = self.stop();
@@ -104,17 +131,17 @@ impl Server {
                 .enable_all()
                 .build()
             else {
-                return false;
+                return Outcome::Failed;
             };
             runtime.block_on(async move {
                 let Ok(mut listener) = Listener::bind(key.clone(), SocketAddr::new(bind, 0)).await
                 else {
                     let mut stream = stream;
                     let _ = stream.write_all(&[FAILED]);
-                    return false;
+                    return Outcome::Failed;
                 };
                 let Ok(invitation) = Invitation::issue(key.public(), listener.address()) else {
-                    return false;
+                    return Outcome::Failed;
                 };
                 #[cfg(test)]
                 let invitation = {
@@ -122,15 +149,14 @@ impl Server {
                     invitation.deadline = Instant::now() + lifetime;
                     invitation
                 };
-                let saved = serve(&mut listener, invitation, stream, rx, cancelled, &state)
-                    .await
-                    .is_ok();
+                let outcome = serve(&mut listener, invitation, stream, rx, cancelled, &state).await;
                 // Drain the close packet while the runtime can still drive the socket.
                 listener.close().await;
-                saved
+                outcome
             })
         });
         if let Ok(worker) = worker {
+            self.last = None;
             self.pending = Some(Pending {
                 approval,
                 cancel,
@@ -141,13 +167,14 @@ impl Server {
 
     fn stop(&mut self) -> u8 {
         let Some(pending) = self.pending.take() else {
-            return CONFLICT;
+            return self.last.map_or(CONFLICT, Outcome::status);
         };
         let _ = pending.cancel.send(());
-        match pending.worker.join() {
-            Ok(true) => SAVED,
-            Ok(false) => OK,
-            Err(_) => FAILED,
+        let outcome = pending.worker.join().unwrap_or(Outcome::Failed);
+        self.last = Some(outcome);
+        match outcome {
+            Outcome::Withdrawn => OK,
+            other => other.status(),
         }
     }
 }
@@ -166,58 +193,77 @@ async fn serve(
     mut approvals: mpsc::Receiver<Approval>,
     mut cancelled: oneshot::Receiver<()>,
     state: &Mutex<State>,
-) -> Result<()> {
-    stream
+) -> Outcome {
+    if stream
         .write_all(&[OK])
         .and_then(|()| stream.write_all(invitation.encode().as_bytes()))
-        .map_err(|_| INTERRUPTED)?;
-    drop(stream);
-    let (mut request, mut waiting) = tokio::select! {
-        biased;
-        _ = &mut cancelled => return Err(INTERRUPTED),
-        _ = invitation.expired() => return Err(EXPIRED),
-        winner = wait_for_claim(listener, &invitation, &mut approvals) => winner?,
-    };
-    listener.stop_accepting().await;
-    let approved = tokio::select! {
-        biased;
-        _ = &mut cancelled => Err(INTERRUPTED),
-        _ = invitation.expired() => Err(EXPIRED),
-        result = ceremony(&mut request, &invitation, &mut waiting, approvals) => result,
-    };
-    if let Err(error) = approved {
-        request.connection.close(DENIED.into(), b"");
-        if let Some((mut owner, _)) = waiting {
-            let _ = owner.write_u8(NOT_SAVED).await;
-        }
-        return Err(error);
+        .is_err()
+    {
+        return Outcome::Failed;
     }
-    let (mut owner, label) = waiting.ok_or(INTERRUPTED)?;
+    drop(stream);
+    let mut waiting = None;
+    let mut request = None;
+    let comparison = async {
+        let winner = wait_for_claim(listener, &invitation, &mut approvals, &mut waiting).await?;
+        let active = request.insert(winner);
+        listener.stop_accepting().await;
+        ceremony(active, &invitation, &mut waiting, approvals).await
+    };
+    let decision = tokio::select! {
+        biased;
+        _ = invitation.expired() => Err(Outcome::Ended(Reason::Expired)),
+        _ = &mut cancelled => Err(Outcome::Withdrawn),
+        result = comparison => result.map_err(Outcome::Ended),
+    };
+    if let Err(outcome) = decision {
+        let reason = match outcome {
+            Outcome::Ended(reason) => reason,
+            _ => Reason::Cancelled,
+        };
+        if let Some(request) = request {
+            reason.close(&request.connection);
+        }
+        if let Some((mut owner, _)) = waiting {
+            let _ = owner.write_u8(reason as u8).await;
+        }
+        return outcome;
+    }
+    let (Some(mut request), Some((mut owner, label))) = (request, waiting) else {
+        return Outcome::Failed;
+    };
     let result = {
-        let mut state = state.lock().map_err(|_| UNAVAILABLE)?;
-        if request.connection.close_reason().is_some() || !invitation.live() {
-            Err(INTERRUPTED)
+        let Ok(mut state) = state.lock() else {
+            return Outcome::Failed;
+        };
+        if !invitation.live() {
+            Err(Reason::Expired as u8)
+        } else if request.connection.close_reason().is_some() {
+            Err(Reason::Disconnected as u8)
         } else {
-            state.save_peer(request.connection.remote_id().as_bytes(), &label)
+            state
+                .save_peer(request.connection.remote_id().as_bytes(), &label)
+                .map_err(|err| {
+                    if err == PEER_CONFLICT {
+                        CONFLICT
+                    } else {
+                        FAILED
+                    }
+                })
         }
     };
-    if let Err(error) = result {
-        request.connection.close(DENIED.into(), b"");
-        let _ = owner
-            .write_u8(match error {
-                PEER_CONFLICT => CONFLICT,
-                INTERRUPTED => NOT_SAVED,
-                _ => FAILED,
-            })
-            .await;
-        return Err(error);
+    if let Err(status) = result {
+        let reason = Reason::from_code(status.into()).unwrap_or(Reason::Declined);
+        reason.close(&request.connection);
+        let _ = owner.write_u8(status).await;
+        return Outcome::Ended(reason);
     }
     // Neither cancellation nor the invitation deadline can undo this write.
     // Report it before waiting on the peer, even if delivery will fail.
     let _ = owner.write_u8(SAVED).await;
     let status = request.finish(cancelled).await;
     let _ = owner.write_u8(status).await;
-    Ok(())
+    Outcome::Saved(status)
 }
 
 // The owner can start approving before a claim. A dead prompt can be replaced
@@ -226,22 +272,22 @@ async fn wait_for_claim(
     listener: &mut Listener,
     invitation: &Invitation,
     approvals: &mut mpsc::Receiver<Approval>,
-) -> Result<(Request, Option<(Admin, String)>)> {
+    waiting: &mut Option<Prompt>,
+) -> std::result::Result<Request, Reason> {
     let claim = reserve(listener, invitation);
     tokio::pin!(claim);
-    let mut waiting: Option<(Admin, String)> = None;
     loop {
         tokio::select! {
             biased;
-            _ = async { waiting.as_mut().unwrap().0.read_u8().await }, if waiting.is_some() => waiting = None,
+            _ = async { waiting.as_mut().unwrap().0.read_u8().await }, if waiting.is_some() => *waiting = None,
             Some((mut stream, label)) = approvals.recv() => {
                 if waiting.is_some() {
                     let _ = stream.write_all(&[CONFLICT]);
                 } else {
-                    waiting = Some((asynchronous(stream)?, label));
+                    *waiting = Some((asynchronous(stream).map_err(|_| Reason::Disconnected)?, label));
                 }
             }
-            result = &mut claim => return Ok((result?, waiting)),
+            result = &mut claim => return result.map_err(|_| Reason::Disconnected),
         }
     }
 }
@@ -306,35 +352,50 @@ async fn reserve(listener: &mut Listener, invitation: &Invitation) -> Result<Req
 async fn ceremony(
     request: &mut Request,
     invitation: &Invitation,
-    waiting: &mut Option<(Admin, String)>,
+    waiting: &mut Option<Prompt>,
     mut approvals: mpsc::Receiver<Approval>,
-) -> Result<()> {
+) -> std::result::Result<(), Reason> {
     let Request {
         connection,
         send,
         recv,
     } = request;
     let peer = connection.remote_id();
-    let code = invitation.comparison(connection, peer)?;
-    send.write_all(&[READY]).await.map_err(|_| INTERRUPTED)?;
+    let code = invitation
+        .comparison(connection, peer)
+        .map_err(|_| Reason::Disconnected)?;
+    send.write_all(&[READY])
+        .await
+        .map_err(|_| Reason::Disconnected)?;
 
     let owner = async {
         if waiting.is_none() {
-            let (stream, label) = approvals.recv().await.ok_or(INTERRUPTED)?;
-            *waiting = Some((asynchronous(stream)?, label));
+            let (stream, label) = approvals.recv().await.ok_or(Reason::Disconnected)?;
+            *waiting = Some((
+                asynchronous(stream).map_err(|_| Reason::Disconnected)?,
+                label,
+            ));
         }
-        let (stream, _) = waiting.as_mut().ok_or(INTERRUPTED)?;
+        let (stream, _) = waiting.as_mut().ok_or(Reason::Disconnected)?;
         approvals.close();
-        stream.write_u8(OK).await.map_err(|_| INTERRUPTED)?;
-        stream.write_all(&code).await.map_err(|_| INTERRUPTED)?;
-        if stream.read_u8().await.map_err(|_| INTERRUPTED)? != 1 {
-            return Err(INTERRUPTED);
+        stream
+            .write_u8(OK)
+            .await
+            .map_err(|_| Reason::Disconnected)?;
+        stream
+            .write_all(&code)
+            .await
+            .map_err(|_| Reason::Disconnected)?;
+        match stream.read_u8().await {
+            Ok(1) => Ok(stream),
+            Ok(0) => Err(Reason::Declined),
+            Ok(code) => Err(Reason::from_code(code.into()).unwrap_or(Reason::Disconnected)),
+            Err(_) => Err(Reason::Disconnected),
         }
-        Ok(stream)
     };
     let guest = async {
-        if recv.read_to_end(1).await.map_err(|_| INTERRUPTED)? != [CONFIRM] {
-            return Err(INTERRUPTED);
+        if !matches!(recv.read_to_end(1).await.as_deref(), Ok([CONFIRM])) {
+            return Err(close_reason(connection).unwrap_or(Reason::Disconnected));
         }
         Ok(())
     };
@@ -351,7 +412,7 @@ async fn ceremony(
                 // must withdraw even an affirmative response.
                 tokio::select! {
                     biased;
-                    _ = stream.read_u8() => Err(INTERRUPTED),
+                    _ = stream.read_u8() => Err(Reason::Disconnected),
                     result = guest => result,
                 }
             }
@@ -359,8 +420,8 @@ async fn ceremony(
     };
     tokio::select! {
         biased;
-        _ = connection.closed() => Err(INTERRUPTED),
-        _ = send.stopped() => Err(INTERRUPTED),
+        _ = connection.closed() => Err(close_reason(connection).unwrap_or(Reason::Disconnected)),
+        _ = send.stopped() => Err(close_reason(connection).unwrap_or(Reason::Disconnected)),
         result = confirmations => result,
     }
 }

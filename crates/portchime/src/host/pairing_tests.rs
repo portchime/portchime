@@ -582,7 +582,9 @@ async fn expired_claim_closes_both_prompts_and_keeps_storage_empty() {
         lab.stop();
         lab.run_for(Duration::from_secs(1));
         let (mut owner, mut guest) = lab.codes().await;
-        tokio::join!(owner.interrupted(), guest.interrupted());
+        let (a, b) = tokio::join!(owner.interrupted(), guest.interrupted());
+        assert!(a.contains("expired") && b.contains("expired"), "{a}, {b}");
+        assert!(cancel(&lab.host.dir).unwrap_err().contains("expired"));
         assert!(owner.confirm(true).await.is_err());
         assert!(guest.confirm(true).await.is_err());
         lab.stop();
@@ -613,6 +615,13 @@ async fn only_an_unclaimed_invitation_allows_a_replacement_prompt() {
         assert!(host.code() == guest.code());
         assert!(approve(&lab.host.dir, "other").await.is_err());
         tokio::try_join!(host.confirm(true), guest.confirm(true)).unwrap();
+        for _ in 0..2 {
+            assert!(
+                cancel(&lab.host.dir)
+                    .unwrap_err()
+                    .contains("already completed")
+            );
+        }
         lab.stop();
         assert!(lab.host.peers() == [(*lab.client.key.public().as_bytes(), "phone".into())]);
     })
@@ -729,4 +738,162 @@ fn client_retry_keeps_the_existing_identity_and_checks_the_original_binding() {
     assert!(ClientProfile::load(&lab.client.dir, |id| lab.host.identity(id)).is_err());
     assert!(lab.client.peers().is_empty());
     assert!(ClientProfile::retry_with_prompt(&lab.root.path().join("missing")).is_err());
+}
+
+#[tokio::test]
+async fn unvalidated_addresses_cannot_fill_the_pairing_handshake_slots() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let invitation = lab.issue();
+        let _held =
+            crate::transport::pairing::stall_handshakes(invitation.host, invitation.address, false)
+                .await;
+        let (owner, guest) = tokio::try_join!(
+            approve(&lab.host.dir, "phone"),
+            start(lab.client.client(), LOCAL, "laptop", invitation)
+        )
+        .unwrap();
+        assert!(owner.code() == guest.code());
+        tokio::try_join!(owner.confirm(true), guest.confirm(true)).unwrap();
+        lab.stop();
+        assert!(lab.host.peers() == [(*lab.client.key.public().as_bytes(), "phone".into())]);
+        assert!(lab.client.peers() == [(*lab.host.key.public().as_bytes(), "laptop".into())]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unclaimed_expiry_and_explicit_cancellation_have_distinct_results() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        lab.stop();
+        lab.run_for(Duration::from_secs(1));
+        lab.issue();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(cancel(&lab.host.dir).unwrap_err().contains("expired"));
+        lab.issue();
+        assert!(
+            approve(&lab.host.dir, "phone")
+                .await
+                .is_err_and(|e| e.contains("expired"))
+        );
+        for _ in 0..2 {
+            assert!(cancel(&lab.host.dir).unwrap_err().contains("expired"));
+        }
+        lab.issue();
+        let (approval, ()) = tokio::join!(approve(&lab.host.dir, "phone"), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel(&lab.host.dir).unwrap();
+        });
+        assert!(approval.is_err_and(|e| e.contains("cancelled")));
+        assert!(cancel(&lab.host.dir).is_err());
+        lab.stop();
+        assert!(lab.host.peers().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn both_screens_distinguish_cancellation_and_rejection() {
+    let mut lab = Lab::new();
+    for by_owner in [true, false] {
+        for cancel_request in [true, false] {
+            timeout(LIMIT, async {
+                let (owner, guest) = lab.codes().await;
+                let (voter, mut other) = if by_owner {
+                    (owner, guest)
+                } else {
+                    (guest, owner)
+                };
+                let decision = async {
+                    if cancel_request {
+                        voter.cancel().await
+                    } else {
+                        voter.confirm(false).await
+                    }
+                };
+                let (result, peer) = tokio::join!(decision, other.interrupted());
+                let reason = result.unwrap_err();
+                assert!(reason.contains(if cancel_request {
+                    "cancelled"
+                } else {
+                    "declined"
+                }));
+                assert_eq!(peer, reason);
+                drop(other);
+                lab.stop();
+                assert!(lab.host.peers().is_empty() && lab.client.peers().is_empty());
+                lab.run();
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_either_comparison_consumes_only_that_invitation() {
+    let mut lab = Lab::new();
+    for drop_client in [true, false] {
+        timeout(LIMIT, async {
+            let (mut owner, mut guest) = lab.codes().await;
+            if drop_client {
+                drop(guest);
+                assert!(
+                    timeout(Duration::from_secs(2), owner.interrupted())
+                        .await
+                        .unwrap()
+                        .contains("cancelled")
+                );
+            } else {
+                drop(owner);
+                assert!(
+                    timeout(Duration::from_secs(2), guest.interrupted())
+                        .await
+                        .unwrap()
+                        .contains("connection lost")
+                );
+                drop(guest);
+            }
+            assert!(approve(&lab.host.dir, "phone").await.is_err());
+            assert!(cancel(&lab.host.dir).is_err());
+            // The caller no longer holds the client writer lock.
+            drop(lab.client.client());
+            lab.stop();
+            assert!(lab.host.peers().is_empty() && lab.client.peers().is_empty());
+            lab.run();
+        })
+        .await
+        .unwrap();
+    }
+    timeout(LIMIT, async {
+        let (owner, guest) = lab.codes().await;
+        tokio::try_join!(owner.confirm(true), guest.confirm(true)).unwrap();
+        lab.stop();
+        assert_eq!(lab.host.peers().len(), 1);
+        assert_eq!(lab.client.peers().len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn guest_dropped_before_approval_cannot_leave_an_approvable_code() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let invitation = lab.issue();
+        let guest = start(lab.client.client(), LOCAL, "laptop", invitation)
+            .await
+            .unwrap();
+        drop(guest);
+        // Permit the loopback close to reach the host before attaching the owner.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(approve(&lab.host.dir, "phone").await.is_err());
+        lab.stop();
+        assert!(lab.host.peers().is_empty() && lab.client.peers().is_empty());
+    })
+    .await
+    .unwrap();
 }

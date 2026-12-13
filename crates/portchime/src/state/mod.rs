@@ -300,6 +300,34 @@ mod tests {
     }
 
     #[test]
+    fn first_activation_upgrades_v1_without_replacing_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("db");
+        let mut state = setup(&path);
+        let original = state.profile(&path, &path).unwrap();
+        assert_eq!(version(&state.0), Ok(1));
+        assert!(!state.0.table_exists(None, "services").unwrap());
+        let catalog = crate::parse_services("services:\n  web: 127.0.0.1:1").unwrap();
+        state.activate(&catalog).unwrap();
+        drop(state);
+
+        let state = State::open(&path).unwrap();
+        assert_eq!(version(&state.0), Ok(3));
+        let profile = state.profile(&path, &path).unwrap();
+        assert_eq!(profile.id, original.id);
+        assert_eq!(profile.public_key, original.public_key);
+        assert_eq!(record(&state, "web").1, 1);
+        assert_eq!(
+            state
+                .0
+                .query_row("SELECT count(*) FROM peers", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert!(!state.0.table_exists(None, "grants").unwrap());
+    }
+
+    #[test]
     fn upgrading_v2_preserves_the_bound_profile_and_catalog() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("db");
@@ -321,6 +349,8 @@ mod tests {
         state.activate(&catalog).unwrap();
         assert_eq!(version(&state.0), Ok(3));
         assert_eq!(record(&state, "web"), original);
+        assert_eq!(state.profile(&path, &path).unwrap().id, "a".repeat(32));
+        assert_eq!(state.profile(&path, &path).unwrap().public_key, [1; 32]);
         assert_eq!(
             state
                 .0

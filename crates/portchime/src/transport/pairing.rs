@@ -12,7 +12,7 @@ pub(crate) struct Listener {
 impl Listener {
     pub async fn bind(key: SecretKey, address: SocketAddr) -> Result<Self, Error> {
         let socket = Restricted::bind(key, Route::Direct(address), vec![ALPN.to_vec()]).await?;
-        // Include incomplete and failed handshakes in the invitation budget.
+        // After address validation, even failed handshakes count against the budget.
         Ok(Self {
             socket,
             budget: HandshakeBudget {
@@ -89,6 +89,49 @@ fn check(connection: Connection) -> Result<Connection, Error> {
     Ok(connection)
 }
 
+// Hold a full set of one-way routes, optionally returning the Retry to
+// validate the address. Neither case permits the TLS handshake to complete.
+#[cfg(test)]
+pub(crate) async fn stall_handshakes(
+    host: EndpointId,
+    address: SocketAddr,
+    answer_retry: bool,
+) -> Vec<tokio::net::UdpSocket> {
+    let local = SocketAddr::new(address.ip(), 0);
+    let mut stalled = Vec::new();
+    for _ in 0..MAX_HANDSHAKES {
+        let proxy = tokio::net::UdpSocket::bind(local).await.unwrap();
+        let attempt = Client::connect(
+            SecretKey::generate(),
+            local,
+            host,
+            proxy.local_addr().unwrap(),
+        );
+        tokio::select! {
+            _ = attempt => panic!("stalled handshake finished"),
+            _ = async {
+                let mut packet = [0; 65536];
+                let (size, client) = proxy.recv_from(&mut packet).await.unwrap();
+                proxy.send_to(&packet[..size], address).await.unwrap();
+                let retry = loop {
+                    let (size, from) = proxy.recv_from(&mut packet).await.unwrap();
+                    if from == address { break size; }
+                };
+                if answer_retry {
+                    proxy.send_to(&packet[..retry], client).await.unwrap();
+                    loop {
+                        let (size, from) = proxy.recv_from(&mut packet).await.unwrap();
+                        if from == address { break; }
+                        proxy.send_to(&packet[..size], address).await.unwrap();
+                    }
+                }
+            } => (),
+        }
+        stalled.push(proxy);
+    }
+    stalled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +153,30 @@ mod tests {
             .bind()
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn validated_but_unfinished_handshakes_still_have_a_hard_limit() {
+        timeout(Duration::from_secs(10), async {
+            let key = SecretKey::generate();
+            let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+            let address = host.address();
+            let initial = host.budget.remaining;
+            let fill = async {
+                let _held = stall_handshakes(key.public(), address, true).await;
+                let extra = Client::connect(SecretKey::generate(), LOCAL, key.public(), address);
+                assert!(matches!(extra.await, Err(Error::Handshake)));
+            };
+            tokio::select! {
+                _ = host.accept() => panic!("unexpected handshake completion"),
+                () = fill => (),
+            }
+            assert_eq!(host.socket.pending.lock().await.len(), MAX_HANDSHAKES);
+            assert_eq!(initial - host.budget.remaining, MAX_HANDSHAKES + 1);
+            host.close().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

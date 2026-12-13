@@ -117,14 +117,18 @@ pub(super) fn run(command: PairCommand, directory: &Path) -> Result<()> {
             };
             writeln!(tty, "Comparison code  {}", pending.code()).map_err(|_| TERMINAL)?;
             let question =
-                "Enter the code on the other device if both match. Press Enter to cancel. ";
+                "Compare the codes on both screens. Only if they match, type the code shown on the other device into this terminal. Press Enter on a blank line to cancel. ";
             let answer = tokio::select! {
                 biased;
                 reason = pending.interrupted() => return Err(reason),
-                _ = &mut cancelled => return pending.confirm(false).await,
+                _ = &mut cancelled => return pending.cancel().await,
                 answer = prompt(&tty, question) => answer,
             };
-            let matches = answer.is_ok_and(|input| confirms(&input, pending.code()));
+            let input = match answer {
+                Ok(input) if !input.is_empty() => input,
+                _ => return pending.cancel().await,
+            };
+            let matches = confirms(&input, pending.code());
             if matches {
                 writeln!(tty, "Waiting for confirmation on both devices...")
                     .map_err(|_| TERMINAL)?;

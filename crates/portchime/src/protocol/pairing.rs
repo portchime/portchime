@@ -1,6 +1,13 @@
 //! Pair v1 has a fixed-size claim, then Ready, Confirm + FIN, and Complete + FIN.
 //! After Complete the client reports its write with an application close code.
 //! Losing this report cannot roll back either device's committed record.
+//!
+//! Request exactly four bytes from the completed TLS exporter with the label
+//! `EXPORTER-portchime-compare-v1`. The 81-byte context concatenates version
+//! `01`, the 16-byte invitation ID, the 32-byte host key, and the 32-byte client
+//! key in that order. Render the bytes in order as two groups of four uppercase
+//! hex digits separated by one space, preserving leading zeros. TLS binds the
+//! output length, so truncating a longer export can produce a different code.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,11 +24,50 @@ pub(crate) const LIFETIME: Duration = Duration::from_secs(120);
 pub(crate) const INVALID: &str = "invalid invitation or unexpected host address";
 pub(crate) const EXPIRED: &str =
     "invitation expired or clocks disagree. Check both clocks and request a new invitation";
-pub(crate) const INTERRUPTED: &str = "pairing interrupted or declined. Request a new invitation";
+pub(crate) const INTERRUPTED: &str =
+    "pairing connection lost. Check both devices before trying again";
+pub(crate) const DECLINED: &str = "pairing declined. Request a new invitation";
+pub(crate) const CANCELLED: &str = "pairing cancelled. Request a new invitation";
 pub(crate) const READY: u8 = 1;
 pub(crate) const CONFIRM: u8 = 2;
 pub(crate) const COMPLETE: u8 = 3;
-pub(crate) const DENIED: u32 = 0x10;
+// The same reason travels over the owner socket and, when possible, in the
+// pairing connection's application close. An unexpected close is never a vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Reason {
+    Declined = 0x10,
+    Expired = 0x13,
+    Cancelled = 0x14,
+    Disconnected = 0x15,
+}
+
+impl Reason {
+    pub fn from_code(code: u64) -> Option<Self> {
+        [
+            Self::Declined,
+            Self::Expired,
+            Self::Cancelled,
+            Self::Disconnected,
+        ]
+        .into_iter()
+        .find(|reason| *reason as u64 == code)
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Declined => DECLINED,
+            Self::Cancelled => CANCELLED,
+            Self::Expired => "invitation expired. Request a new invitation",
+            Self::Disconnected => INTERRUPTED,
+        }
+    }
+
+    pub fn close(self, connection: &Connection) {
+        connection.close((self as u32).into(), b"");
+    }
+}
+
 pub(crate) const CLIENT_SAVED: u32 = 0x11;
 pub(crate) const CLIENT_FAILED: u32 = 0x12;
 const VERSION: u8 = 1;
@@ -244,7 +290,7 @@ mod tests {
 
     // RFC 8446 sections 7.1 and 7.5, using a synthetic exporter master secret.
     // The production path always uses the live connection's TLS exporter.
-    fn export(context: &[u8]) -> [u8; 4] {
+    fn export<const N: usize>(context: &[u8]) -> [u8; N] {
         use rustls::crypto::{aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256, tls13::OkmBlock};
         let suite = TLS13_AES_128_GCM_SHA256.tls13().unwrap();
         let expand = |secret: &[u8], label: &[u8], input: &[u8], out: &mut [u8]| {
@@ -260,7 +306,7 @@ mod tests {
         let secret: [u8; 32] = std::array::from_fn(|i| i as u8);
         let mut derived = [0; 32];
         expand(&secret, LABEL, &[], &mut derived);
-        let mut result = [0; 4];
+        let mut result = [0; N];
         expand(&derived, b"exporter", context, &mut result);
         result
     }
@@ -279,7 +325,10 @@ mod tests {
         invite.claim[..16].copy_from_slice(&(0u8..16).collect::<Vec<_>>());
         for (host, client, expected) in [(a, b, "0EC0 4B11"), (b, a, "EFCA A5D4")] {
             invite.host = host;
-            assert_eq!(display(export(&invite.context(client))), expected);
+            let context = invite.context(client);
+            let comparison = export::<4>(&context);
+            assert_eq!(display(comparison), expected);
+            assert_ne!(comparison, export::<32>(&context)[..4]);
         }
     }
 }

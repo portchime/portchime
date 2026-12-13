@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- The first successful profile activation after upgrading migrates the local database to schema version 3, including in a host-only build. A version 1 profile created by setup gains the service catalog and peer table. A version 2 profile retains its catalog and gains the peer table. Both retain the profile ID, protected identity, and configuration binding. Unchanged services keep their IDs and revisions. The peer table starts empty and pairing grants no service access.
+- **Older builds supporting only versions 1 and 2 cannot reopen an upgraded profile.** Test with a separate disposable `--profile` directory and key store if an older build must remain usable. For recovery, keep the original profile and key together and use a compatible build. If trust is uncertain, create a separate identity and pair again because restoring an older database can restore stale trust. See [Profile Migration and Recovery](ci/pairing.md#profile-migration-and-recovery).
+
 ## [0.1.0-alpha.5](https://github.com/portchime/portchime/compare/v0.1.0-alpha.4...v0.1.0-alpha.5) - 2026-12-13
 
 ### Added

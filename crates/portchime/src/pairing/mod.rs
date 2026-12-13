@@ -29,21 +29,21 @@ const FAILED: u8 = 2;
 const SAVED: u8 = 3;
 const DELIVERED: u8 = 4;
 const UNKNOWN: u8 = 5;
-const NOT_SAVED: u8 = 6;
+const COMPLETED: u8 = 6;
+const CLIENT_WRITE_FAILED: u8 = 7;
 const COMPLETION_WAIT: Duration = Duration::from_secs(3);
-const ALREADY_SAVED: &str =
-    "the host already saved this peer. Cancellation cannot undo pairing. No services granted";
-const HOST_UNKNOWN: &str =
-    "host save status unknown. Check both devices and retry with the same profiles and labels";
-const CLIENT_UNKNOWN: &str =
-    "host saved the peer. Completion delivery and client save are unconfirmed. No services granted";
+const ALREADY_SAVED: &str = "the host already saved this peer. Delivery and client save are unconfirmed. Resume the client and check its result before retrying. No services granted";
+const BOTH_SAVED: &str = "pairing already completed. The host saved the peer and the client reported saving the host. No services granted";
+const HOST_UNKNOWN: &str = "host save status unknown. Check both devices before retrying with the same profiles and labels";
+const CLIENT_UNKNOWN: &str = "host saved the peer. Delivery and client save are unconfirmed. Resume the client and check its result before retrying. No services granted";
+const DELIVERY_ONLY: &str = "host saved the peer. Completion delivered, client save unconfirmed. Resume the client and check its result before retrying. No services granted";
+const CLIENT_FAILURE: &str = "host saved the peer. The client reported a storage failure. Check client storage and retry with the same profiles and labels. No services granted";
 const CLIENT_STORAGE: &str = "pairing incomplete. The host saved this device, but the client could not save the host. Check client storage and retry with the same profiles and labels";
 const UNAVAILABLE: &str =
     "pairing unavailable. Check that the host is running with host and network enabled";
-const NO_PENDING: &str = "no pending invitation or approval already in progress. Check the host";
-const INCOMPLETE: &str = "pairing incomplete. The host may have saved a peer with no services. Retry with a fresh invitation and the same profiles and labels";
-const UNREACHABLE: &str =
-    "could not verify or reach the invited host. Check the address and request a fresh invitation";
+const NO_PENDING: &str = "no pending invitation. Request a new invitation";
+const INCOMPLETE: &str = "pairing incomplete. The host save is unconfirmed. Check the host and retry with a fresh invitation and the same profiles and labels";
+const UNREACHABLE: &str = "could not verify or reach the invited host. Check the address and retry if the invitation is still pending";
 const CLAIM_WAIT: Duration = Duration::from_secs(5);
 
 fn validate(label: &str) -> Result<()> {
@@ -87,6 +87,28 @@ pub fn invite(dir: &Path, bind: IpAddr) -> Result<Zeroizing<String>> {
     ))
 }
 
+fn close_reason(connection: &Connection) -> Option<Reason> {
+    match connection.close_reason()? {
+        ConnectionError::ApplicationClosed(close) => Reason::from_code(close.error_code.into()),
+        _ => None,
+    }
+}
+
+fn terminal_message(status: u8) -> &'static str {
+    match status {
+        SAVED => ALREADY_SAVED,
+        DELIVERED => {
+            "the host already saved this peer. Completion delivered, client save unconfirmed. Resume the client and check its result before retrying. No services granted"
+        }
+        CLIENT_WRITE_FAILED => {
+            "the host already saved this peer. The client reported a storage failure. Check storage and retry with the same profiles and labels. No services granted"
+        }
+        COMPLETED => BOTH_SAVED,
+        FAILED => HOST_UNKNOWN,
+        _ => Reason::from_code(status.into()).map_or(NO_PENDING, Reason::message),
+    }
+}
+
 /// Cancels the current invitation and waits for its listener to stop.
 pub fn cancel(dir: &Path) -> Result<()> {
     let mut stream = request(dir, CANCEL, "")?;
@@ -94,9 +116,7 @@ pub fn cancel(dir: &Path) -> Result<()> {
     stream.read_exact(&mut response).map_err(|_| UNAVAILABLE)?;
     match response[0] {
         OK => Ok(()),
-        SAVED => Err(ALREADY_SAVED),
-        FAILED => Err(HOST_UNKNOWN),
-        _ => Err(NO_PENDING),
+        status => Err(terminal_message(status)),
     }
 }
 
@@ -112,8 +132,14 @@ pub async fn approve(dir: &Path, label: &str) -> Result<Confirmation> {
     let deadline = Instant::now() + LIFETIME;
     let mut code = [0; 4];
     timeout_at(deadline, async {
-        if stream.read_u8().await.map_err(|_| INTERRUPTED)? != OK {
-            return Err(NO_PENDING);
+        match stream.read_u8().await.map_err(|_| INTERRUPTED)? {
+            OK => (),
+            CONFLICT => {
+                return Err(
+                    "no pending invitation or approval already in progress. Check the host",
+                );
+            }
+            status => return Err(terminal_message(status)),
         }
         stream
             .read_exact(&mut code)
@@ -206,9 +232,11 @@ pub(crate) async fn start(
                 .await
                 .map_err(|_| INTERRUPTED)?;
             let mut message = [0];
-            recv.read_exact(&mut message)
-                .await
-                .map_err(|_| INTERRUPTED)?;
+            recv.read_exact(&mut message).await.map_err(|_| {
+                close_reason(&connection)
+                    .unwrap_or(Reason::Disconnected)
+                    .message()
+            })?;
             if message != [READY] {
                 return Err(INTERRUPTED);
             }
@@ -221,7 +249,8 @@ pub(crate) async fn start(
             code: display(code),
             deadline,
             side: Side::Guest(Box::new(Guest {
-                client,
+                client: Some(client),
+                runtime: tokio::runtime::Handle::current(),
                 connection,
                 send,
                 recv,
@@ -235,7 +264,8 @@ pub(crate) async fn start(
 }
 
 struct Guest {
-    client: Client,
+    client: Option<Client>,
+    runtime: tokio::runtime::Handle,
     connection: Connection,
     send: SendStream,
     recv: RecvStream,
@@ -243,12 +273,26 @@ struct Guest {
     label: String,
 }
 
+impl Drop for Guest {
+    fn drop(&mut self) {
+        // Dropping a stream alone can leave QUIC waiting for the idle timeout.
+        // Queue the close synchronously and let the endpoint drain without
+        // retaining the profile lock or blocking the caller's runtime.
+        if let Some(client) = self.client.take() {
+            Reason::Cancelled.close(&self.connection);
+            self.runtime.spawn(async move { client.close().await });
+        }
+    }
+}
+
 enum Side {
     Owner(Admin),
     Guest(Box<Guest>),
 }
 
-/// A comparison is valid only on this connection. Dropping it declines the request.
+/// A comparison is valid only on this connection. Dropping it closes the
+/// owner socket or queues a client cancellation on the original runtime.
+/// Await `cancel` before shutting down that runtime to drain the close packet.
 pub struct Confirmation {
     code: String,
     deadline: Instant,
@@ -263,14 +307,30 @@ impl Confirmation {
     /// Ends the prompt if the other party cancels, disconnects, or times out.
     pub async fn interrupted(&mut self) -> &'static str {
         tokio::select! {
-            _ = sleep_until(self.deadline) => EXPIRED,
-            _ = async {
+            biased;
+            reason = async {
                 match &mut self.side {
-                    Side::Owner(stream) => { let _ = stream.read_u8().await; }
-                    Side::Guest(guest) => { let _ = guest.recv.read(&mut [0]).await; }
+                    Side::Owner(stream) => stream.read_u8().await.ok().and_then(|status| Reason::from_code(status.into())),
+                    Side::Guest(guest) => {
+                        let _ = guest.recv.read(&mut [0]).await;
+                        close_reason(&guest.connection)
+                    }
                 }
-            } => INTERRUPTED,
+            } => reason.unwrap_or(Reason::Disconnected).message(),
+            _ = sleep_until(self.deadline) => {
+                match &mut self.side {
+                    Side::Owner(stream) => { let _ = stream.try_write(&[Reason::Expired as u8]); }
+                    Side::Guest(guest) => guest.shutdown(Reason::Expired as u32).await,
+                }
+                EXPIRED
+            },
         }
+    }
+
+    /// Withdraws an open comparison without reporting a mismatched code.
+    pub async fn cancel(self) -> Result<()> {
+        self.decide(Err(Reason::Cancelled), std::future::pending())
+            .await
     }
 
     /// Confirms the local comparison and waits for the other device.
@@ -284,15 +344,38 @@ impl Confirmation {
         matches: bool,
         cancelled: impl Future<Output = ()>,
     ) -> Result<()> {
-        let approved = matches && Instant::now() < self.deadline;
+        let decision = if matches {
+            Ok(())
+        } else {
+            Err(Reason::Declined)
+        };
+        self.decide(decision, cancelled).await
+    }
+
+    async fn decide(
+        self,
+        decision: std::result::Result<(), Reason>,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let decision = if Instant::now() >= self.deadline {
+            Err(Reason::Expired)
+        } else {
+            decision
+        };
         match self.side {
             Side::Owner(mut stream) => {
-                stream
-                    .write_u8(u8::from(approved))
-                    .await
-                    .map_err(|_| INTERRUPTED)?;
-                if !approved {
-                    return Err(INTERRUPTED);
+                if let Err(reason) = decision {
+                    let _ = stream.write_u8(reason as u8).await;
+                    return Err(reason.message());
+                }
+                if stream.write_u8(1).await.is_err() {
+                    return Err(stream
+                        .read_u8()
+                        .await
+                        .ok()
+                        .and_then(|code| Reason::from_code(code.into()))
+                        .unwrap_or(Reason::Disconnected)
+                        .message());
                 }
                 let result = tokio::select! {
                     biased;
@@ -302,7 +385,9 @@ impl Confirmation {
                 match result {
                     Ok(Ok(SAVED)) => (),
                     Ok(Ok(CONFLICT)) => return Err(PEER_CONFLICT),
-                    Ok(Ok(NOT_SAVED)) => return Err(INTERRUPTED),
+                    Ok(Ok(status)) if Reason::from_code(status.into()).is_some() => {
+                        return Err(terminal_message(status));
+                    }
                     Ok(Ok(FAILED)) => return Err("could not save pairing. Check host storage"),
                     _ => return Err(HOST_UNKNOWN),
                 }
@@ -310,32 +395,29 @@ impl Confirmation {
                 // cannot tell the owner whether the client saved its record.
                 match timeout(COMPLETION_WAIT + Duration::from_secs(1), stream.read_u8()).await {
                     Ok(Ok(OK)) => Ok(()),
-                    Ok(Ok(FAILED)) => Err(
-                        "host saved the peer. The client reported a storage failure. No services granted",
-                    ),
-                    Ok(Ok(DELIVERED)) => Err(
-                        "host saved the peer. Completion delivered, client save unconfirmed. No services granted",
-                    ),
+                    Ok(Ok(FAILED)) => Err(CLIENT_FAILURE),
+                    Ok(Ok(DELIVERED)) => Err(DELIVERY_ONLY),
                     _ => Err(CLIENT_UNKNOWN),
                 }
             }
             Side::Guest(mut guest) => {
-                let result = if approved {
-                    tokio::select! {
-                        biased;
-                        _ = cancelled => Err(INCOMPLETE),
-                        result = timeout_at(self.deadline, guest.complete()) => result.unwrap_or(Err(INCOMPLETE)),
+                let (result, status) = match decision {
+                    Err(reason) => (Err(reason.message()), reason as u32),
+                    Ok(()) => {
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancelled => Err(INCOMPLETE),
+                            result = timeout_at(self.deadline, guest.complete()) => result.unwrap_or(Err(INCOMPLETE)),
+                        };
+                        let status = match result {
+                            Ok(()) => CLIENT_SAVED,
+                            Err(CLIENT_STORAGE) => CLIENT_FAILED,
+                            Err(_) => 0,
+                        };
+                        (result, status)
                     }
-                } else {
-                    Err(INTERRUPTED)
                 };
-                let status = match result {
-                    Ok(()) => CLIENT_SAVED,
-                    Err(CLIENT_STORAGE) => CLIENT_FAILED,
-                    Err(_) => 0,
-                };
-                guest.connection.close(status.into(), b"");
-                guest.client.close().await;
+                guest.shutdown(status).await;
                 result
             }
         }
@@ -343,21 +425,19 @@ impl Confirmation {
 }
 
 impl Guest {
+    async fn shutdown(&mut self, code: u32) {
+        self.connection.close(code.into(), b"");
+        if let Some(client) = self.client.take() {
+            client.close().await;
+        }
+    }
+
     async fn complete(&mut self) -> Result<()> {
-        self.send
-            .write_all(&[CONFIRM])
-            .await
-            .map_err(|_| INTERRUPTED)?;
-        self.send.finish().map_err(|_| INTERRUPTED)?;
+        if self.send.write_all(&[CONFIRM]).await.is_err() || self.send.finish().is_err() {
+            return Err(close_reason(&self.connection).map_or(INCOMPLETE, Reason::message));
+        }
         if !matches!(self.recv.read_to_end(1).await.as_deref(), Ok([COMPLETE])) {
-            return match self.connection.close_reason() {
-                Some(ConnectionError::ApplicationClosed(close))
-                    if close.error_code == DENIED.into() =>
-                {
-                    Err("host declined pairing. Check the host for details")
-                }
-                _ => Err(INCOMPLETE),
-            };
+            return Err(close_reason(&self.connection).map_or(INCOMPLETE, Reason::message));
         }
         self.profile
             .state

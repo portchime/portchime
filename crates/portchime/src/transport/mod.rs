@@ -220,6 +220,14 @@ impl Restricted {
                 } => {
                     let incoming = incoming.ok_or(Error::Closed)?;
                     if let Some(limit) = budget.as_deref_mut() {
+                        // Require a return path before spending a pairing handshake
+                        // or one of the pending slots. Retry does not authenticate a key.
+                        if !incoming.remote_addr_validated() {
+                            if let Err(error) = incoming.retry() {
+                                error.into_incoming().refuse();
+                            }
+                            continue;
+                        }
                         limit.remaining -= 1;
                     }
                     if pending.len() >= MAX_HANDSHAKES {

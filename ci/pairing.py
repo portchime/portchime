@@ -101,7 +101,10 @@ class Screen:
         os.write(self.master, value + b"\n")
 
     def comparison(self):
-        self.wait_for(b"Press Enter to cancel. ")
+        self.wait_for(
+            b"Compare the codes on both screens. Only if they match, type the code shown "
+            b"on the other device into this terminal. Press Enter on a blank line to cancel. "
+        )
         code = re.search(rb"Comparison code  (" + CODE.pattern + rb")", self.screen)
         require(code, "Missing comparison code")
         return code[1]
@@ -126,6 +129,7 @@ class Screen:
             require(not stderr, "Unexpected diagnostic on success")
         else:
             require(SUCCESS not in self.screen, "Cancelled pairing reported success")
+        return stderr
 
 
 @contextmanager
@@ -199,7 +203,27 @@ def ceremony(exe, scenario):
         guest.enter(tokens[0])
         client_code, host_code = guest.comparison(), owner.comparison()
         require(client_code == host_code, "The comparison codes differ")
-        if scenario == "signal":
+        if scenario == "buffered":
+            # Pause only the guest after it has sent Confirm. Complete can arrive
+            # in the UDP socket while the guest cannot save or report its result.
+            guest.enter(host_code)
+            guest.wait_for(b"Waiting for confirmation on both devices...")
+            time.sleep(0.2)
+            guest.child.send_signal(signal.SIGSTOP)
+            try:
+                owner.enter(client_code)
+                result = owner.finish(False)
+                require(b"host saved" in result and b"unconfirmed" in result, "Ambiguous host commit")
+                require(b"Resume the client" in result, "Missing recovery guidance")
+            finally:
+                guest.child.send_signal(signal.SIGCONT)
+            guest.finish(True)
+            require(SUCCESS in guest.screen, "Buffered completion required another invitation")
+            require(tokens[0] not in guest.screen, "Invitation input echoed")
+            return
+        if scenario == "blank":
+            owner.enter(b"")
+        elif scenario == "signal":
             interrupted = time.monotonic()
             guest.child.send_signal(signal.SIGTERM)
         elif scenario == "mismatch":
@@ -208,12 +232,25 @@ def ceremony(exe, scenario):
         else:
             guest.enter(host_code)
             owner.enter(client_code)
-        guest.finish(scenario == "retry")
-        owner.finish(scenario == "retry")
+        guest_result = guest.finish(scenario == "retry")
+        owner_result = owner.finish(scenario == "retry")
+        if scenario != "retry":
+            expected = b"declined" if scenario == "mismatch" else b"cancelled"
+            require(expected in guest_result and expected in owner_result, "Wrong comparison outcome")
         if scenario == "signal":
             require(time.monotonic() - interrupted < 5, "Client signal left the owner waiting")
         require(tokens[0] not in guest.screen, "Invitation input echoed")
         if scenario == "retry":
+            for _ in range(2):
+                late = subprocess.run(
+                    [exe, "--profile", "server", "pair", "cancel"],
+                    capture_output=True,
+                    timeout=LIMIT,
+                )
+                require(
+                    late.returncode == 1 and not late.stdout and b"already completed" in late.stderr,
+                    "Late cancellation misreported completed pairing",
+                )
             require(
                 SUCCESS in owner.screen and SUCCESS in guest.screen,
                 "One or both terminals omitted pairing success",
@@ -242,7 +279,7 @@ def exercise(exe):
             timeout=LIMIT,
         )
         identities = None
-        for scenario in ("mismatch", "signal", "retry", "restart"):
+        for scenario in ("mismatch", "blank", "signal", "buffered", "retry", "restart"):
             print(f"Pairing CLI - {scenario}", flush=True)
             with host(exe):
                 if scenario != "restart":
@@ -252,7 +289,7 @@ def exercise(exe):
             if identities is None:
                 identities = server, client
             require(identities == (server, client) and server != client, "Identity changed")
-            if scenario in ("retry", "restart"):
+            if scenario in ("buffered", "retry", "restart"):
                 require(clients == [(client,)] and servers == [(server,)], "Wrong peer records")
             else:
                 require(not clients and not servers, "Interrupted pairing saved a peer")
