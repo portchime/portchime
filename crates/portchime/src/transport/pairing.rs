@@ -1,0 +1,199 @@
+//! A listener exists only for the lifetime of one invitation.
+
+use super::*;
+
+pub(crate) const ALPN: &[u8] = b"portchime/pair/1";
+
+pub(crate) struct Listener {
+    socket: Restricted,
+    budget: HandshakeBudget,
+}
+
+impl Listener {
+    pub async fn bind(key: SecretKey, address: SocketAddr) -> Result<Self, Error> {
+        let socket = Restricted::bind(key, Route::Direct(address), vec![ALPN.to_vec()]).await?;
+        // Include incomplete and failed handshakes in the invitation budget.
+        Ok(Self {
+            socket,
+            budget: HandshakeBudget {
+                remaining: 32,
+                refill: tokio::time::Instant::now() + Duration::from_secs(1),
+            },
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        let TransportAddr::Ip(addr) = self.socket.address else {
+            unreachable!()
+        };
+        addr
+    }
+
+    pub async fn accept(&mut self) -> Result<Connection, Error> {
+        let connection = self.socket.next_handshake(Some(&mut self.budget)).await?;
+        if connection.remote_id() == self.socket.inner.id() {
+            connection.close(1u32.into(), b"denied");
+            return Err(Error::WrongPeer);
+        }
+        check(connection)
+    }
+
+    pub async fn stop_accepting(&self) {
+        self.socket.inner.set_alpns(Vec::new());
+        self.socket.pending.lock().await.shutdown().await;
+    }
+
+    pub async fn close(&self) {
+        // An unreachable claimant must not hold the owner socket past its two-second timeout.
+        let _ = timeout(Duration::from_millis(500), self.socket.close()).await;
+    }
+}
+
+pub(crate) struct Client(Restricted);
+
+impl Client {
+    pub async fn connect(
+        key: SecretKey,
+        bind: SocketAddr,
+        host: EndpointId,
+        address: SocketAddr,
+    ) -> Result<(Self, Connection), Error> {
+        if !valid_ip(address)
+            || address.port() == 0
+            || bind.is_ipv4() != address.is_ipv4()
+            || key.public() == host
+        {
+            return Err(Error::InvalidRoute);
+        }
+        let socket = Restricted::bind(key, Route::Direct(bind), vec![]).await?;
+        let connection = socket
+            .connect(host, TransportAddr::Ip(address), ALPN)
+            .await?;
+        if connection.remote_id() != host {
+            connection.close(1u32.into(), b"denied");
+            return Err(Error::WrongPeer);
+        }
+        Ok((Self(socket), check(connection)?))
+    }
+
+    pub async fn close(&self) {
+        self.0.close().await;
+    }
+}
+
+fn check(connection: Connection) -> Result<Connection, Error> {
+    if let Err(error) = verify_protocol(negotiated_group(&connection), connection.alpn(), ALPN) {
+        connection.close(1u32.into(), b"denied");
+        return Err(error);
+    }
+    Ok(connection)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::endpoint::ZeroRttStatus;
+    use std::net::Ipv4Addr;
+
+    const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    async fn bare(group: &'static dyn rustls::crypto::SupportedKxGroup) -> iroh::Endpoint {
+        iroh::Endpoint::builder(presets::Empty)
+            .clear_ip_transports()
+            .bind_addr(LOCAL)
+            .unwrap()
+            .crypto_provider(Arc::new(CryptoProvider {
+                kx_groups: vec![group],
+                ..aws_lc_rs::default_provider()
+            }))
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn classical_only_in_either_role_never_gets_a_pairing_stream() {
+        timeout(HANDSHAKE_LIMIT, async {
+            let other = bare(aws_lc_rs::kx_group::X25519).await;
+            let key = SecretKey::generate();
+            let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+            let target =
+                EndpointAddr::from_parts(key.public(), [TransportAddr::Ip(host.address())]);
+            let (client, server) = tokio::join!(other.connect(target, ALPN), host.accept());
+            assert!(client.is_err() && matches!(server, Err(Error::Handshake)));
+            let (client, server) = tokio::join!(
+                Client::connect(
+                    SecretKey::generate(),
+                    LOCAL,
+                    other.id(),
+                    other.bound_sockets()[0]
+                ),
+                async { other.accept().await.unwrap().await }
+            );
+            assert!(matches!(client, Err(Error::Handshake)) && server.is_err());
+            tokio::join!(host.close(), other.close());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resumed_pairing_client_has_no_early_credit() {
+        timeout(HANDSHAKE_LIMIT, async {
+            let client = bare(aws_lc_rs::kx_group::X25519MLKEM768).await;
+            let key = SecretKey::generate();
+            let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+            let target =
+                EndpointAddr::from_parts(key.public(), [TransportAddr::Ip(host.address())]);
+            let (first, accepted) =
+                tokio::join!(client.connect(target.clone(), ALPN), host.accept());
+            let (first, accepted) = (first.unwrap(), accepted.unwrap());
+            accepted.set_max_concurrent_bi_streams(1u32.into());
+            let _first_stream = first.open_bi().await.unwrap();
+            first.close(0u32.into(), b"");
+            accepted.closed().await;
+            let early = client
+                .connect_with_opts(target, ALPN, Default::default())
+                .await
+                .unwrap()
+                .into_0rtt()
+                .unwrap_or_else(|_| panic!("no resumption ticket"));
+            assert!(
+                timeout(Duration::from_millis(100), early.open_bi())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                timeout(Duration::from_millis(100), early.open_uni())
+                    .await
+                    .is_err()
+            );
+            assert!(early.max_datagram_size().is_none());
+            assert_eq!(early.stats().frame_tx.stream, 0);
+            let (done, accepted) = tokio::join!(early.handshake_completed(), host.accept());
+            let ZeroRttStatus::Accepted(resumed) = done.unwrap() else {
+                panic!("did not resume");
+            };
+            let accepted = accepted.unwrap();
+            assert!(accepted.remote_id() == client.id());
+            assert_eq!(accepted.stats().frame_rx.stream, 0);
+            assert_eq!(
+                negotiated_group(&accepted),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+            assert_eq!(accepted.alpn(), ALPN);
+            accepted.set_max_concurrent_bi_streams(1u32.into());
+            let _only_stream = resumed.open_bi().await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(100), resumed.open_bi())
+                    .await
+                    .is_err()
+            );
+            resumed.close(0u32.into(), b"");
+            tokio::join!(client.close(), host.close());
+        })
+        .await
+        .unwrap();
+    }
+}

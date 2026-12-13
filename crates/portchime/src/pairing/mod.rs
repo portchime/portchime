@@ -1,0 +1,367 @@
+//! Pair two protected profiles without sharing either service catalog.
+
+mod server;
+pub(crate) use server::Server;
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream as Admin;
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use zeroize::Zeroizing;
+
+use crate::host::{ClientProfile, admin};
+use crate::protocol::pairing::*;
+use crate::state::{PEER_CONFLICT, Result};
+use crate::transport::{pairing::Client, valid_ip};
+
+const INVITE: u8 = 3;
+const APPROVE: u8 = 4;
+const CANCEL: u8 = 5;
+const OK: u8 = 0;
+const CONFLICT: u8 = 1;
+const FAILED: u8 = 2;
+const SAVED: u8 = 3;
+const DELIVERED: u8 = 4;
+const UNKNOWN: u8 = 5;
+const NOT_SAVED: u8 = 6;
+const COMPLETION_WAIT: Duration = Duration::from_secs(3);
+const ALREADY_SAVED: &str =
+    "the host already saved this peer. Cancellation cannot undo pairing. No services granted";
+const HOST_UNKNOWN: &str =
+    "host save status unknown. Check both devices and retry with the same profiles and labels";
+const CLIENT_UNKNOWN: &str =
+    "host saved the peer. Completion delivery and client save are unconfirmed. No services granted";
+const CLIENT_STORAGE: &str = "pairing incomplete. The host saved this device, but the client could not save the host. Check client storage and retry with the same profiles and labels";
+const UNAVAILABLE: &str =
+    "pairing unavailable. Check that the host is running with host and network enabled";
+const NO_PENDING: &str = "no pending invitation or approval already in progress. Check the host";
+const INCOMPLETE: &str = "pairing incomplete. The host may have saved a peer with no services. Retry with a fresh invitation and the same profiles and labels";
+const UNREACHABLE: &str =
+    "could not verify or reach the invited host. Check the address and request a fresh invitation";
+const CLAIM_WAIT: Duration = Duration::from_secs(5);
+
+fn validate(label: &str) -> Result<()> {
+    if !(1..=32).contains(&label.len())
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(
+            "use 1 to 32 letters, digits, hyphens, underscores, or periods for the local name",
+        );
+    }
+    Ok(())
+}
+
+fn request(dir: &Path, op: u8, arg: &str) -> Result<UnixStream> {
+    let mut stream = admin(dir)?;
+    stream
+        .write_all(&[op, arg.len() as u8])
+        .and_then(|()| stream.write_all(arg.as_bytes()))
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(stream)
+}
+
+/// Returns a single-use secret for display on the owner's private terminal.
+pub fn invite(dir: &Path, bind: IpAddr) -> Result<Zeroizing<String>> {
+    let mut stream = request(dir, INVITE, &bind.to_string())?;
+    let mut status = [0];
+    stream.read_exact(&mut status).map_err(|_| UNAVAILABLE)?;
+    match status[0] {
+        CONFLICT => return Err("invitation already pending. Run 'pair cancel' to start over"),
+        OK => (),
+        _ => return Err("could not issue invitation. Check the local address"),
+    }
+    let mut token = Zeroizing::new([0; TOKEN_LEN]);
+    stream.read_exact(&mut token[..]).map_err(|_| UNAVAILABLE)?;
+    Ok(Zeroizing::new(
+        std::str::from_utf8(&token[..])
+            .map_err(|_| UNAVAILABLE)?
+            .to_owned(),
+    ))
+}
+
+/// Cancels the current invitation and waits for its listener to stop.
+pub fn cancel(dir: &Path) -> Result<()> {
+    let mut stream = request(dir, CANCEL, "")?;
+    let mut response = [0];
+    stream.read_exact(&mut response).map_err(|_| UNAVAILABLE)?;
+    match response[0] {
+        OK => Ok(()),
+        SAVED => Err(ALREADY_SAVED),
+        FAILED => Err(HOST_UNKNOWN),
+        _ => Err(NO_PENDING),
+    }
+}
+
+fn asynchronous(stream: UnixStream) -> Result<Admin> {
+    stream.set_nonblocking(true).map_err(|_| UNAVAILABLE)?;
+    Admin::from_std(stream).map_err(|_| UNAVAILABLE)
+}
+
+/// Waits for the sole claimant. The local label is never sent to the other device.
+pub async fn approve(dir: &Path, label: &str) -> Result<Confirmation> {
+    validate(label)?;
+    let mut stream = asynchronous(request(dir, APPROVE, label)?)?;
+    let deadline = Instant::now() + LIFETIME;
+    let mut code = [0; 4];
+    timeout_at(deadline, async {
+        if stream.read_u8().await.map_err(|_| INTERRUPTED)? != OK {
+            return Err(NO_PENDING);
+        }
+        stream
+            .read_exact(&mut code)
+            .await
+            .map_err(|_| INTERRUPTED)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| EXPIRED)??;
+    Ok(Confirmation {
+        code: display(code),
+        deadline,
+        side: Side::Owner(stream),
+    })
+}
+
+/// Pins the host and route before sending a claim. Creating a profile is explicit
+/// because a lost or locked key must never be replaced on a retry.
+pub async fn join(
+    dir: &Path,
+    create_profile: bool,
+    bind: IpAddr,
+    host: IpAddr,
+    label: &str,
+    invitation: &str,
+) -> Result<Confirmation> {
+    begin(bind, host, label, invitation, || {
+        ClientProfile::open(dir, create_profile)
+    })
+    .await
+}
+
+/// Allows macOS to prompt for an existing client's key. This path cannot create a profile.
+#[cfg(target_os = "macos")]
+pub async fn join_with_keychain_prompt(
+    dir: &Path,
+    bind: IpAddr,
+    host: IpAddr,
+    label: &str,
+    invitation: &str,
+) -> Result<Confirmation> {
+    begin(bind, host, label, invitation, || {
+        ClientProfile::retry_with_prompt(dir)
+    })
+    .await
+}
+
+async fn begin(
+    bind: IpAddr,
+    host: IpAddr,
+    label: &str,
+    invitation: &str,
+    load: impl FnOnce() -> Result<ClientProfile>,
+) -> Result<Confirmation> {
+    validate(label)?;
+    let invitation = Invitation::parse(invitation, host)?;
+    let bind = SocketAddr::new(bind, 0);
+    if !valid_ip(bind) || bind.is_ipv4() != host.is_ipv4() {
+        return Err(INVALID);
+    }
+    let profile = load()?;
+    start(profile, bind, label, invitation).await
+}
+
+pub(crate) async fn start(
+    profile: ClientProfile,
+    bind: SocketAddr,
+    label: &str,
+    invitation: Invitation,
+) -> Result<Confirmation> {
+    profile
+        .state
+        .check_peer(invitation.host.as_bytes(), label)?;
+    let deadline = invitation.deadline;
+    if !invitation.live() {
+        return Err(EXPIRED);
+    }
+    timeout_at(deadline, async {
+        let (client, connection) = Client::connect(
+            profile.key.clone(),
+            bind,
+            invitation.host,
+            invitation.address,
+        )
+        .await
+        .map_err(|_| UNREACHABLE)?;
+        let (send, recv) = timeout(CLAIM_WAIT, async {
+            let (mut send, mut recv) = connection.open_bi().await.map_err(|_| INTERRUPTED)?;
+            send.write_all(&invitation.claim[..])
+                .await
+                .map_err(|_| INTERRUPTED)?;
+            let mut message = [0];
+            recv.read_exact(&mut message)
+                .await
+                .map_err(|_| INTERRUPTED)?;
+            if message != [READY] {
+                return Err(INTERRUPTED);
+            }
+            Ok((send, recv))
+        })
+        .await
+        .map_err(|_| INTERRUPTED)??;
+        let code = invitation.comparison(&connection, profile.key.public())?;
+        Ok(Confirmation {
+            code: display(code),
+            deadline,
+            side: Side::Guest(Box::new(Guest {
+                client,
+                connection,
+                send,
+                recv,
+                profile,
+                label: label.to_owned(),
+            })),
+        })
+    })
+    .await
+    .map_err(|_| EXPIRED)?
+}
+
+struct Guest {
+    client: Client,
+    connection: Connection,
+    send: SendStream,
+    recv: RecvStream,
+    profile: ClientProfile,
+    label: String,
+}
+
+enum Side {
+    Owner(Admin),
+    Guest(Box<Guest>),
+}
+
+/// A comparison is valid only on this connection. Dropping it declines the request.
+pub struct Confirmation {
+    code: String,
+    deadline: Instant,
+    side: Side,
+}
+
+impl Confirmation {
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Ends the prompt if the other party cancels, disconnects, or times out.
+    pub async fn interrupted(&mut self) -> &'static str {
+        tokio::select! {
+            _ = sleep_until(self.deadline) => EXPIRED,
+            _ = async {
+                match &mut self.side {
+                    Side::Owner(stream) => { let _ = stream.read_u8().await; }
+                    Side::Guest(guest) => { let _ = guest.recv.read(&mut [0]).await; }
+                }
+            } => INTERRUPTED,
+        }
+    }
+
+    /// Confirms the local comparison and waits for the other device.
+    pub async fn confirm(self, matches: bool) -> Result<()> {
+        self.confirm_until(matches, std::future::pending()).await
+    }
+
+    /// Withdraws a pending comparison on interruption and flushes the client close.
+    pub async fn confirm_until(
+        self,
+        matches: bool,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let approved = matches && Instant::now() < self.deadline;
+        match self.side {
+            Side::Owner(mut stream) => {
+                stream
+                    .write_u8(u8::from(approved))
+                    .await
+                    .map_err(|_| INTERRUPTED)?;
+                if !approved {
+                    return Err(INTERRUPTED);
+                }
+                let result = tokio::select! {
+                    biased;
+                    result = timeout_at(self.deadline + COMPLETION_WAIT, stream.read_u8()) => result,
+                    _ = cancelled => return Err(HOST_UNKNOWN),
+                };
+                match result {
+                    Ok(Ok(SAVED)) => (),
+                    Ok(Ok(CONFLICT)) => return Err(PEER_CONFLICT),
+                    Ok(Ok(NOT_SAVED)) => return Err(INTERRUPTED),
+                    Ok(Ok(FAILED)) => return Err("could not save pairing. Check host storage"),
+                    _ => return Err(HOST_UNKNOWN),
+                }
+                // Even EOF after SAVED means the host committed. Delivery alone
+                // cannot tell the owner whether the client saved its record.
+                match timeout(COMPLETION_WAIT + Duration::from_secs(1), stream.read_u8()).await {
+                    Ok(Ok(OK)) => Ok(()),
+                    Ok(Ok(FAILED)) => Err(
+                        "host saved the peer. The client reported a storage failure. No services granted",
+                    ),
+                    Ok(Ok(DELIVERED)) => Err(
+                        "host saved the peer. Completion delivered, client save unconfirmed. No services granted",
+                    ),
+                    _ => Err(CLIENT_UNKNOWN),
+                }
+            }
+            Side::Guest(mut guest) => {
+                let result = if approved {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled => Err(INCOMPLETE),
+                        result = timeout_at(self.deadline, guest.complete()) => result.unwrap_or(Err(INCOMPLETE)),
+                    }
+                } else {
+                    Err(INTERRUPTED)
+                };
+                let status = match result {
+                    Ok(()) => CLIENT_SAVED,
+                    Err(CLIENT_STORAGE) => CLIENT_FAILED,
+                    Err(_) => 0,
+                };
+                guest.connection.close(status.into(), b"");
+                guest.client.close().await;
+                result
+            }
+        }
+    }
+}
+
+impl Guest {
+    async fn complete(&mut self) -> Result<()> {
+        self.send
+            .write_all(&[CONFIRM])
+            .await
+            .map_err(|_| INTERRUPTED)?;
+        self.send.finish().map_err(|_| INTERRUPTED)?;
+        if !matches!(self.recv.read_to_end(1).await.as_deref(), Ok([COMPLETE])) {
+            return match self.connection.close_reason() {
+                Some(ConnectionError::ApplicationClosed(close))
+                    if close.error_code == DENIED.into() =>
+                {
+                    Err("host declined pairing. Check the host for details")
+                }
+                _ => Err(INCOMPLETE),
+            };
+        }
+        self.profile
+            .state
+            .save_peer(self.connection.remote_id().as_bytes(), &self.label)
+            .map_err(|_| CLIENT_STORAGE)
+    }
+}

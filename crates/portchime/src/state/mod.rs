@@ -9,7 +9,11 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 pub(crate) type Catalog = BTreeMap<String, SocketAddr>;
 pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 const STORAGE: &str = "could not read or commit profile state. Check storage and retry";
-const SCHEMA: &str = "unsupported or incomplete host profile schema. Keep the directory intact. For a new identity, run host setup with a new --profile directory";
+const SCHEMA: &str = "unsupported or incomplete profile schema. Keep the directory intact. For a new identity, choose a new --profile directory";
+pub(crate) const WRONG_BINDING: &str = "profile or configuration path does not match setup";
+#[cfg(feature = "network")]
+pub(crate) const PEER_CONFLICT: &str =
+    "pairing declined. A different key or name is already paired";
 const MIGRATION: &str = "profile migration failed. Check storage and retry";
 
 pub(crate) struct Profile {
@@ -88,15 +92,44 @@ impl State {
                 },
             )
             .map_err(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => {
-                    "profile or configuration path does not match setup"
-                }
+                rusqlite::Error::QueryReturnedNoRows => WRONG_BINDING,
                 _ => STORAGE,
             })?;
         if profile.id.len() != 32 || !profile.id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(SCHEMA);
         }
         Ok(profile)
+    }
+
+    #[cfg(feature = "network")]
+    pub fn check_peer(&self, key: &[u8; 32], label: &str) -> Result<()> {
+        let conflict = self
+            .0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM peers
+                WHERE (public_key = ?1 AND label != ?2) OR (label = ?2 AND public_key != ?1))",
+                params![key, label],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| STORAGE)?;
+        if conflict {
+            return Err(PEER_CONFLICT);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "network")]
+    pub fn save_peer(&mut self, key: &[u8; 32], label: &str) -> Result<()> {
+        self.check_peer(key, label)?;
+        // The profile holds an exclusive writer lock. Retrying a lost reply with
+        // the same key and label leaves the original approval time unchanged.
+        self.0
+            .execute(
+                "INSERT INTO peers VALUES (?1, ?2, unixepoch()) ON CONFLICT(public_key) DO NOTHING",
+                params![key, label],
+            )
+            .map_err(|_| STORAGE)?;
+        Ok(())
     }
 
     pub fn activate(&mut self, services: &Catalog) -> Result<()> {
@@ -112,7 +145,7 @@ impl State {
 
 fn version(db: &Connection) -> Result<u32> {
     match db.query_row("PRAGMA user_version", [], |row| row.get(0)) {
-        Ok(v @ (1 | 2)) => Ok(v),
+        Ok(v @ 1..=3) => Ok(v),
         Ok(_) => Err(SCHEMA),
         Err(_) => Err(STORAGE),
     }
@@ -132,6 +165,18 @@ fn migrate(tx: &Transaction<'_>) -> Result<()> {
         ) STRICT;
         CREATE UNIQUE INDEX active_name ON services(name) WHERE active = 1;
         PRAGMA user_version = 2;",
+        )
+        .map_err(|_| MIGRATION)?;
+    }
+    // Host and client profiles share the peer schema. Only a host has a catalog binding.
+    if version(tx)? == 2 {
+        tx.execute_batch(
+            "CREATE TABLE peers (
+                public_key BLOB PRIMARY KEY CHECK(length(public_key) = 32),
+                label TEXT UNIQUE NOT NULL CHECK(length(label) BETWEEN 1 AND 32),
+                approved_at INTEGER NOT NULL
+             ) STRICT;
+             PRAGMA user_version = 3;",
         )
         .map_err(|_| MIGRATION)?;
     }
@@ -255,6 +300,38 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_v2_preserves_the_bound_profile_and_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("db");
+        let mut state = setup(&path);
+        let catalog = crate::parse_services("services:\n  web: 127.0.0.1:1").unwrap();
+        state.activate(&catalog).unwrap();
+        state
+            .0
+            .execute_batch(
+                "DROP TABLE peers; PRAGMA user_version = 2; UPDATE services SET revision = 7;",
+            )
+            .unwrap();
+        let original = record(&state, "web");
+        drop(state);
+
+        let mut state = State::open(&path).unwrap();
+        assert_eq!(version(&state.0), Ok(2));
+        assert_eq!(state.profile(&path, &path).unwrap().public_key, [1; 32]);
+        state.activate(&catalog).unwrap();
+        assert_eq!(version(&state.0), Ok(3));
+        assert_eq!(record(&state, "web"), original);
+        assert_eq!(
+            state
+                .0
+                .query_row("SELECT count(*) FROM peers", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert!(!state.0.table_exists(None, "grants").unwrap());
+    }
+
+    #[test]
     fn failed_writes_rollback_the_entire_catalog() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("db");
@@ -332,7 +409,7 @@ mod tests {
             let mut state = State::open(&path).unwrap();
             assert!(state.profile(&path, &path).is_ok());
             if committed {
-                assert_eq!(version(&state.0), Ok(2));
+                assert_eq!(version(&state.0), Ok(3));
                 let count: i64 = state
                     .0
                     .query_row("SELECT count(*) FROM services", [], |row| row.get(0))

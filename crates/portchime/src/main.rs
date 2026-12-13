@@ -5,6 +5,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+#[cfg(all(feature = "host", feature = "network"))]
+mod pair_cli;
+
 const STARTER: &str = r#"# Use a numeric loopback address so that Portchime can validate each service offline.
 services:
   web: "127.0.0.1:8080"
@@ -25,7 +28,7 @@ struct Cli {
     config: PathBuf,
 
     #[cfg(feature = "host")]
-    /// Private host directory (defaults to $HOME/.portchime)
+    /// Private profile directory (defaults to $HOME/.portchime)
     #[arg(long, global = true, value_name = "DIR")]
     profile: Option<PathBuf>,
 
@@ -50,6 +53,10 @@ enum Command {
     #[cfg(feature = "host")]
     /// Check the running local host and report unapplied changes
     Status,
+    #[cfg(all(feature = "host", feature = "network"))]
+    /// Pair two devices without granting access to any service
+    #[command(subcommand)]
+    Pair(pair_cli::PairCommand),
 }
 
 #[cfg(feature = "host")]
@@ -117,6 +124,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err(format!("could not write licenses: {err}"));
             }
         }
+        #[cfg(all(feature = "host", feature = "network"))]
+        Command::Pair(command) => pair_cli::run(command, &profile(cli.profile)?)?,
         #[cfg(feature = "host")]
         Command::Host(command) => {
             use portchime::host;
@@ -188,7 +197,18 @@ fn run(cli: Cli) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        // Clap can include an invitation pasted in the wrong place in its diagnostic.
+        #[cfg(all(feature = "host", feature = "network"))]
+        if error.use_stderr() && std::env::args_os().skip(1).any(|arg| arg == "pair") {
+            eprintln!(
+                "error: invalid pairing arguments. See 'portchime pair --help'. Enter invitations only at the private prompt."
+            );
+            std::process::exit(2);
+        }
+        error.exit()
+    });
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");

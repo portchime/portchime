@@ -4,6 +4,8 @@
 compile_error!("The host feature requires macOS or Linux.");
 
 mod config;
+#[cfg(feature = "network")]
+mod protocol;
 pub use config::read_services;
 
 #[cfg(all(feature = "host", any(target_os = "linux", target_os = "macos")))]
@@ -17,6 +19,8 @@ use std::net::SocketAddr;
 use serde_core::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde_saphyr::{MergeKeyPolicy, Tagged, budget, options};
 
+#[cfg(all(feature = "host", feature = "network"))]
+pub mod pairing;
 #[cfg(feature = "network")]
 pub mod transport;
 

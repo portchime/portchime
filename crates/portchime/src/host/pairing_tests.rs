@@ -1,0 +1,732 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::thread;
+
+use iroh::{SecretKey, TransportAddr};
+use rusqlite::Connection;
+use tokio::time::timeout;
+
+use super::*;
+use crate::pairing::{Confirmation, approve, cancel, invite, start};
+use crate::protocol::pairing::{Invitation, display};
+use crate::transport::{Endpoint, Route, pairing::Client};
+
+const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOCAL: SocketAddr = SocketAddr::new(IP, 0);
+const LIMIT: Duration = Duration::from_secs(10);
+
+// Real profiles, locks, local administration, and transport with an in-memory
+// seed provider. Tests must never access the developer's system key store.
+#[derive(Clone)]
+struct Device {
+    dir: PathBuf,
+    key: SecretKey,
+}
+
+impl Device {
+    fn new(root: &Path, name: &str, config: &Path) -> Self {
+        let dir = paths::directory(&root.join(name), true).unwrap();
+        let database = paths::database(&dir, true).unwrap();
+        paths::create_database(&database).unwrap();
+        let key = SecretKey::generate();
+        let profile = Profile {
+            id: "a".repeat(32),
+            public_key: *key.public().as_bytes(),
+        };
+        State::open(&database)
+            .unwrap()
+            .initialize(&dir, config, &profile)
+            .unwrap();
+        Self { dir, key }
+    }
+
+    fn identity(&self, _: &str) -> Result<identity::Identity> {
+        identity::Identity::from_bytes(&self.key.to_bytes())
+    }
+
+    fn client(&self) -> ClientProfile {
+        ClientProfile::load(&self.dir, |id| self.identity(id)).unwrap()
+    }
+
+    fn db(&self) -> Connection {
+        Connection::open(self.dir.join("host.sqlite")).unwrap()
+    }
+
+    fn peers(&self) -> Vec<([u8; 32], String)> {
+        let db = self.db();
+        assert!(!db.table_exists(None, "grants").unwrap());
+        db.prepare("SELECT public_key, label FROM peers WHERE approved_at > 0")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+}
+
+struct Lab {
+    host: Device,
+    client: Device,
+    service: TcpListener,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+    root: tempfile::TempDir,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let config = root.path().canonicalize().unwrap().join("web.yml");
+        let service = TcpListener::bind(LOCAL).unwrap();
+        service.set_nonblocking(true).unwrap();
+        fs::write(
+            &config,
+            format!("services:\n  web: {}", service.local_addr().unwrap()),
+        )
+        .unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let host = Device::new(root.path(), "h", &config);
+        let client = Device::new(root.path(), "c", Path::new(""));
+        let mut lab = Self {
+            root,
+            host,
+            client,
+            service,
+            worker: None,
+        };
+        lab.run();
+        lab
+    }
+
+    fn run(&mut self) {
+        self.run_for(crate::protocol::pairing::LIFETIME);
+    }
+
+    fn run_for(&mut self, lifetime: Duration) {
+        let mut host = Host::open(
+            &self.host.dir,
+            &self.root.path().join("web.yml"),
+            |id| self.host.identity(id),
+            catalog,
+        )
+        .unwrap();
+        host.pairing.lifetime = lifetime;
+        self.worker = Some(thread::spawn(move || host.serve()));
+    }
+
+    fn stop(&mut self) {
+        stop(&self.host.dir).unwrap();
+        self.worker.take().unwrap().join().unwrap().unwrap();
+        assert_eq!(
+            self.service.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+    }
+
+    fn issue(&self) -> Invitation {
+        let text = invite(&self.host.dir, IP).unwrap();
+        let invitation = Invitation::parse(&text, IP).unwrap();
+        assert_eq!(invitation.host, self.host.key.public());
+        invitation
+    }
+
+    async fn codes(&self) -> (Confirmation, Confirmation) {
+        let token = self.issue();
+        let (host, client) = tokio::try_join!(
+            approve(&self.host.dir, "phone"),
+            start(self.client.client(), LOCAL, "laptop", token)
+        )
+        .unwrap();
+        assert!(host.code() == client.code());
+        (host, client)
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            let _ = stop(&self.host.dir);
+        }
+    }
+}
+
+#[test]
+fn client_creation_and_loading_preserve_host_binding_and_lock() {
+    let mut lab = Lab::new();
+    for running in [true, false] {
+        if !running {
+            lab.stop();
+        }
+        let dir = &lab.host.dir;
+        assert!(ClientProfile::load(dir, |_| panic!("unexpected key lookup")).is_err());
+        assert!(
+            initialize(
+                dir,
+                Path::new(""),
+                |_, _| panic!("unexpected key write"),
+                |_| panic!("unexpected key lookup")
+            )
+            .is_err()
+        );
+    }
+    lab.run();
+    assert_eq!(status(&lab.host.dir).unwrap().services, 1);
+    let client = lab.client.client();
+    assert!(ClientProfile::load(&lab.client.dir, |_| panic!("second writer")).is_err());
+    drop(client);
+    assert!(ClientProfile::load(&lab.client.dir, |id| lab.host.identity(id)).is_err());
+}
+
+#[tokio::test]
+async fn only_the_atomic_winner_can_pair_and_a_replacement_key_cannot_take_its_label() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let other = Device::new(lab.root.path(), "other", Path::new(""));
+        let invitation = lab.issue();
+        assert!(invite(&lab.host.dir, IP).is_err());
+        let duplicate = Invitation::parse(&invitation.encode(), IP).unwrap();
+        let (a, b) = tokio::join!(
+            start(lab.client.client(), LOCAL, "laptop", invitation),
+            start(other.client(), LOCAL, "laptop", duplicate),
+        );
+        let (winner, loser, pending) = match (a, b) {
+            (Ok(p), Err(_)) => (&lab.client, &other, p),
+            (Err(_), Ok(p)) => (&other, &lab.client, p),
+            _ => panic!("expected exactly one claimant"),
+        };
+        let owner = approve(&lab.host.dir, "phone").await.unwrap();
+        assert!(pending.code() == owner.code());
+        tokio::try_join!(owner.confirm(true), pending.confirm(true)).unwrap();
+        let expected = *winner.key.public().as_bytes();
+        assert!(winner.peers() == [(*lab.host.key.public().as_bytes(), "laptop".into())]);
+        assert!(loser.peers().is_empty());
+        let loser = loser.clone();
+        let loser_profile = loser.client();
+        lab.stop();
+        assert!(lab.host.peers() == [(expected, "phone".into())]);
+        lab.run();
+        let request = start(loser_profile, LOCAL, "laptop", lab.issue())
+            .await
+            .unwrap();
+        let host = approve(&lab.host.dir, "phone").await.unwrap();
+        let (a, b) = tokio::join!(host.confirm(true), request.confirm(true));
+        assert!(a.is_err_and(|reason| reason.contains("different key")));
+        assert!(b.is_err_and(|reason| reason.contains("declined")));
+        lab.stop();
+        assert!(lab.host.peers() == [(expected, "phone".into())]);
+        assert!(loser.peers().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn decline_cancel_and_restart_consume_claims_without_losing_the_client_identity() {
+    let mut lab = Lab::new();
+    for action in 0..4 {
+        timeout(LIMIT, async {
+            let (mut owner, mut client) = lab.codes().await;
+            match action {
+                0 | 1 => {
+                    let (a, b) =
+                        tokio::join!(owner.confirm(action == 0), client.confirm(action == 1));
+                    assert!(a.is_err() && b.is_err());
+                }
+                _ => {
+                    if action == 2 {
+                        cancel(&lab.host.dir).unwrap();
+                    } else {
+                        lab.stop();
+                    }
+                    tokio::join!(owner.interrupted(), client.interrupted());
+                    drop(client);
+                }
+            }
+            if lab.worker.is_some() {
+                lab.stop();
+            }
+            assert!(lab.host.peers().is_empty());
+            assert!(lab.client.peers().is_empty());
+            lab.run();
+            assert!(approve(&lab.host.dir, "phone").await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+    timeout(LIMIT, async {
+        let (a, b) = lab.codes().await;
+        tokio::try_join!(a.confirm(true), b.confirm(true)).unwrap();
+        lab.stop();
+        assert!(lab.host.peers()[0].0 == *lab.client.key.public().as_bytes());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn session_wrong_pin_bad_secret_and_replayed_claim_cannot_enter_pairing() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let old = lab.issue();
+        cancel(&lab.host.dir).unwrap();
+        let pending = lab.issue();
+        let address = pending.address;
+        let session = Endpoint::bind(lab.client.key.clone(), pending.host, Route::Direct(LOCAL))
+            .await
+            .unwrap();
+        assert!(session.connect(TransportAddr::Ip(address)).await.is_err());
+        session.close().await;
+        assert!(
+            Client::connect(
+                lab.client.key.clone(),
+                LOCAL,
+                SecretKey::generate().public(),
+                address
+            )
+            .await
+            .is_err()
+        );
+        let mut bad = pending.claim.clone();
+        bad[47] ^= 1;
+        for claim in [old.claim, bad] {
+            let (endpoint, connection) =
+                Client::connect(SecretKey::generate(), LOCAL, pending.host, address)
+                    .await
+                    .unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&claim[..]).await.unwrap();
+            assert!(recv.read_exact(&mut [0]).await.is_err());
+            endpoint.close().await;
+        }
+        let (endpoint, connection) =
+            Client::connect(lab.client.key.clone(), LOCAL, pending.host, address)
+                .await
+                .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&pending.claim[..]).await.unwrap();
+        let mut ready = [0];
+        recv.read_exact(&mut ready).await.unwrap();
+        assert_eq!(ready, [1]);
+        let owner = approve(&lab.host.dir, "phone").await.unwrap();
+        let context = [
+            &[1u8][..],
+            &pending.claim[..16],
+            pending.host.as_bytes(),
+            lab.client.key.public().as_bytes(),
+        ]
+        .concat();
+        let mut code = [0; 4];
+        connection
+            .export_keying_material(&mut code, b"EXPORTER-portchime-compare-v1", &context)
+            .unwrap();
+        assert!(owner.code() == display(code));
+        assert!(
+            timeout(Duration::from_millis(80), connection.open_bi())
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(80), connection.open_uni())
+                .await
+                .is_err()
+        );
+        send.write_all(&[2, 0]).await.unwrap();
+        send.finish().unwrap();
+        assert!(owner.confirm(true).await.is_err());
+        endpoint.close().await;
+        lab.stop();
+        assert!(lab.host.peers().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_completion_retries_only_the_original_identity_and_label() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        drop(lab.client.client());
+        // Stop the client commit after it receives the authenticated completion.
+        lab.client.db().execute_batch(
+            "CREATE TRIGGER fault BEFORE INSERT ON peers BEGIN SELECT RAISE(ABORT, 'private-marker'); END;"
+        ).unwrap();
+        let (owner, client) = lab.codes().await;
+        let (host_result, guest_result) = tokio::join!(owner.confirm(true), client.confirm(true));
+        assert!(host_result.is_err_and(|reason| reason.contains("host saved") && reason.contains("storage")));
+        assert!(guest_result.is_err_and(|e| e.contains("incomplete") && !e.contains("private-marker")));
+        lab.stop();
+        let saved = lab.host.peers();
+        assert_eq!(saved.len(), 1);
+        assert!(lab.client.peers().is_empty());
+        lab.client.db().execute_batch("DROP TRIGGER fault").unwrap();
+        lab.run();
+        let (owner, client) = lab.codes().await;
+        tokio::try_join!(owner.confirm(true), client.confirm(true)).unwrap();
+        lab.stop();
+        assert!(saved == lab.host.peers());
+        assert!(lab.client.peers()[0].0 == *lab.host.key.public().as_bytes());
+        let profile = lab.client.client();
+        assert!(profile.state.check_peer(lab.host.key.public().as_bytes(), "other").is_err());
+        assert!(profile.state.check_peer(SecretKey::generate().public().as_bytes(), "laptop").is_err());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_host_write_never_completes_the_client() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        lab.stop();
+        lab.host.db().execute_batch(
+            "CREATE TRIGGER fault BEFORE INSERT ON peers BEGIN SELECT RAISE(ABORT, 'private-marker'); END;"
+        ).unwrap();
+        lab.run();
+        let (owner, client) = lab.codes().await;
+        let (a, b) = tokio::join!(owner.confirm(true), client.confirm(true));
+        assert!(a.is_err_and(|e| e.contains("storage") && !e.contains("private-marker")));
+        assert!(b.is_err_and(|reason| reason.contains("declined")));
+        lab.stop();
+        assert!(lab.host.peers().is_empty());
+        assert!(lab.client.peers().is_empty());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "run in release mode on an idle machine"]
+async fn compare_code_display() {
+    use std::time::Instant;
+
+    async fn measure(pairing: bool) -> Duration {
+        let mut lab = Lab::new();
+        let profile = lab.client.client();
+        let host_key = lab.host.key.clone();
+        let guest_key = lab.client.key.clone();
+        let start_time = Instant::now();
+        if pairing {
+            let token = lab.issue();
+            let (owner, client) = tokio::try_join!(
+                approve(&lab.host.dir, "phone"),
+                start(profile, LOCAL, "laptop", token)
+            )
+            .unwrap();
+            // Both prompts have the formatted code. Exclude human response time.
+            assert!(owner.code() == client.code());
+            let elapsed = start_time.elapsed();
+            cancel(&lab.host.dir).unwrap();
+            lab.stop();
+            elapsed
+        } else {
+            let host = Endpoint::bind(host_key, guest_key.public(), Route::Direct(LOCAL))
+                .await
+                .unwrap();
+            let client = Endpoint::bind(guest_key, lab.host.key.public(), Route::Direct(LOCAL))
+                .await
+                .unwrap();
+            let (a, _b) = tokio::try_join!(client.connect(host.address()), host.accept()).unwrap();
+            let elapsed = start_time.elapsed();
+            a.close(0u32.into(), b"");
+            tokio::join!(client.close(), host.close());
+            lab.stop();
+            elapsed
+        }
+    }
+    let mut samples = [Vec::new(), Vec::new()];
+    for i in 0..=30 {
+        for (index, times) in samples.iter_mut().enumerate() {
+            let elapsed = timeout(LIMIT, measure(index == 1)).await.unwrap();
+            if i > 0 {
+                times.push(elapsed);
+            }
+        }
+    }
+    let [baseline, candidate] = samples.map(|mut times| {
+        times.sort();
+        let median = (times[14] + times[15]) / 2;
+        println!("median {median:?}, slowest {:?}", times[29]);
+        median
+    });
+    assert!(candidate <= baseline + Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn lost_reply_after_host_commit_never_installs_client_trust() {
+    use crate::transport::pairing::Listener;
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        lab.stop();
+        let mut listener = Listener::bind(lab.host.key.clone(), LOCAL).await.unwrap();
+        let token = Invitation::issue(lab.host.key.public(), listener.address()).unwrap();
+        let claim = token.claim.clone();
+        let guest = async {
+            let pending = start(lab.client.client(), LOCAL, "laptop", token)
+                .await
+                .unwrap();
+            assert!(
+                pending
+                    .confirm(true)
+                    .await
+                    .is_err_and(|reason| reason.contains("incomplete"))
+            );
+        };
+        let host = async {
+            let connection = listener.accept().await.unwrap();
+            connection.set_max_concurrent_bi_streams(1u32.into());
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            let mut bytes = [0u8; 48];
+            recv.read_exact(&mut bytes).await.unwrap();
+            assert!(bytes == *claim);
+            send.write_all(&[1]).await.unwrap();
+            assert_eq!(recv.read_to_end(1).await.unwrap(), [2]);
+            let mut state = State::open(&paths::database(&lab.host.dir, false).unwrap()).unwrap();
+            state
+                .save_peer(connection.remote_id().as_bytes(), "phone")
+                .unwrap();
+            connection.close(1u32.into(), b"");
+            listener.close().await;
+        };
+        tokio::join!(guest, host);
+        assert_eq!(lab.host.peers().len(), 1);
+        assert!(lab.client.peers().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closing_the_owner_prompt_while_waiting_withdraws_confirmation() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let (owner, mut client) = lab.codes().await;
+        assert!(
+            timeout(Duration::from_millis(80), owner.confirm(true))
+                .await
+                .is_err()
+        );
+        client.interrupted().await;
+        drop(client);
+        lab.stop();
+        assert!(lab.host.peers().is_empty());
+        assert!(lab.client.peers().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_transport_ack_cannot_confirm_a_client_save() {
+    for action in ["cancel", "stop", "disconnect", "no report"] {
+        timeout(LIMIT, async {
+            let mut lab = Lab::new();
+            if action == "no report" {
+                // The host deadline expires after commit but before the bounded report wait.
+                lab.stop();
+                lab.run_for(Duration::from_secs(2));
+            }
+            drop(lab.client.client());
+            let invitation = lab.issue();
+            let (endpoint, connection) = Client::connect(
+                lab.client.key.clone(),
+                LOCAL,
+                invitation.host,
+                invitation.address,
+            )
+            .await
+            .unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&invitation.claim[..]).await.unwrap();
+            let mut ready = [0];
+            recv.read_exact(&mut ready).await.unwrap();
+            assert_eq!(ready, [1]);
+            let owner = approve(&lab.host.dir, "phone").await.unwrap();
+            send.write_all(&[2]).await.unwrap();
+            send.finish().unwrap();
+            let (result, ()) = tokio::join!(owner.confirm(true), async {
+                // Receiving Complete proves the host committed. Withhold the
+                // client's application report even when QUIC acknowledges it.
+                assert_eq!(recv.read_to_end(1).await.unwrap(), [3]);
+                match action {
+                    "cancel" => {
+                        assert!(cancel(&lab.host.dir).unwrap_err().contains("already saved"))
+                    }
+                    "stop" => lab.stop(),
+                    "disconnect" => connection.close(0u32.into(), b""),
+                    _ => (),
+                }
+            });
+            let message = result.unwrap_err();
+            assert!(
+                message.contains("host saved") && message.contains("unconfirmed"),
+                "{message}"
+            );
+            if action == "no report" {
+                assert!(message.contains("delivered"));
+            }
+            endpoint.close().await;
+            if lab.worker.is_some() {
+                lab.stop();
+            }
+            lab.run();
+            lab.stop();
+            assert!(lab.host.peers() == [(*lab.client.key.public().as_bytes(), "phone".into())]);
+            assert!(lab.client.peers().is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expired_claim_closes_both_prompts_and_keeps_storage_empty() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        lab.stop();
+        lab.run_for(Duration::from_secs(1));
+        let (mut owner, mut guest) = lab.codes().await;
+        tokio::join!(owner.interrupted(), guest.interrupted());
+        assert!(owner.confirm(true).await.is_err());
+        assert!(guest.confirm(true).await.is_err());
+        lab.stop();
+        lab.run();
+        lab.stop();
+        assert!(lab.host.peers().is_empty());
+        assert!(lab.client.peers().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_an_unclaimed_invitation_allows_a_replacement_prompt() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let token = lab.issue();
+        assert!(
+            timeout(Duration::from_millis(80), approve(&lab.host.dir, "lost"))
+                .await
+                .is_err()
+        );
+        let (host, guest) = tokio::try_join!(
+            approve(&lab.host.dir, "phone"),
+            start(lab.client.client(), LOCAL, "laptop", token)
+        )
+        .unwrap();
+        assert!(host.code() == guest.code());
+        assert!(approve(&lab.host.dir, "other").await.is_err());
+        tokio::try_join!(host.confirm(true), guest.confirm(true)).unwrap();
+        lab.stop();
+        assert!(lab.host.peers() == [(*lab.client.key.public().as_bytes(), "phone".into())]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ipv6_comparison_and_reciprocal_storage() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let ip = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let token = Invitation::parse(&invite(&lab.host.dir, ip).unwrap(), ip).unwrap();
+        let (host, guest) = tokio::try_join!(
+            approve(&lab.host.dir, "phone"),
+            start(lab.client.client(), SocketAddr::new(ip, 0), "laptop", token)
+        )
+        .unwrap();
+        assert!(host.code() == guest.code());
+        tokio::try_join!(host.confirm(true), guest.confirm(true)).unwrap();
+        lab.stop();
+        assert!(lab.host.peers()[0].0 == *lab.client.key.public().as_bytes());
+        assert!(lab.client.peers()[0].0 == *lab.host.key.public().as_bytes());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn hitting_both_claim_limits_preserves_the_pending_winner() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let invitation = lab.issue();
+        let connect = |key| Client::connect(key, LOCAL, invitation.host, invitation.address);
+        let (client, connection) = connect(lab.client.key.clone()).await.unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(&invitation.claim[..16]).await.unwrap();
+        let repeated = SecretKey::generate();
+        let mut stalls = Vec::new();
+        for i in 0..7 {
+            let key = if i < 3 {
+                repeated.clone()
+            } else {
+                SecretKey::generate()
+            };
+            let (ep, c) = connect(key).await.unwrap();
+            let streams = c.open_bi().await.unwrap();
+            stalls.push((ep, c, streams));
+            if i == 2 {
+                let (_ep, extra) = connect(repeated.clone()).await.unwrap();
+                assert!(extra.open_bi().await.is_err());
+            }
+        }
+        let (_ep, extra) = connect(SecretKey::generate()).await.unwrap();
+        assert!(extra.open_bi().await.is_err());
+        send.write_all(&invitation.claim[16..]).await.unwrap();
+        let mut ready = [0];
+        recv.read_exact(&mut ready).await.unwrap();
+        assert_eq!(ready, [1]);
+        let owner = approve(&lab.host.dir, "phone").await.unwrap();
+        assert!(
+            owner.code()
+                == display(
+                    invitation
+                        .comparison(&connection, lab.client.key.public())
+                        .unwrap()
+                )
+        );
+        assert!(owner.confirm(false).await.is_err());
+        client.close().await;
+        lab.stop();
+        assert!(lab.host.peers().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_burst_of_bad_handshakes_does_not_consume_the_invitation() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let invitation = lab.issue();
+        for _ in 0..33 {
+            let wrong = SecretKey::generate().public();
+            assert!(
+                Client::connect(SecretKey::generate(), LOCAL, wrong, invitation.address)
+                    .await
+                    .is_err()
+            );
+        }
+        let (host, guest) = tokio::try_join!(
+            approve(&lab.host.dir, "phone"),
+            start(lab.client.client(), LOCAL, "laptop", invitation)
+        )
+        .unwrap();
+        assert!(host.code() == guest.code());
+        tokio::try_join!(host.confirm(true), guest.confirm(true)).unwrap();
+        lab.stop();
+        assert_eq!(lab.host.peers().len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn client_retry_keeps_the_existing_identity_and_checks_the_original_binding() {
+    let lab = Lab::new();
+    let denied = ClientProfile::load(&lab.client.dir, |_| Err(identity::KEYCHAIN_DENIED));
+    assert!(denied.is_err_and(|e| e.contains("pair join with --allow-keychain-prompt")));
+    let original = lab.client.client();
+    assert!(original.key.public() == lab.client.key.public());
+    drop(original);
+    assert!(ClientProfile::load(&lab.client.dir, |id| lab.host.identity(id)).is_err());
+    assert!(lab.client.peers().is_empty());
+    assert!(ClientProfile::retry_with_prompt(&lab.root.path().join("missing")).is_err());
+}
