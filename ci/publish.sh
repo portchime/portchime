@@ -18,9 +18,9 @@ if [[ ! $release_id =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 
-assets=(SHA256SUMS "portchime-${TAG#v}-x86_64-unknown-linux-musl.tar.gz"
-        "portchime-${TAG#v}-aarch64-apple-darwin.tar.gz")
-sha256sum -c SHA256SUMS
+assets=(portchime-linux-x86_64 portchime-macos-arm64 LICENSES.txt)
+sha256sum "${assets[@]}" | diff -u SHA256SUMS -
+assets+=(SHA256SUMS)
 gh release upload "$TAG" --clobber "${assets[@]}"
 
 # The release must contain exactly the files that were attested.

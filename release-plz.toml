@@ -2,6 +2,23 @@
 release_always = false
 git_release_type = "auto"
 git_release_draft = true
+git_release_body = '''
+## Installation
+
+Download `portchime-macos-arm64` for Apple silicon or `portchime-linux-x86_64` for Linux x86-64. Follow the [verification steps for {{ version }}](https://github.com/portchime/portchime/blob/v{{ version }}/README.md#precompiled-cli) before installing the executable.
+
+From the download directory, run the following commands to install Portchime for the current user. On Linux, replace `portchime-macos-arm64` with `portchime-linux-x86_64`.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 portchime-macos-arm64 "$HOME/.local/bin/portchime"
+"$HOME/.local/bin/portchime" --version
+```
+
+## Changes
+
+{{ changelog }}
+'''
 git_tag_name = "v{{ version }}"
 changelog_path = "CHANGELOG.md"
 dependencies_update = false

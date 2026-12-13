@@ -16,6 +16,7 @@ RECOVERY_FILES = {
     "ci/publish.sh",
     "ci/release.py",
     "ci/sign-macos.sh",
+    "ci/test_publish.py",
     "ci/test_release.py",
     "ci/test_sign_macos.py",
 }

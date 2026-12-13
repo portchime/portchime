@@ -75,20 +75,20 @@ Each subsequent alpha release increments the numeric suffix once. To promote a r
 
 ### Binary Distribution
 
-The [packaging script](ci/package.sh) checks the file list in the actual crate and installs the CLI from the extracted crate offline. Each build packages the executable, README, and license, then extracts the archive and tests the CLI.
+The [packaging script](ci/package.sh) checks the contents of the crate, installs the CLI from the extracted crate offline, and tests the executable under its download name. The filenames stay the same across releases so that installation scripts only need to specify the version in the release URL.
 
-| Runner | Rust Target | Archive |
+| Runner | Rust Target | Executable |
 | --- | --- | --- |
-| Linux x86-64 | `x86_64-unknown-linux-musl` | `portchime-<version>-x86_64-unknown-linux-musl.tar.gz` |
-| macOS ARM64 | `aarch64-apple-darwin` | `portchime-<version>-aarch64-apple-darwin.tar.gz` |
+| Linux x86-64 | `x86_64-unknown-linux-musl` | `portchime-linux-x86_64` |
+| macOS ARM64 | `aarch64-apple-darwin` | `portchime-macos-arm64` |
 
-The Linux binary uses musl to avoid a dependency on the runner's version of glibc. To reproduce a build on the corresponding platform, run `rustup target add <target>`, `cargo fetch --locked`, and `bash ci/package.sh <target>` from the repository root. The archive is written to `target/dist`.
+The Linux binary uses musl to avoid a dependency on the runner's version of glibc. To reproduce a build on the corresponding platform, run `rustup target add <target>`, `cargo fetch --locked`, and `bash ci/package.sh <target>` from the repository root. The script writes the executable and the output of `--licenses` to `target/dist`. Note that local packaging does not require Apple credentials.
 
 Both builds run from the same merge commit with read-only repository access. A separate macOS job runs the [signing script](ci/sign-macos.sh) so that the build and test processes have no access to the Apple credentials. The script signs the tested executable as `com.portchime.cli` with the hardened runtime and a secure timestamp. Apple accepts ZIP files for [notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/), so the script submits a temporary ZIP containing only the signed executable.
 
-The script checks Apple's acceptance, the ZIP digest, and the executable's code directory hash before packaging the signed CLI with the original README and license. Note that Apple publishes the ticket for a standalone executable online because the ticket cannot be stapled to the binary. The job extracts the final archive, checks the ticket online, and verifies the CLI version after removing the credentials.
+The script checks Apple's acceptance, the ZIP digest, and the executable's code directory hash before passing the signed executable to the publishing job. Note that Apple publishes the ticket online because the ticket cannot be stapled to a standalone executable. After removing the credentials, the job checks the ticket online and verifies the CLI version and embedded license text.
 
-The publishing job downloads only the Linux archive and the signed macOS archive, generates `SHA256SUMS`, and creates [GitHub attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) for all three files. The workflow uses the built-in GitHub token for attestations and the existing `crates-io` environment for Trusted Publishing.
+The publishing job generates `SHA256SUMS` for the Linux executable, the signed macOS executable, and `LICENSES.txt`. The workflow creates [GitHub attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) for all four files and uses the `crates-io` environment for Trusted Publishing. The [release notes template](release-plz.toml) links to the README at the release tag so that the instructions match the downloads.
 
 Release-plz publishes the crate, creates the version tag, and opens a draft GitHub release. The [upload script](ci/publish.sh) verifies the tag, uploads the files, and compares the names and SHA-256 digests GitHub reports with the local files before publishing the draft. This order allows [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) to be enabled. GitHub marks versions with a prerelease suffix as prereleases.
 
@@ -97,7 +97,7 @@ Release-plz publishes the crate, creates the version tag, and opens a draft GitH
 If notarization fails, use the submission ID in the signing job log to check Apple's response. On a Mac with the `portchime-notarization` Keychain profile configured, run `xcrun notarytool info <id> --keychain-profile portchime-notarization`. Once processing finishes, use `log` in place of `info` to review any issues. Note that the job stops waiting after 45 minutes, but Apple continues processing. Rerunning the signing job creates a new timestamped signature and submission.
 
 1. Check [crates.io](https://crates.io/crates/portchime), the tag, and [GitHub Releases](https://github.com/portchime/portchime/releases) before retrying. For a transient failure, rerun the failed jobs on the original merge commit so that successful builds can be reused.
-2. If the crate and tag exist and the release is still a draft, rerun the failed publishing job. The original build artifacts are retained for seven days. After that, rerun all jobs for the original commit to rebuild the archives. The upload script can replace partial uploads on the draft and refuses to overwrite a published release.
+2. If the crate and tag exist and the release is still a draft, rerun the failed publishing job. The original build artifacts are retained for seven days. After that, rerun all jobs for the original commit to rebuild the downloads. The upload script can replace partial uploads on the draft and refuses to overwrite a published release.
 3. If the tag or draft is missing after publication, verify the commit in the crate's `.cargo_vcs_info.json` before restoring the missing tag or draft from that exact commit. If the tag exists but the crate is missing, investigate before proceeding because release-plz skips existing tags. A published crate version cannot be overwritten.
 
 ### Retrying After a Workflow Fix
