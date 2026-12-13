@@ -29,7 +29,10 @@ $name/LICENSE
 $name/README.md
 $name/src/lib.rs
 $name/src/main.rs
+$name/src/transport/mod.rs
 $name/tests/cli.rs
+$name/tests/transport.rs
+$name/tests/transport/support.rs
 FILES
 
 # Install only what Cargo would publish, without access to the workspace manifest.

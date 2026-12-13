@@ -6,6 +6,9 @@ use std::net::SocketAddr;
 use serde_core::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde_saphyr::{MergeKeyPolicy, Tagged, budget, options};
 
+#[cfg(feature = "network")]
+pub mod transport;
+
 /// Maximum size of a service configuration, in bytes.
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
