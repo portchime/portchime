@@ -29,10 +29,27 @@ Dependabot uses `chore(deps)` for routine updates. For a security fix, change th
 1. [Register a GitHub App](https://github.com/organizations/portchime/settings/apps/new) under the Portchime organization (e.g. `Portchime Releases`). Set the homepage to `https://github.com/portchime/portchime`, disable webhooks, and select **Only on this account**. The workflow requests installation tokens directly, so the app does not need a callback URL or an event subscription.
 2. Grant **Read and write** for **Contents** and **Pull requests** so the app can maintain the release branch and PR. Leave the other permissions at their defaults. Install the app on **Only select repositories** and select `portchime/portchime`. The app token allows the [required checks to run automatically](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow). Leave the ruleset bypass list empty.
 3. Add two [Actions repository variables](https://github.com/portchime/portchime/settings/variables/actions). Set `RELEASE_APP_CLIENT_ID` to the app's **Client ID** and `RELEASE_APP_SLUG` to the last part of its public URL (e.g. `portchime-releases` in `https://github.com/apps/portchime-releases`). Omit the `[bot]` suffix.
-4. Create the [GitHub environments](https://github.com/portchime/portchime/settings/environments) `release-pr` and `crates-io`. For each environment, choose **Selected branches and tags** and add only the **Branch** rule `main`. This limits access to the protected branch. Leave required reviewers unset so that merging the release PR is the only approval.
+4. Create the [GitHub environments](https://github.com/portchime/portchime/settings/environments) `release-pr`, `macos-signing`, and `crates-io`. For each environment, choose **Selected branches and tags** and add only the **Branch** rule `main`. This limits access to the protected branch. Leave required reviewers unset so that merging the release PR is the only approval.
 5. Generate a private key in the app settings. Store the entire PEM file (including both delimiter lines) as the `RELEASE_APP_PRIVATE_KEY` environment secret in **`release-pr` only**. Keep the key out of the repository. The `crates-io` environment needs no secrets.
 6. Create an active [tag ruleset](https://github.com/portchime/portchime/settings/rules) targeting `v*`. Enable **Restrict updates** and **Restrict deletions** to preserve published versions. Leave **Restrict creations** off so that the workflow can create tags.
 7. Once the **Release policy** check has passed on a PR, add it to the required GitHub Actions checks in `default-branch-protection`. Keep the three existing checks, squash merging, and the PR title as the default squash commit title.
+
+### macOS Signing & Notarization
+
+The `macos-signing` environment holds the Developer ID Application identity used to sign the CLI and the App Store Connect team key used to submit the signed executable to Apple.
+
+1. On a Mac with Xcode installed, export the [Developer ID Application identity](https://developer.apple.com/documentation/xcode/sharing-your-teams-signing-certificates) from Keychain Access as a password-protected `.p12` file. The certificate alone does not include the private key needed to sign the CLI.
+2. In [App Store Connect](https://appstoreconnect.apple.com/), open **Users and Access > Integrations > App Store Connect API > Team Keys**. Use a dedicated key with the **Developer** role and record the Key ID and Issuer ID. Note that Apple allows [one download of the private key](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api). Keep the `.p8` file, the `.p12` file, and the export password in secure storage outside the repository.
+3. Sign in to the GitHub CLI with an account that can manage the repository's environment secrets. From the repository root, run `bash ci/setup-macos-signing.sh`, select both files, and enter the export password and Issuer ID. The [setup script](ci/setup-macos-signing.sh) checks the branch restriction, inspects the backup, and authenticates with Apple before prompting for confirmation. Note that the Issuer ID is the UUID on the Team Keys page. The Team ID on the signing certificate serves a different purpose.
+4. Confirm that the script lists all five secrets below. Run the same command when replacing either credential so that the files and their associated values stay in sync.
+
+| Environment Secret | Value |
+| --- | --- |
+| `MACOS_P12_BASE64` | Base64-encoded Developer ID Application identity |
+| `MACOS_P12_PASSWORD` | Password used to export the identity |
+| `NOTARY_KEY_BASE64` | Base64-encoded App Store Connect private key |
+| `NOTARY_KEY_ID` | Key ID from the `AuthKey_<ID>.p8` filename or the Team Keys page |
+| `NOTARY_ISSUER_ID` | Issuer ID from the Team Keys page |
 
 ### crates.io
 
@@ -58,7 +75,7 @@ Each subsequent alpha release increments the numeric suffix once. To promote a r
 
 ### Binary Distribution
 
-The [packaging script](ci/package.sh) checks the file list in the actual crate and installs the CLI from the extracted crate offline. Each build packages the executable, README, and license, then extracts the archive and tests the CLI so that the tests exercise the files users receive.
+The [packaging script](ci/package.sh) checks the file list in the actual crate and installs the CLI from the extracted crate offline. Each build packages the executable, README, and license, then extracts the archive and tests the CLI.
 
 | Runner | Rust Target | Archive |
 | --- | --- | --- |
@@ -67,11 +84,17 @@ The [packaging script](ci/package.sh) checks the file list in the actual crate a
 
 The Linux binary uses musl to avoid a dependency on the runner's version of glibc. To reproduce a build on the corresponding platform, run `rustup target add <target>`, `cargo fetch --locked`, and `bash ci/package.sh <target>` from the repository root. The archive is written to `target/dist`.
 
-Both builds run from the same merge commit with read-only repository access. Once both pass, the publishing job generates `SHA256SUMS` and [GitHub attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) for all three files. The workflow uses the built-in GitHub token for attestations and the existing `crates-io` environment for Trusted Publishing.
+Both builds run from the same merge commit with read-only repository access. A separate macOS job runs the [signing script](ci/sign-macos.sh) so that the build and test processes have no access to the Apple credentials. The script signs the tested executable as `com.portchime.cli` with the hardened runtime and a secure timestamp. Apple accepts ZIP files for [notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/), so the script submits a temporary ZIP containing only the signed executable.
+
+The script checks Apple's acceptance, the ZIP digest, and the executable's code directory hash before packaging the signed CLI with the original README and license. Note that Apple publishes the ticket for a standalone executable online because the ticket cannot be stapled to the binary. The job extracts the final archive, checks the ticket online, and verifies the CLI version after removing the credentials.
+
+The publishing job downloads only the Linux archive and the signed macOS archive, generates `SHA256SUMS`, and creates [GitHub attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) for all three files. The workflow uses the built-in GitHub token for attestations and the existing `crates-io` environment for Trusted Publishing.
 
 Release-plz publishes the crate, creates the version tag, and opens a draft GitHub release. The [upload script](ci/publish.sh) verifies the tag, uploads the files, and compares the names and SHA-256 digests GitHub reports with the local files before publishing the draft. This order allows [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) to be enabled. GitHub marks versions with a prerelease suffix as prereleases.
 
 ## Recovery
+
+If notarization fails, use the submission ID in the signing job log to check Apple's response. On a Mac with the `portchime-notarization` Keychain profile configured, run `xcrun notarytool info <id> --keychain-profile portchime-notarization`. Once processing finishes, use `log` in place of `info` to review any issues. Note that the job stops waiting after 45 minutes, but Apple continues processing. Rerunning the signing job creates a new timestamped signature and submission.
 
 1. Check [crates.io](https://crates.io/crates/portchime), the tag, and [GitHub Releases](https://github.com/portchime/portchime/releases) before retrying. If publication has not started, correct the failure and rerun the failed jobs on the original merge commit. A manual dispatch prepares a PR.
 2. If the crate and tag exist and the release is still a draft, rerun the failed publishing job. The original build artifacts are retained for seven days. After that, rerun all jobs for the original commit to rebuild the archives. The upload script can replace partial uploads on the draft and refuses to overwrite a published release.

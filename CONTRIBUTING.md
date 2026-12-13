@@ -4,7 +4,7 @@ Portchime uses pull requests (PRs) to review changes, test the packaged command-
 
 ## Development Setup
 
-1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The release policy tests also require Python 3.11 or later to read the Cargo manifests.
+1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The release policy tests also require Python 3.11 or later to read the Cargo manifests. The signing tests use Bash, OpenSSL, `jq`, `shasum`, `tar`, `zip`, and `unzip` to exercise the packaging process without Apple credentials.
 2. Create a branch from the latest `main` so that the changes can be reviewed independently. Use a fork if you do not have write access to the repository.
 3. From the repository root, run `cargo fetch --locked` to download the dependencies recorded in `Cargo.lock`. Note that Cargo applies a [three-day minimum age](.cargo/config.toml) when selecting new dependency versions.
 4. Run `cargo run --locked -p portchime -- --help` to verify the build and review the available commands without installing the CLI.
