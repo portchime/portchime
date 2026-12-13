@@ -70,6 +70,8 @@ impl Reason {
 
 pub(crate) const CLIENT_SAVED: u32 = 0x11;
 pub(crate) const CLIENT_FAILED: u32 = 0x12;
+// Pre-comparison refusals do not reveal whether the secret or a limit failed.
+pub(crate) const CLAIM_DENIED: u32 = 0x16;
 const VERSION: u8 = 1;
 const LABEL: &[u8] = b"EXPORTER-portchime-compare-v1";
 const RANDOM: &str = "could not generate invitation";

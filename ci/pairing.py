@@ -183,6 +183,27 @@ def host(exe):
                 agent.kill()
 
 
+def late_cancel(exe, expected):
+    for _ in range(2):
+        with terminal(exe, "server", "cancel") as command:
+            require(expected in command.finish(False), "Late cancellation misreported the outcome")
+
+
+def failed_invitation(exe):
+    # A wildcard address is always invalid, regardless of the runner's interfaces.
+    with terminal(exe, "server", "invite", "--bind", "0.0.0.0") as command:
+        result = command.finish(False)
+        require(b"could not issue invitation" in result, "Unexpected invitation failure")
+        require(not TOKEN.search(command.screen), "Failed invitation displayed a token")
+    for _ in range(2):
+        for action in ("approve", "cancel"):
+            with terminal(exe, "server", action) as command:
+                require(
+                    b"no pending invitation" in command.finish(False),
+                    "Failed setup left a pending invitation or an ambiguous save",
+                )
+
+
 def ceremony(exe, scenario):
     with terminal(exe, "server", "invite") as invitation:
         invitation.finish(True)
@@ -215,6 +236,9 @@ def ceremony(exe, scenario):
                 result = owner.finish(False)
                 require(b"host saved" in result and b"unconfirmed" in result, "Ambiguous host commit")
                 require(b"Resume the client" in result, "Missing recovery guidance")
+                # Wait for the owner's commit result before cancelling, so a
+                # slow runner cannot accidentally exercise pre-commit cancellation.
+                late_cancel(exe, b"already saved")
             finally:
                 guest.child.send_signal(signal.SIGCONT)
             guest.finish(True)
@@ -241,16 +265,7 @@ def ceremony(exe, scenario):
             require(time.monotonic() - interrupted < 5, "Client signal left the owner waiting")
         require(tokens[0] not in guest.screen, "Invitation input echoed")
         if scenario == "retry":
-            for _ in range(2):
-                late = subprocess.run(
-                    [exe, "--profile", "server", "pair", "cancel"],
-                    capture_output=True,
-                    timeout=LIMIT,
-                )
-                require(
-                    late.returncode == 1 and not late.stdout and b"already completed" in late.stderr,
-                    "Late cancellation misreported completed pairing",
-                )
+            late_cancel(exe, b"already completed")
             require(
                 SUCCESS in owner.screen and SUCCESS in guest.screen,
                 "One or both terminals omitted pairing success",
@@ -260,7 +275,7 @@ def ceremony(exe, scenario):
 def records(profile):
     with closing(sqlite3.connect(f"file:{profile}/host.sqlite?mode=ro", uri=True)) as db:
         key = db.execute("SELECT public_key FROM profile").fetchone()[0]
-        peers = db.execute("SELECT public_key FROM peers").fetchall()
+        peers = db.execute("SELECT public_key, label, approved_at FROM peers").fetchall()
         require(
             not db.execute("SELECT 1 FROM sqlite_master WHERE name='grants'").fetchone(),
             "Unexpected grants table",
@@ -279,18 +294,34 @@ def exercise(exe):
             timeout=LIMIT,
         )
         identities = None
+        original = None
         for scenario in ("mismatch", "blank", "signal", "buffered", "retry", "restart"):
             print(f"Pairing CLI - {scenario}", flush=True)
             with host(exe):
+                if scenario == "mismatch":
+                    failed_invitation(exe)
                 if scenario != "restart":
                     ceremony(exe, scenario)
+                if scenario == "retry":
+                    # The previous success is still in memory until the host restarts.
+                    # Failed issuance must clear that result without changing trust.
+                    failed_invitation(exe)
+                    ceremony(exe, "retry")
             server, clients = records("server")
             client, servers = records("client")
             if identities is None:
                 identities = server, client
             require(identities == (server, client) and server != client, "Identity changed")
             if scenario in ("buffered", "retry", "restart"):
-                require(clients == [(client,)] and servers == [(server,)], "Wrong peer records")
+                require(
+                    len(clients) == len(servers) == 1
+                    and clients[0][:2] == (client, "phone")
+                    and servers[0][:2] == (server, "laptop"),
+                    "Wrong peer records",
+                )
+                if original is None:
+                    original = clients, servers
+                require(original == (clients, servers), "Retry replaced a peer or approval time")
             else:
                 require(not clients and not servers, "Interrupted pairing saved a peer")
             require(not select.select([target], [], [], 0)[0], "TCP target received a connection")

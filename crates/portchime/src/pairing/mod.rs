@@ -31,6 +31,7 @@ const DELIVERED: u8 = 4;
 const UNKNOWN: u8 = 5;
 const COMPLETED: u8 = 6;
 const CLIENT_WRITE_FAILED: u8 = 7;
+const NOT_ISSUED: u8 = 8;
 const COMPLETION_WAIT: Duration = Duration::from_secs(3);
 const ALREADY_SAVED: &str = "the host already saved this peer. Delivery and client save are unconfirmed. Resume the client and check its result before retrying. No services granted";
 const BOTH_SAVED: &str = "pairing already completed. The host saved the peer and the client reported saving the host. No services granted";
@@ -43,7 +44,9 @@ const UNAVAILABLE: &str =
     "pairing unavailable. Check that the host is running with host and network enabled";
 const NO_PENDING: &str = "no pending invitation. Request a new invitation";
 const INCOMPLETE: &str = "pairing incomplete. The host save is unconfirmed. Check the host and retry with a fresh invitation and the same profiles and labels";
-const UNREACHABLE: &str = "could not verify or reach the invited host. Check the address and retry if the invitation is still pending";
+const UNREACHABLE: &str = "invitation not accepted. Could not verify or reach the host. Check the address and whether the invitation is still pending";
+const CLAIM_REJECTED: &str = "invitation not accepted. Check the invitation with the host";
+const CLIENT_EXPIRED: &str = "invitation expired while waiting for completion. The host save is unconfirmed. Check the host before retrying with the same profiles and labels";
 const CLAIM_WAIT: Duration = Duration::from_secs(5);
 
 fn validate(label: &str) -> Result<()> {
@@ -94,8 +97,22 @@ fn close_reason(connection: &Connection) -> Option<Reason> {
     }
 }
 
+fn claim_failure(connection: &Connection) -> &'static str {
+    match connection.close_reason() {
+        Some(ConnectionError::ApplicationClosed(close))
+            if close.error_code == CLAIM_DENIED.into() =>
+        {
+            CLAIM_REJECTED
+        }
+        _ => close_reason(connection)
+            .unwrap_or(Reason::Disconnected)
+            .message(),
+    }
+}
+
 fn terminal_message(status: u8) -> &'static str {
     match status {
+        NOT_ISSUED => NO_PENDING,
         SAVED => ALREADY_SAVED,
         DELIVERED => {
             "the host already saved this peer. Completion delivered, client save unconfirmed. Resume the client and check its result before retrying. No services granted"
@@ -227,16 +244,17 @@ pub(crate) async fn start(
         .await
         .map_err(|_| UNREACHABLE)?;
         let (send, recv) = timeout(CLAIM_WAIT, async {
-            let (mut send, mut recv) = connection.open_bi().await.map_err(|_| INTERRUPTED)?;
+            let (mut send, mut recv) = connection
+                .open_bi()
+                .await
+                .map_err(|_| claim_failure(&connection))?;
             send.write_all(&invitation.claim[..])
                 .await
-                .map_err(|_| INTERRUPTED)?;
+                .map_err(|_| claim_failure(&connection))?;
             let mut message = [0];
-            recv.read_exact(&mut message).await.map_err(|_| {
-                close_reason(&connection)
-                    .unwrap_or(Reason::Disconnected)
-                    .message()
-            })?;
+            recv.read_exact(&mut message)
+                .await
+                .map_err(|_| claim_failure(&connection))?;
             if message != [READY] {
                 return Err(INTERRUPTED);
             }
@@ -403,19 +421,18 @@ impl Confirmation {
             Side::Guest(mut guest) => {
                 let (result, status) = match decision {
                     Err(reason) => (Err(reason.message()), reason as u32),
-                    Ok(()) => {
-                        let result = tokio::select! {
-                            biased;
-                            _ = cancelled => Err(INCOMPLETE),
-                            result = timeout_at(self.deadline, guest.complete()) => result.unwrap_or(Err(INCOMPLETE)),
-                        };
-                        let status = match result {
-                            Ok(()) => CLIENT_SAVED,
-                            Err(CLIENT_STORAGE) => CLIENT_FAILED,
-                            Err(_) => 0,
-                        };
-                        (result, status)
-                    }
+                    Ok(()) => tokio::select! {
+                        biased;
+                        _ = cancelled => (Err(INCOMPLETE), Reason::Cancelled as u32),
+                        result = timeout_at(self.deadline, guest.complete()) => match result {
+                            // Confirm may already have reached the host. A local
+                            // deadline cannot tell us whether the write committed.
+                            Err(_) => (Err(CLIENT_EXPIRED), Reason::Expired as u32),
+                            Ok(Ok(())) => (Ok(()), CLIENT_SAVED),
+                            Ok(Err(CLIENT_STORAGE)) => (Err(CLIENT_STORAGE), CLIENT_FAILED),
+                            Ok(Err(error)) => (Err(error), 0),
+                        },
+                    },
                 };
                 guest.shutdown(status).await;
                 result

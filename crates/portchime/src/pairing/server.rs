@@ -17,6 +17,7 @@ type Prompt = (Admin, String);
 // A cancel command can succeed only if it actually stopped a pending invitation.
 #[derive(Clone, Copy)]
 enum Outcome {
+    NotIssued,
     Withdrawn,
     Ended(Reason),
     Saved(u8),
@@ -26,6 +27,7 @@ enum Outcome {
 impl Outcome {
     fn status(self) -> u8 {
         match self {
+            Self::NotIssued => NOT_ISSUED,
             Self::Withdrawn => Reason::Cancelled as u8,
             Self::Ended(reason) => reason as u8,
             Self::Saved(OK) => COMPLETED,
@@ -93,6 +95,9 @@ impl Server {
         }
         match op {
             INVITE if self.pending.is_none() => {
+                // A failed attempt to issue a new invitation must not replay a
+                // previous peer's saved result or imply a write was attempted.
+                self.last = Some(Outcome::NotIssued);
                 if let Ok(bind) = arg.parse::<IpAddr>() {
                     self.issue(bind, stream);
                     return;
@@ -101,7 +106,7 @@ impl Server {
             }
             APPROVE if validate(arg).is_ok() => {
                 let Some(pending) = &self.pending else {
-                    let status = self.last.map_or(CONFLICT, Outcome::status);
+                    let status = self.last.map_or(NOT_ISSUED, Outcome::status);
                     let _ = stream.write_all(&[status]);
                     return;
                 };
@@ -131,17 +136,18 @@ impl Server {
                 .enable_all()
                 .build()
             else {
-                return Outcome::Failed;
+                return Outcome::NotIssued;
             };
             runtime.block_on(async move {
                 let Ok(mut listener) = Listener::bind(key.clone(), SocketAddr::new(bind, 0)).await
                 else {
+                    drop(cancelled);
                     let mut stream = stream;
                     let _ = stream.write_all(&[FAILED]);
-                    return Outcome::Failed;
+                    return Outcome::NotIssued;
                 };
                 let Ok(invitation) = Invitation::issue(key.public(), listener.address()) else {
-                    return Outcome::Failed;
+                    return Outcome::NotIssued;
                 };
                 #[cfg(test)]
                 let invitation = {
@@ -156,7 +162,6 @@ impl Server {
             })
         });
         if let Ok(worker) = worker {
-            self.last = None;
             self.pending = Some(Pending {
                 approval,
                 cancel,
@@ -167,7 +172,7 @@ impl Server {
 
     fn stop(&mut self) -> u8 {
         let Some(pending) = self.pending.take() else {
-            return self.last.map_or(CONFLICT, Outcome::status);
+            return self.last.map_or(NOT_ISSUED, Outcome::status);
         };
         let _ = pending.cancel.send(());
         let outcome = pending.worker.join().unwrap_or(Outcome::Failed);
@@ -199,7 +204,7 @@ async fn serve(
         .and_then(|()| stream.write_all(invitation.encode().as_bytes()))
         .is_err()
     {
-        return Outcome::Failed;
+        return Outcome::NotIssued;
     }
     drop(stream);
     let mut waiting = None;
@@ -207,7 +212,7 @@ async fn serve(
     let comparison = async {
         let winner = wait_for_claim(listener, &invitation, &mut approvals, &mut waiting).await?;
         let active = request.insert(winner);
-        listener.stop_accepting().await;
+        listener.stop_accepting(CLAIM_DENIED).await;
         ceremony(active, &invitation, &mut waiting, approvals).await
     };
     let decision = tokio::select! {
@@ -298,37 +303,45 @@ struct Request {
     recv: RecvStream,
 }
 
-async fn claim(connection: Connection) -> Result<(Request, Claim)> {
-    connection.set_max_concurrent_bi_streams(1u32.into());
-    let (send, mut recv) = connection.accept_bi().await.map_err(|_| INTERRUPTED)?;
-    let mut bytes = Claim::default();
-    recv.read_exact(&mut bytes[..])
-        .await
-        .map_err(|_| INTERRUPTED)?;
-    Ok((
-        Request {
-            connection,
-            send,
-            recv,
-        },
-        bytes,
-    ))
+// Keep the connection alive until the owner of the invitation chooses a
+// winner. Dropping any other candidate (including a timed-out read) sends
+// the same refusal as a wrong secret without identifying the winner.
+struct Candidate(Option<Connection>);
+
+type ReadClaim = (Candidate, SendStream, RecvStream, Claim);
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            connection.close(CLAIM_DENIED.into(), b"");
+        }
+    }
+}
+
+impl Candidate {
+    async fn read(self) -> Option<ReadClaim> {
+        let connection = self.0.as_ref()?;
+        connection.set_max_concurrent_bi_streams(1u32.into());
+        let (send, mut recv) = connection.accept_bi().await.ok()?;
+        let mut bytes = Claim::default();
+        recv.read_exact(&mut bytes[..]).await.ok()?;
+        Some((self, send, recv, bytes))
+    }
 }
 
 async fn reserve(listener: &mut Listener, invitation: &Invitation) -> Result<Request> {
     let mut attempts = HashMap::<EndpointId, u8>::new();
-    let mut claims = JoinSet::new();
+    let mut claims = JoinSet::<Option<ReadClaim>>::new();
     loop {
         tokio::select! {
             biased;
             result = claims.join_next(), if !claims.is_empty() => {
-                if let Some(Ok(Ok(Ok((request, bytes))))) = result {
-                    // Only this task can move the invitation past Issued.
-                    // Dropping the set cancels every other candidate.
+                if let Some(Ok(Some((mut candidate, send, recv, bytes)))) = result {
+                    // This is the only point where a candidate can take the invitation.
                     if invitation.matches(&bytes) {
-                        return Ok(request);
+                        let connection = candidate.0.take().ok_or(INTERRUPTED)?;
+                        return Ok(Request { connection, send, recv });
                     }
-                    request.connection.close(1u32.into(), b"denied");
                 }
             }
             result = listener.accept() => {
@@ -339,11 +352,14 @@ async fn reserve(listener: &mut Listener, invitation: &Invitation) -> Result<Req
                 };
                 let count = attempts.entry(connection.remote_id()).or_default();
                 if *count >= 3 || claims.len() >= 8 {
-                    connection.close(1u32.into(), b"denied");
+                    connection.close(CLAIM_DENIED.into(), b"");
                     continue;
                 }
                 *count += 1;
-                claims.spawn(timeout(CLAIM_WAIT, claim(connection)));
+                let attempt = Candidate(Some(connection));
+                claims.spawn(async move {
+                    timeout(CLAIM_WAIT, attempt.read()).await.ok().flatten()
+                });
             }
         }
     }
@@ -428,10 +444,21 @@ async fn ceremony(
 
 impl Request {
     async fn finish(&mut self, cancelled: oneshot::Receiver<()>) -> u8 {
+        // Once the peer is saved, even a queued cancellation must give Complete
+        // a chance to reach the client. Leave time for endpoint shutdown within
+        // the owner socket's two-second deadline if the peer stops reading.
+        let complete = async {
+            self.send.write_all(&[COMPLETE]).await.ok()?;
+            self.send.finish().ok()
+        };
+        if !matches!(
+            timeout(Duration::from_millis(500), complete).await,
+            Ok(Some(()))
+        ) {
+            return UNKNOWN;
+        }
         let mut delivered = false;
         let report = async {
-            self.send.write_all(&[COMPLETE]).await.ok()?;
-            self.send.finish().ok()?;
             delivered = matches!(self.send.stopped().await, Ok(None));
             match self.connection.closed().await {
                 ConnectionError::ApplicationClosed(close)
@@ -447,11 +474,64 @@ impl Request {
                 _ => None,
             }
         };
-        let outcome = tokio::select! {
-            result = report => result,
-            _ = cancelled => None,
-            _ = tokio::time::sleep(COMPLETION_WAIT) => None,
+        let outcome = {
+            tokio::pin!(report);
+            tokio::select! {
+                biased;
+                result = &mut report => result,
+                // Give QUIC a bounded chance to send the buffered frame before
+                // closing the endpoint, even if cancellation preceded finish().
+                _ = cancelled => timeout(Duration::from_millis(250), report).await.ok().flatten(),
+                _ = tokio::time::sleep(COMPLETION_WAIT) => None,
+            }
         };
         outcome.unwrap_or(if delivered { DELIVERED } else { UNKNOWN })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_cancel_cannot_skip_sending_a_committed_completion() {
+        timeout(CLAIM_WAIT, async {
+            let local = SocketAddr::from(([127, 0, 0, 1], 0));
+            let key = SecretKey::generate();
+            let mut listener = Listener::bind(key.clone(), local).await.unwrap();
+            let address = listener.address();
+            let guest = async {
+                let (endpoint, connection) =
+                    Client::connect(SecretKey::generate(), local, key.public(), address)
+                        .await
+                        .unwrap();
+                let (mut send, mut recv) = connection.open_bi().await.unwrap();
+                send.write_all(&[CONFIRM]).await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(recv.read_to_end(1).await.unwrap(), [COMPLETE]);
+                // Withhold the client storage report.
+                connection.closed().await;
+                endpoint.close().await;
+            };
+            let host = async {
+                let connection = listener.accept().await.unwrap();
+                connection.set_max_concurrent_bi_streams(1u32.into());
+                let (send, mut recv) = connection.accept_bi().await.unwrap();
+                assert_eq!(recv.read_to_end(1).await.unwrap(), [CONFIRM]);
+                let mut request = Request {
+                    connection,
+                    send,
+                    recv,
+                };
+                let (tx, rx) = oneshot::channel();
+                tx.send(()).unwrap();
+                let status = request.finish(rx).await;
+                assert!(matches!(status, DELIVERED | UNKNOWN));
+                listener.close().await;
+            };
+            tokio::join!(host, guest);
+        })
+        .await
+        .unwrap();
     }
 }

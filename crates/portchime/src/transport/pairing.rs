@@ -7,14 +7,16 @@ pub(crate) const ALPN: &[u8] = b"portchime/pair/1";
 pub(crate) struct Listener {
     socket: Restricted,
     budget: HandshakeBudget,
+    refusals: JoinSet<()>,
 }
 
 impl Listener {
     pub async fn bind(key: SecretKey, address: SocketAddr) -> Result<Self, Error> {
-        let socket = Restricted::bind(key, Route::Direct(address), vec![ALPN.to_vec()]).await?;
+        let socket = Restricted::bind(key, Route::Direct(address), Purpose::PairingHost).await?;
         // After address validation, even failed handshakes count against the budget.
         Ok(Self {
             socket,
+            refusals: JoinSet::new(),
             budget: HandshakeBudget {
                 remaining: 32,
                 refill: tokio::time::Instant::now() + Duration::from_secs(1),
@@ -38,9 +40,24 @@ impl Listener {
         check(connection)
     }
 
-    pub async fn stop_accepting(&self) {
+    pub async fn stop_accepting(&mut self, denied: u32) {
         self.socket.inner.set_alpns(Vec::new());
-        self.socket.pending.lock().await.shutdown().await;
+        let mut pending = self.socket.pending.lock().await;
+        pending.abort_all();
+        while let Some(result) = pending.join_next().await {
+            if let Ok(Ok(connection)) = result {
+                connection.close(denied.into(), b"");
+            }
+        }
+        // Disabling the ALPN alone leaves Incoming packets queued. A single
+        // worker rejects late arrivals without starting any more handshakes.
+        let endpoint = self.socket.inner.clone();
+        self.refusals.spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                incoming.refuse();
+                tokio::task::yield_now().await;
+            }
+        });
     }
 
     pub async fn close(&self) {
@@ -65,7 +82,7 @@ impl Client {
         {
             return Err(Error::InvalidRoute);
         }
-        let socket = Restricted::bind(key, Route::Direct(bind), vec![]).await?;
+        let socket = Restricted::bind(key, Route::Direct(bind), Purpose::PairingClient).await?;
         let connection = socket
             .connect(host, TransportAddr::Ip(address), ALPN)
             .await?;

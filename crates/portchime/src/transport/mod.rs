@@ -81,6 +81,14 @@ pub struct Endpoint {
     socket: Restricted,
 }
 
+enum Purpose {
+    Session,
+    #[cfg(feature = "host")]
+    PairingHost,
+    #[cfg(feature = "host")]
+    PairingClient,
+}
+
 struct Restricted {
     inner: iroh::Endpoint,
     address: TransportAddr,
@@ -112,7 +120,7 @@ impl HandshakeBudget {
 }
 
 impl Restricted {
-    async fn bind(key: SecretKey, route: Route, alpns: Vec<Vec<u8>>) -> Result<Self, Error> {
+    async fn bind(key: SecretKey, route: Route, purpose: Purpose) -> Result<Self, Error> {
         let provider = CryptoProvider {
             kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
             ..aws_lc_rs::default_provider()
@@ -123,8 +131,26 @@ impl Restricted {
             .max_concurrent_bidi_streams(0u32.into())
             .max_concurrent_uni_streams(0u32.into())
             .datagram_receive_buffer_size(None)
-            .datagram_send_buffer_size(0)
-            .build();
+            .datagram_send_buffer_size(0);
+        let alpns = match purpose {
+            Purpose::Session => vec![SESSION.to_vec()],
+            #[cfg(feature = "host")]
+            Purpose::PairingHost => vec![pairing::ALPN.to_vec()],
+            #[cfg(feature = "host")]
+            Purpose::PairingClient => vec![],
+        };
+        // A caller can drop the runtime before a queued refusal reaches the
+        // network. Bound that silent interval without timing out a comparison
+        // while both devices are alive and waiting for operator input.
+        #[cfg(feature = "host")]
+        let transport = match purpose {
+            Purpose::Session => transport,
+            Purpose::PairingHost | Purpose::PairingClient => transport
+                .max_idle_timeout(Some(iroh::endpoint::VarInt::from_u32(10_000).into()))
+                .keep_alive_interval(Duration::from_secs(2))
+                .default_path_keep_alive_interval(Duration::from_secs(2)),
+        };
+        let transport = transport.build();
         // Iroh's captive portal check sends HTTP to port 80, even when
         // the configured relay uses HTTPS on another port.
         let mut report = iroh::NetReportConfig::minimal();
@@ -234,7 +260,10 @@ impl Restricted {
                         incoming.refuse();
                         continue;
                     }
-                    let handshake = timeout(HANDSHAKE_LIMIT, incoming);
+                    // Once the initial burst is spent, five seconds at one
+                    // refill per second cannot sustain eight stalled handshakes.
+                    let limit = if budget.is_some() { Duration::from_secs(5) } else { HANDSHAKE_LIMIT };
+                    let handshake = timeout(limit, incoming);
                     pending.spawn(async move {
                         handshake.await.map_err(|_| Error::TimedOut)?.map_err(|_| Error::Handshake)
                     });
@@ -252,7 +281,7 @@ impl Restricted {
 impl Endpoint {
     /// Binds one explicit route. The peer key must come from a trusted source.
     pub async fn bind(key: SecretKey, peer: EndpointId, route: Route) -> Result<Self, Error> {
-        let socket = Restricted::bind(key, route, vec![SESSION.to_vec()]).await?;
+        let socket = Restricted::bind(key, route, Purpose::Session).await?;
         Ok(Self { peer, socket })
     }
 
