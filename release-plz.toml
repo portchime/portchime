@@ -1,12 +1,14 @@
 [workspace]
 release_always = false
 git_release_type = "auto"
+git_release_draft = true
 git_tag_name = "v{{ version }}"
 changelog_path = "CHANGELOG.md"
 dependencies_update = false
 pr_name = "chore(release): publish Portchime {{ version }}"
 pr_body = """
-Merging this PR publishes Portchime to crates.io and creates the GitHub release.
+Merging this PR builds the Linux and macOS downloads, publishes Portchime
+to crates.io, and publishes the GitHub release with verified checksums.
 Review the changelog and any migration steps before merging.
 {% for release in releases %}
 ## Portchime {{ release.next_version }}

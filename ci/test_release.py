@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from contextlib import chdir
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +15,7 @@ APP = "release-test"
 
 def pull_request(author=f"{APP}[bot]", repo=REPO, branch="release-plz-test"):
     return {
-        "title": "chore(release): publish Portchime 0.1.0-alpha.2",
+        "title": "chore(release): publish Portchime 0.1.0-alpha.3",
         "user": {"login": author},
         "base": {"ref": "main"},
         "head": {"repo": {"full_name": repo}, "ref": branch},
@@ -34,13 +35,26 @@ class ReleasePolicy(unittest.TestCase):
         release.git("config", "tag.gpgsign", "false")
         self.manifest = Path(release.MANIFEST)
         self.manifest.parent.mkdir(parents=True)
-        self.manifest.write_text('[package]\nversion = "0.1.0-alpha.2"\n')
+        self.manifest.write_text('[package]\nname = "portchime"\nversion = "0.1.0-alpha.2"\n')
+        self.lock = Path("Cargo.lock")
+        self.lock.write_text(
+            'version = 4\n\n[[package]]\nname = "portchime"\nversion = "0.1.0-alpha.2"\n'
+            'dependencies = ["example"]\n\n[[package]]\nname = "example"\nversion = "0.1.0-alpha.2"\n'
+        )
+        Path("CHANGELOG.md").write_text("## [Unreleased]\n\n## [0.1.0-alpha.2]\n")
         self.commit("Initial release")
         release.git("tag", "v0.1.0-alpha.2")
 
     def commit(self, title):
         release.git("add", ".")
         release.git("commit", "-qm", title)
+
+    def prepare(self, version="0.1.0-alpha.3"):
+        for path in (self.manifest, self.lock):
+            path.write_text(path.read_text().replace("0.1.0-alpha.2", version, 1))
+        Path("CHANGELOG.md").write_text(
+            f"## [Unreleased]\n\n## [{version}](url)\n\n## [0.1.0-alpha.2]\n"
+        )
 
     def plan(self, event, merged=(), pending=()):
         responses = [merged, pending] if event == "push" else [pending]
@@ -79,8 +93,9 @@ class ReleasePolicy(unittest.TestCase):
             release.check_pr(pr, REPO, APP)
 
     def test_only_the_exact_app_merge_can_publish(self):
-        Path("CHANGELOG.md").write_text("## [Unreleased]\n\n## [0.1.0-alpha.2]\n")
-        self.commit("chore(release): publish Portchime 0.1.0-alpha.2")
+        self.prepare()
+        self.commit(pull_request()["title"])
+        release.check_pr(pull_request(), REPO, APP)
         sha = release.git("rev-parse", "HEAD")
         trusted = pull_request()
         trusted.update(merged_at="2026-12-12", merge_commit_sha=sha)
@@ -99,13 +114,75 @@ class ReleasePolicy(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "author"):
             self.plan("workflow_dispatch", pending=[pull_request(author="contributor")])
 
-    def test_release_cannot_include_unreviewed_source_changes(self):
-        Path("CHANGELOG.md").write_text("## [0.1.0-alpha.3]\n")
+    def test_rejects_mismatched_changelog(self):
+        self.prepare()
+        Path("CHANGELOG.md").write_text("## [0.1.0-alpha.4]\n")
         self.commit("chore(release): prepare a different version")
         with self.assertRaisesRegex(SystemExit, "match the package version"):
             release.check_pr(pull_request(), REPO, APP)
-        Path("CHANGELOG.md").write_text("## [0.1.0-alpha.2]\n")
+
+    def test_release_cannot_include_source_changes(self):
+        self.prepare()
         Path("main.rs").write_text("fn main() {}")
         self.commit("chore(release): include a source file")
         with self.assertRaisesRegex(SystemExit, "release files"):
             release.check_pr(pull_request(), REPO, APP)
+
+    def test_rejects_other_manifest_changes(self):
+        self.prepare()
+        self.manifest.write_text(self.manifest.read_text() + '\n[dependencies]\nextra = "1"\n')
+        self.commit(pull_request()["title"])
+        with self.assertRaisesRegex(SystemExit, "Cargo.toml"):
+            release.check_release_diff()
+
+    def test_rejects_extra_lockfile_changes_at_publish_time(self):
+        self.prepare()
+        self.lock.write_text(self.lock.read_text().replace("0.1.0-alpha.2", "0.1.0-alpha.3"))
+        self.commit(pull_request()["title"])
+        pr = pull_request()
+        pr.update(merged_at="2026-12-13", merge_commit_sha=release.git("rev-parse", "HEAD"))
+        with self.assertRaisesRegex(SystemExit, "Cargo.lock"):
+            self.plan("push", merged=[pr])
+
+    def test_rejects_bump_of_another_package_at_the_same_version(self):
+        self.prepare()
+        self.lock.write_text(
+            self.lock.read_text().replace("alpha.2", "alpha.3").replace("alpha.3", "alpha.2", 1)
+        )
+        self.commit(pull_request()["title"])
+        with self.assertRaisesRegex(SystemExit, "match the Portchime manifest"):
+            release.check_release_diff()
+
+    def test_rejects_missing_lockfile_update(self):
+        self.prepare()
+        release.git("restore", "Cargo.lock")
+        self.commit(pull_request()["title"])
+        with self.assertRaisesRegex(SystemExit, "release files"):
+            release.check_release_diff()
+
+    def test_rejects_release_file_mode_changes(self):
+        self.prepare()
+        release.git("add", ".")
+        release.git("update-index", "--chmod=+x", "CHANGELOG.md")
+        release.git("commit", "-qm", pull_request()["title"])
+        with self.assertRaisesRegex(SystemExit, "mode changes"):
+            release.check_release_diff()
+
+    def test_rejects_version_rollback(self):
+        self.prepare("0.1.0-alpha.1")
+        self.commit(pull_request()["title"])
+        with self.assertRaisesRegex(SystemExit, "must increase"):
+            release.check_release_diff()
+
+    def test_semver_precedence(self):
+        ordered = [
+            "0.1.0-alpha.9",
+            "0.1.0-alpha.10",
+            "0.1.0-beta.1",
+            "0.1.0-rc.1",
+            "0.1.0",
+            "0.2.0",
+        ]
+        for old, new in pairwise(ordered):
+            self.assertLess(release.version_key(old), release.version_key(new))
+        self.assertEqual(release.version_key("0.1.0"), release.version_key("0.1.0+build"))
