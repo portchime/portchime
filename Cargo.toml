@@ -1,3 +1,4 @@
 [workspace]
-members = ["crates/portchime"]
+members = ["crates/portchime", "ci/relay"]
+default-members = ["crates/portchime"]
 resolver = "3"
