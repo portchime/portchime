@@ -37,13 +37,18 @@ jobs:
       - name: Check advisories, licenses, and sources across all targets
         run: cargo deny --locked --all-features --config ci/deny.toml check advisories licenses sources
 
+      - name: Verify the offline and network dependency graphs
+        run: bash ci/features.sh
+
   check:
-    name: Check (${{ matrix.os }})
+    name: Check (${{ matrix.os }}${{ matrix.features == 'network' && ', network' || '' }})
     needs: dependencies
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest]
+        features: [default, network]
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -69,16 +74,32 @@ jobs:
         run: cargo fetch --locked
 
       - name: Check formatting, lints, and tests
+        shell: bash
         run: |
+          flags=()
+          if [[ '${{ matrix.features }}' == network ]]; then
+            flags+=(--features network)
+          fi
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --frozen -- -D warnings
-          cargo test --workspace --frozen
+          cargo clippy --workspace --all-targets --frozen "${flags[@]}" -- -D warnings
+          cargo test --workspace --frozen "${flags[@]}"
+
+      - name: Exercise the private relay separately to isolate server features
+        if: matrix.features == 'network'
+        run: |
+          cargo clippy --frozen -p portchime-relay-tests --features relay --all-targets -- -D warnings
+          cargo test --frozen -p portchime-relay-tests --features relay
+
+      - name: Verify the packaged network build offline
+        if: matrix.features == 'network'
+        run: cargo package --frozen -p portchime --features network
 
       - name: Verify the crate contents and test the CLI archive offline
+        if: matrix.features == 'default'
         run: bash ci/package.sh "$CLI_TARGET"
 
       - name: Measure config check against the base revision
-        if: github.event_name == 'pull_request'
+        if: matrix.features == 'default' && github.event_name == 'pull_request'
         shell: bash
         run: |
           # Compare with the base actually used to create this merge commit.

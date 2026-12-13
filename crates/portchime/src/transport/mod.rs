@@ -1,0 +1,443 @@
+//! A Portchime endpoint authenticates a single configured peer before accepting session streams.
+
+use std::any::Any;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::{EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr, Watcher};
+use iroh_relay::{RelayConfig, tls::CaTlsConfig};
+use noq::crypto::rustls::HandshakeData;
+use rustls::NamedGroup;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::pki_types::CertificateDer;
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+const SESSION: &[u8] = b"portchime/session/1";
+const STREAM_LIMIT: u32 = 32;
+// Bound the work spent on unauthenticated peers while allowing overlapping attempts.
+const MAX_HANDSHAKES: usize = 8;
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
+const RELAY_PROBE_LIMIT: Duration = Duration::from_secs(3);
+
+/// Direct connections use one local UDP socket. Relay connections use only
+/// the specified HTTPS listener and trust root, with no IP transport.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum Route {
+    Direct(SocketAddr),
+    Relay {
+        address: SocketAddr,
+        root: CertificateDer<'static>,
+    },
+}
+
+/// Diagnostics exclude peer IDs, addresses, certificates, and upstream error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    InvalidRoute,
+    Bind,
+    RelayUnavailable,
+    RelayCertificate,
+    RelayTlsRejected,
+    TimedOut,
+    Closed,
+    Handshake,
+    WrongPeer,
+    WrongGroup,
+    WrongProtocol,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidRoute => "invalid transport route",
+            Self::Bind => "could not bind endpoint",
+            Self::RelayUnavailable => "relay unavailable",
+            Self::RelayCertificate => "relay certificate verification failed",
+            Self::RelayTlsRejected => "relay TLS handshake failed",
+            Self::TimedOut => "peer handshake timed out",
+            Self::Closed => "endpoint closed",
+            Self::Handshake => "peer handshake failed",
+            Self::WrongPeer => "unexpected peer identity",
+            Self::WrongGroup => "missing or unsupported key exchange group",
+            Self::WrongProtocol => "unsupported session protocol",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The raw endpoint stays private because it can initiate early data and change routes.
+pub struct Endpoint {
+    inner: iroh::Endpoint,
+    peer: EndpointId,
+    address: TransportAddr,
+    pending: Mutex<JoinSet<Result<Connection, Error>>>,
+}
+
+fn valid_ip(addr: SocketAddr) -> bool {
+    !addr.ip().is_unspecified()
+        && !addr.ip().is_multicast()
+        && !matches!(addr, SocketAddr::V4(v4) if v4.ip().is_broadcast())
+        && !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
+}
+
+impl Endpoint {
+    /// Binds one explicit route. The peer key must come from a trusted source.
+    pub async fn bind(key: SecretKey, peer: EndpointId, route: Route) -> Result<Self, Error> {
+        let provider = CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        };
+        // A remote client can cache tickets even when the local cache is disabled.
+        // QUIC remembers the initial stream limits when resuming a connection.
+        let transport = QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(0u32.into())
+            .max_concurrent_uni_streams(0u32.into())
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(0)
+            .build();
+        // Iroh's captive portal check sends HTTP to port 80, even when
+        // the configured relay uses HTTPS on another port.
+        let mut report = iroh::NetReportConfig::minimal();
+        report.https_probes = true;
+        let builder = iroh::Endpoint::builder(presets::Empty)
+            .net_report_config(report)
+            // A downstream crate can enable Iroh's portmapper feature.
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .secret_key(key)
+            .crypto_provider(Arc::new(provider))
+            .alpns(vec![SESSION.to_vec()])
+            .max_tls_tickets(0)
+            .transport_config(transport);
+
+        let (inner, address) = match route {
+            Route::Direct(addr) if valid_ip(addr) => {
+                let inner = builder
+                    .bind_addr(addr)
+                    .map_err(|_| Error::InvalidRoute)?
+                    .bind()
+                    .await
+                    .map_err(|_| Error::Bind)?;
+                let [bound] = inner.bound_sockets()[..] else {
+                    return Err(Error::Bind);
+                };
+                (inner, TransportAddr::Ip(bound))
+            }
+            Route::Relay { address, root } if valid_ip(address) && address.port() != 0 => {
+                let url = format!("https://{address}/")
+                    .parse::<iroh::RelayUrl>()
+                    .map_err(|_| Error::InvalidRoute)?;
+                let relay = RelayConfig::new(url.clone(), None);
+                let inner = builder
+                    .relay_mode(RelayMode::Custom(relay.into()))
+                    .ca_tls_config(CaTlsConfig::custom_roots([root]))
+                    .bind()
+                    .await
+                    .map_err(|_| Error::Bind)?;
+                if timeout(RELAY_PROBE_LIMIT, inner.online()).await.is_err() {
+                    // online() watches home_relay_status. Only probe when Iroh
+                    // has no status to distinguish a TLS failure from a timeout.
+                    let error = if inner.home_relay_status().get().is_empty() {
+                        diagnose_relay(&inner, address).await
+                    } else {
+                        Error::RelayUnavailable
+                    };
+                    inner.close().await;
+                    return Err(error);
+                }
+                (inner, TransportAddr::Relay(url))
+            }
+            _ => return Err(Error::InvalidRoute),
+        };
+        Ok(Self {
+            inner,
+            peer,
+            address,
+            pending: Mutex::new(JoinSet::new()),
+        })
+    }
+
+    /// Returns the address to exchange separately from the trusted peer key.
+    pub fn address(&self) -> TransportAddr {
+        self.address.clone()
+    }
+
+    /// An address hint cannot change the pinned key or select another relay.
+    pub async fn connect(&self, address: TransportAddr) -> Result<Connection, Error> {
+        match (&self.address, &address) {
+            (TransportAddr::Ip(local), TransportAddr::Ip(remote))
+                if local.is_ipv4() == remote.is_ipv4()
+                    && valid_ip(*remote)
+                    && remote.port() != 0 => {}
+            (TransportAddr::Relay(local), TransportAddr::Relay(remote)) if local == remote => {}
+            _ => return Err(Error::InvalidRoute),
+        }
+        let remote = EndpointAddr::from_parts(self.peer, [address]);
+        let connection = timeout(HANDSHAKE_LIMIT, self.inner.connect(remote, SESSION))
+            .await
+            .map_err(|_| Error::TimedOut)?
+            .map_err(|_| Error::Handshake)?;
+        self.admit(connection)
+    }
+
+    /// Returns the next completed admission or failure. A caller can continue
+    /// accepting after a failed attempt without cancelling other handshakes.
+    pub async fn accept(&self) -> Result<Connection, Error> {
+        self.admit(self.next_handshake().await?)
+    }
+
+    async fn next_handshake(&self) -> Result<Connection, Error> {
+        // Keep pending work on the endpoint so cancelling or returning from
+        // accept() cannot drop a different peer's handshake.
+        let mut pending = self.pending.lock().await;
+        loop {
+            tokio::select! {
+                biased;
+                result = pending.join_next(), if !pending.is_empty() => {
+                    return result.expect("nonempty handshake set").map_err(|_| Error::Handshake)?;
+                }
+                incoming = self.inner.accept() => {
+                    let incoming = incoming.ok_or(Error::Closed)?;
+                    if pending.len() >= MAX_HANDSHAKES {
+                        incoming.refuse();
+                        continue;
+                    }
+                    let handshake = timeout(HANDSHAKE_LIMIT, incoming);
+                    pending.spawn(async move {
+                        handshake.await.map_err(|_| Error::TimedOut)?.map_err(|_| Error::Handshake)
+                    });
+                }
+            }
+        }
+    }
+
+    fn admit(&self, connection: Connection) -> Result<Connection, Error> {
+        if let Err(error) = verify(
+            self.peer,
+            connection.remote_id(),
+            negotiated_group(&connection),
+            connection.alpn(),
+        ) {
+            connection.close(1u32.into(), b"denied");
+            return Err(error);
+        }
+        // Only the client initiates session streams.
+        if connection.side() == iroh::endpoint::Side::Server {
+            connection.set_max_concurrent_bi_streams(STREAM_LIMIT.into());
+        }
+        Ok(connection)
+    }
+
+    pub async fn close(&self) {
+        self.inner.close().await;
+        self.pending.lock().await.shutdown().await;
+    }
+}
+
+fn group_from_handshake(data: Option<Box<dyn Any>>) -> Option<NamedGroup> {
+    data?
+        .downcast::<HandshakeData>()
+        .ok()?
+        .negotiated_key_exchange_group
+}
+
+/// Reports the completed peer handshake independently of the selected route.
+pub fn negotiated_group(connection: &Connection) -> Option<NamedGroup> {
+    group_from_handshake(connection.handshake_data())
+}
+
+fn verify(
+    expected: EndpointId,
+    actual: EndpointId,
+    group: Option<NamedGroup>,
+    protocol: &[u8],
+) -> Result<(), Error> {
+    if expected != actual {
+        return Err(Error::WrongPeer);
+    }
+    if group != Some(NamedGroup::X25519MLKEM768) {
+        return Err(Error::WrongGroup);
+    }
+    if protocol != SESSION {
+        return Err(Error::WrongProtocol);
+    }
+    Ok(())
+}
+
+// Iroh can leave the relay status empty even on a TLS alert. Repeat just the
+// TLS handshake with the same verifier and provider, without sending a request.
+async fn diagnose_relay(endpoint: &iroh::Endpoint, address: SocketAddr) -> Error {
+    let probe = async {
+        let Ok(socket) = tokio::net::TcpStream::connect(address).await else {
+            return Error::RelayUnavailable;
+        };
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(endpoint.tls_config().clone()));
+        match tls.connect(address.ip().into(), socket).await {
+            Ok(_) => Error::RelayUnavailable,
+            Err(err) => match err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>())
+            {
+                Some(rustls::Error::InvalidCertificate(_)) => Error::RelayCertificate,
+                Some(_) => Error::RelayTlsRejected,
+                None => Error::RelayUnavailable,
+            },
+        }
+    };
+    timeout(RELAY_PROBE_LIMIT, probe)
+        .await
+        .unwrap_or(Error::RelayUnavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_complete_handshake_and_exact_session() {
+        let peer = SecretKey::generate().public();
+        let hybrid = Some(NamedGroup::X25519MLKEM768);
+        assert_eq!(verify(peer, peer, hybrid, SESSION), Ok(()));
+        for data in [None, Some(Box::new(()) as Box<dyn Any>)] {
+            assert_eq!(
+                verify(peer, peer, group_from_handshake(data), SESSION),
+                Err(Error::WrongGroup)
+            );
+        }
+        assert_eq!(
+            verify(peer, peer, Some(NamedGroup::X25519), SESSION),
+            Err(Error::WrongGroup)
+        );
+        assert_eq!(
+            verify(peer, SecretKey::generate().public(), hybrid, SESSION),
+            Err(Error::WrongPeer)
+        );
+        for protocol in [b"".as_slice(), b"portchime/session/2", b"portchime/pair/1"] {
+            assert_eq!(
+                verify(peer, peer, hybrid, protocol),
+                Err(Error::WrongProtocol)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn portchime_client_does_not_cache_early_data_tickets() {
+        timeout(HANDSHAKE_LIMIT, async {
+            let a = SecretKey::generate();
+            let b = SecretKey::generate();
+            let route = Route::Direct("127.0.0.1:0".parse().unwrap());
+            let host = Endpoint::bind(b.clone(), a.public(), route.clone())
+                .await
+                .unwrap();
+            let client = Endpoint::bind(a, b.public(), route).await.unwrap();
+            let (outgoing, incoming) = tokio::join!(client.connect(host.address()), host.accept());
+            let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
+            // Receiving post-handshake credit gives the client time to process tickets.
+            let _stream = outgoing.open_bi().await.unwrap();
+            outgoing.close(0u32.into(), b"");
+            incoming.closed().await;
+            let target = EndpointAddr::from_parts(b.public(), [host.address()]);
+            let connecting = client
+                .inner
+                .connect_with_opts(target, SESSION, Default::default())
+                .await
+                .unwrap();
+            assert!(connecting.into_0rtt().is_err());
+            tokio::join!(client.close(), host.close());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_peer_has_no_stream_frames_on_the_host() {
+        timeout(HANDSHAKE_LIMIT, async {
+            let key = SecretKey::generate();
+            let host_id = key.public();
+            let route = Route::Direct("127.0.0.1:0".parse().unwrap());
+            let host = Endpoint::bind(key, SecretKey::generate().public(), route.clone())
+                .await
+                .unwrap();
+            let client = Endpoint::bind(SecretKey::generate(), host_id, route)
+                .await
+                .unwrap();
+            let (outgoing, incoming) =
+                tokio::join!(client.connect(host.address()), host.next_handshake());
+            let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
+
+            // Retain a host handle across denial to inspect QUIC independently
+            // of whether the application receives a connection.
+            let (open, denied) = tokio::join!(outgoing.open_bi(), async {
+                tokio::task::yield_now().await;
+                host.admit(incoming.clone())
+            });
+            assert!(matches!(denied, Err(Error::WrongPeer)));
+            assert!(matches!(
+                open,
+                Err(iroh::endpoint::ConnectionError::ApplicationClosed(_))
+            ));
+            let stats = incoming.stats();
+            assert_eq!(stats.frame_tx.max_streams_bidi, 0);
+            assert_eq!(stats.frame_tx.max_streams_uni, 0);
+            assert_eq!(stats.frame_rx.stream, 0);
+            tokio::join!(client.close(), host.close());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn requires_explicit_unicast_routes() {
+        let key = SecretKey::generate();
+        let peer = SecretKey::generate().public();
+        for addr in [
+            "0.0.0.0:0",
+            "[::]:0",
+            "224.0.0.1:80",
+            "[::1%1]:80",
+            "255.255.255.255:80",
+        ] {
+            let route = Route::Direct(addr.parse().unwrap());
+            assert!(matches!(
+                Endpoint::bind(key.clone(), peer, route).await,
+                Err(Error::InvalidRoute)
+            ));
+        }
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let relay = Route::Relay {
+            address: addr,
+            root: Vec::new().into(),
+        };
+        assert!(matches!(
+            Endpoint::bind(key.clone(), peer, relay).await,
+            Err(Error::InvalidRoute)
+        ));
+
+        let endpoint = Endpoint::bind(key, peer, Route::Direct(addr))
+            .await
+            .unwrap();
+        assert!(endpoint.inner.address_lookup().unwrap().is_empty());
+        assert!(endpoint.inner.addr().relay_urls().next().is_none());
+        assert!(
+            matches!(endpoint.address(), TransportAddr::Ip(a) if a.ip().is_loopback() && a.port() != 0)
+        );
+        for hint in [
+            TransportAddr::Ip(addr),
+            TransportAddr::Ip("[::1]:443".parse().unwrap()),
+            TransportAddr::Relay("https://example.invalid/".parse().unwrap()),
+        ] {
+            assert!(matches!(
+                endpoint.connect(hint).await,
+                Err(Error::InvalidRoute)
+            ));
+        }
+        endpoint.close().await;
+    }
+}
