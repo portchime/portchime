@@ -1,0 +1,374 @@
+Previous macOS runner - 600 application cancellations
+
+storm=600 wait=1.0s target-saw=281 resets=281 client Failed 600 held=30/32 ['control 30 reset after 5.00s with 30 held', 'control 31 reset after 5.00s with 30 held']
+  after closing 6 controls, 6/6 new controls opened
+
+Previous implementation - macOS with same-session tests
+
+same-session overflow must reply Busy: Elapsed(())
+test capacity_is_shared_across_connections_and_recovered_after_reset ... FAILED
+a full session must reply Busy: Elapsed(())
+test abandoned_dials_reset_and_release_all_slots ... FAILED
+
+Previous implementation - Ubuntu with same-session tests
+
+same-session overflow must reply Busy: Elapsed(())
+test capacity_is_shared_across_connections_and_recovered_after_reset ... FAILED
+no stream credit after 30 opens
+test abandoned_dials_reset_and_release_all_slots ... FAILED
+
+macOS - release capacity runs
+
+600 abandoned requests, 440 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 509 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 425 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 453 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 460 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 452 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 414 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 404 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 456 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 440 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 414 target resets, 0 empty EOFs, 32 marked controls
+600 interrupted transfers, 256 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 275 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 281 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 275 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 281 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 303 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 304 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 268 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 269 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 265 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+
+macOS - debug crash.py --ci
+
+client SIGKILL application reset 0.001 s
+client SIGKILL target reset 35.004 s
+client SIGKILL application-after-FIN reset 0.001 s
+client SIGKILL target-after-FIN reset 35.004 s
+client SIGKILL both unread replies verified through EOF
+host SIGKILL application reset 35.006 s
+host SIGKILL target reset 0.001 s
+host SIGKILL application-after-FIN reset 35.006 s
+host SIGKILL target-after-FIN reset 0.001 s
+host SIGKILL both unread replies verified through EOF
+
+macOS - release crash.py with inherited ignored SIGINT, then run.py --crash
+
+client SIGKILL application reset 0.001 s
+client SIGKILL target reset 35.031 s
+client SIGKILL application-after-FIN reset 0.001 s
+client SIGKILL target-after-FIN reset 35.031 s
+client SIGKILL both unread replies verified through EOF
+client SIGTERM application reset 0.001 s
+client SIGTERM target reset 30.002 s
+client SIGINT application reset 0.001 s
+client SIGINT target reset 30.003 s
+host SIGKILL application reset 30.031 s
+host SIGKILL target reset 0.004 s
+host SIGKILL application-after-FIN reset 30.031 s
+host SIGKILL target-after-FIN reset 0.004 s
+host SIGKILL both unread replies verified through EOF
+host SIGTERM application reset 35.031 s
+host SIGTERM target reset 0.004 s
+host SIGINT application reset 35.030 s
+host SIGINT target reset 0.004 s
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - application reset in 0.001 s, target reset in 35.005 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.512, host 0.592).
+signals passed
+
+macOS - previous runner, reader.py
+
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 0 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+upload external keepalive False - 21 resets, 9 timeouts, 0 clean EOFs, 5 partial payloads
+Client still had pending work before reader cleanup.
+upload external keepalive True - 27 resets, 3 timeouts, 0 clean EOFs, 4 partial payloads
+Client still had pending work before reader cleanup.
+download external keepalive False - 26 resets, 4 timeouts, 0 clean EOFs, 6 partial payloads
+Client still had pending work before reader cleanup.
+download external keepalive True - 22 resets, 8 timeouts, 0 clean EOFs, 13 partial payloads
+Client still had pending work before reader cleanup.
+at least one forwarded reader stalled
+Exit 1
+
+macOS - current runner, reader.py
+
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 0 partial payloads
+upload external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 4 partial payloads
+All 30 client forwards finished before reader cleanup.
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 20 partial payloads
+All 30 client forwards finished before reader cleanup.
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 8 partial payloads
+All 30 client forwards finished before reader cleanup.
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 8 partial payloads
+All 30 client forwards finished before reader cleanup.
+at least one forwarded reader stalled
+Exit 1
+
+Ubuntu - release capacity runs
+
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 492 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 492 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 467 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 469 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 492 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 interrupted transfers, 255 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 236 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 249 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 258 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 242 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 191 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 246 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 234 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 265 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 253 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+
+Ubuntu - debug crash.py --ci
+
+client SIGKILL application reset 0.001 s
+client SIGKILL target reset 35.010 s
+client SIGKILL application-after-FIN reset 0.001 s
+client SIGKILL target-after-FIN reset 35.010 s
+client SIGKILL both unread replies verified through EOF
+host SIGKILL application reset 35.013 s
+host SIGKILL target reset 0.001 s
+host SIGKILL application-after-FIN reset 35.013 s
+host SIGKILL target-after-FIN reset 0.001 s
+host SIGKILL both unread replies verified through EOF
+
+Ubuntu - release crash.py with inherited ignored SIGINT, then run.py --crash
+
+client SIGKILL application reset 0.001 s
+client SIGKILL target reset 35.005 s
+client SIGKILL application-after-FIN reset 0.001 s
+client SIGKILL target-after-FIN reset 35.005 s
+client SIGKILL both unread replies verified through EOF
+client SIGTERM application reset 0.007 s
+client SIGTERM target reset 35.006 s
+client SIGINT application reset 0.001 s
+client SIGINT target reset 30.005 s
+host SIGKILL application reset 35.003 s
+host SIGKILL target reset 0.001 s
+host SIGKILL application-after-FIN reset 35.003 s
+host SIGKILL target-after-FIN reset 0.001 s
+host SIGKILL both unread replies verified through EOF
+host SIGTERM application reset 35.028 s
+host SIGTERM target reset 0.000 s
+host SIGINT application reset 35.003 s
+host SIGINT target reset 0.001 s
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - application reset in 0.003 s, target reset in 35.049 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.183, host 0.211).
+signals passed
+
+Ubuntu - previous runner, reader.py
+
+direct external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+upload external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 27 partial payloads
+All 30 client forwards finished before reader cleanup.
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+All 30 client forwards finished before reader cleanup.
+download external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 23 partial payloads
+All 30 client forwards finished before reader cleanup.
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 24 partial payloads
+All 30 client forwards finished before reader cleanup.
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+Exit 0
+
+Ubuntu - current runner, reader.py
+
+direct external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+upload external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+All 30 client forwards finished before reader cleanup.
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+All 30 client forwards finished before reader cleanup.
+download external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 21 partial payloads
+All 30 client forwards finished before reader cleanup.
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+All 30 client forwards finished before reader cleanup.
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+Exit 0
+
+Ubuntu guests - run.py --benchmark
+
+Mac idle CPU before run 33.33%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 1.378332 1.421751 1.230115 1.543092 1.387458 1.333955 1.322620 1.538925 1.375665 1.672475 1.202905 1.476629 1.718269 1.256199 1.372165 1.570427 1.446670 1.663932 1.360665 1.448086 1.531716 1.187529 1.438794 1.267617 1.449961 1.900655 1.665224 1.204488 1.393833 1.215905
+Direct TCP median 1.408 ms, slowest 1.901 ms
+Portchime latency ms 2.034163 2.063540 2.132168 1.894612 1.936740 1.941865 2.219007 2.359223 2.237466 1.953158 2.258009 1.772897 1.919906 1.932990 1.753937 1.757521 1.762855 2.027246 1.983909 2.213257 2.162962 2.260342 1.676392 1.754104 2.885797 2.204756 2.267760 1.971409 2.230133 1.978743
+Portchime median 2.006 ms, slowest 2.886 ms
+Direct TCP download MiB/s 100.728901 98.135980 90.360311 94.313788 94.091596
+Portchime download MiB/s 79.028064 75.005493 68.897134 75.833916 74.639006
+Median download 94.31 and 75.01 MiB/s (79.5%), all bytes equal
+Direct TCP upload MiB/s 110.076468 123.460809 101.199917 117.581624 135.013824
+Portchime upload MiB/s 97.029081 92.066889 91.222624 93.744555 104.574827
+Median upload 117.58 and 93.74 MiB/s (79.7%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 6.589, host 5.269).
+Exit 0
+
+Ubuntu guests - run.py --transport-only
+
+Mac idle CPU before run 88.74%
+Transport download MiB/s 78.822850 77.450420 79.107585 82.564836 77.128637
+Median 78.82 MiB/s, all bytes equal
+Transport upload MiB/s 89.779681 65.129334 86.974999 87.346079 91.825556
+Median 87.35 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 6.822, host 6.903).
+Exit 0
+
+Ubuntu guests repeat - run.py --benchmark
+
+Mac idle CPU before run 89.49%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 1.046952 1.010034 1.045951 1.115370 1.026575 0.815610 1.068160 0.898488 0.953198 0.987658 0.728066 0.910321 0.961073 1.059076 0.947448 0.870779 0.981449 0.909905 0.998616 1.026534 0.847486 1.055827 1.027701 0.870987 1.169206 0.853403 0.941156 0.901405 0.766108 0.947031
+Direct TCP median 0.957 ms, slowest 1.169 ms
+Portchime latency ms 1.256125 1.440673 1.219498 1.267708 1.263625 1.140705 1.102453 1.321377 1.208332 1.343877 1.335544 1.304793 1.330377 1.372212 1.197832 1.049159 1.451089 1.077577 1.513467 1.318835 1.253000 1.194706 1.220666 1.357003 1.286918 1.193915 1.436173 1.118328 1.195373 1.125246
+Portchime median 1.260 ms, slowest 1.513 ms
+Direct TCP download MiB/s 98.360683 101.482898 94.829492 99.961821 98.339252
+Portchime download MiB/s 81.971733 83.444493 82.124763 86.182228 84.459567
+Median download 98.36 and 83.44 MiB/s (84.8%), all bytes equal
+Direct TCP upload MiB/s 134.401724 155.710744 169.348119 172.749481 170.470738
+Portchime upload MiB/s 100.695451 116.364833 117.683915 117.991658 119.375962
+Median upload 169.35 and 117.68 MiB/s (69.5%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 4.601, host 4.558).
+Exit 0
+
+Ubuntu loopback - run.py --benchmark
+
+Mac idle CPU before run 90.28%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 0.531354 0.209300 0.307554 0.258343 0.215842 0.164965 0.217009 0.165923 0.222342 0.134255 0.167715 0.188882 0.142172 0.273594 0.189924 0.219717 0.163798 0.236176 0.112130 0.180674 0.368139 0.178341 0.239260 0.108505 0.178757 0.316013 0.163714 0.207925 0.137047 0.165007
+Direct TCP median 0.189 ms, slowest 0.531 ms
+Portchime latency ms 0.704361 0.525812 0.562356 0.577440 0.497270 0.609441 0.571606 0.593940 0.576815 0.610649 0.615524 0.645984 0.498353 0.567439 0.536979 0.592648 0.676694 0.662360 0.711320 0.522979 0.490811 0.592232 0.637817 0.581523 0.525396 0.488269 0.628608 0.642234 0.588482 0.514687
+Portchime median 0.585 ms, slowest 0.711 ms
+Direct TCP download MiB/s 3543.120384 3469.378883 3413.592584 3505.101950 3557.012152
+Portchime download MiB/s 720.930659 553.555428 741.441901 733.331403 737.109037
+Median download 3505.10 and 733.33 MiB/s (20.9%), all bytes equal
+Direct TCP upload MiB/s 3123.078118 3256.033570 3665.105561 3328.290280 3315.773893
+Portchime upload MiB/s 521.049314 556.157224 528.756907 675.509359 501.109896
+Median upload 3315.77 and 528.76 MiB/s (15.9%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 1.092, host 1.179).
+median throughput below 50% of direct TCP
+Exit 1
+
+Ubuntu loopback - run.py --transport-only
+
+Mac idle CPU before run 87.75%
+Transport download MiB/s 576.296429 587.632711 591.373575 609.925117 620.639595
+Median 591.37 MiB/s, all bytes equal
+Transport upload MiB/s 592.525198 608.412206 590.194882 608.673360 618.936274
+Median 608.41 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 1.637, host 1.652).
+Exit 0
+
+macOS loopback - run.py --benchmark
+
+Mac idle CPU before run 91.28%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 0.144667 0.141583 0.139833 0.139833 0.125084 0.103375 0.139000 0.122291 0.123792 0.124292 0.111709 0.126917 0.098958 0.146667 0.110000 0.116250 0.114000 0.116750 0.119541 0.133583 0.119291 0.112375 0.107667 0.131375 0.109667 0.111833 0.105875 0.130042 0.118334 0.131917
+Direct TCP median 0.121 ms, slowest 0.147 ms
+Portchime latency ms 0.307917 0.322042 0.338083 0.297333 0.265000 0.261667 0.254208 0.259500 0.298333 0.270958 0.264208 0.295875 0.264291 0.266334 0.273333 0.272625 0.256833 0.274292 0.274416 0.270125 0.262125 0.258167 0.264750 0.285875 0.271917 0.273834 0.264417 0.269250 0.264917 0.263042
+Portchime median 0.270 ms, slowest 0.338 ms
+Direct TCP download MiB/s 7045.839160 6310.107531 6692.431074 6883.015563 6617.922204
+Portchime download MiB/s 180.933966 188.478908 188.642957 190.171713 187.793565
+Median download 6692.43 and 188.48 MiB/s (2.8%), all bytes equal
+Direct TCP upload MiB/s 5291.716200 5353.408618 6449.499945 5462.693155 6585.689327
+Portchime upload MiB/s 172.413890 165.483253 177.332190 176.207491 168.658784
+Median upload 5462.69 and 172.41 MiB/s (3.2%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 4.193, host 4.209).
+median throughput below 50% of direct TCP
+Exit 1
+
+macOS loopback - run.py --transport-only
+
+Mac idle CPU before run 91.65%
+Transport download MiB/s 153.471223 151.768503 153.693646 155.401193 156.542243
+Median 153.69 MiB/s, all bytes equal
+Transport upload MiB/s 157.022847 150.072296 159.316201 158.279681 160.339586
+Median 158.28 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 6.376, host 6.460).
+Exit 0
+
+macOS experimental build - run.py --benchmark
+
+Mac idle CPU before run 91.67%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 0.243583 0.221833 0.201375 0.194667 0.153084 0.175250 0.197416 0.159750 0.146041 0.174958 0.184625 0.165625 0.189958 0.158625 0.166292 0.153375 0.140125 0.145875 0.140750 0.148292 0.139125 0.142666 0.265208 0.163292 0.151250 0.146208 0.153250 0.180167 0.140291 0.122708
+Direct TCP median 0.159 ms, slowest 0.265 ms
+Portchime latency ms 0.427291 0.418750 0.369375 0.389542 0.390667 0.373250 0.361792 0.369541 0.357250 0.365541 0.363208 0.352875 0.366750 0.362625 0.374500 0.356584 0.355250 0.345084 0.367500 0.329542 0.329208 0.335250 0.491916 0.367542 0.357583 0.361625 0.359833 0.344833 0.342334 0.317042
+Portchime median 0.362 ms, slowest 0.492 ms
+Direct TCP download MiB/s 6177.506521 5637.255648 6320.571366 6290.828319 6689.924528
+Portchime download MiB/s 174.623638 175.601177 173.826701 170.076520 175.766412
+Median download 6290.83 and 174.62 MiB/s (2.8%), all bytes equal
+Direct TCP upload MiB/s 6987.535130 6635.332705 7171.638244 6355.459059 6903.742688
+Portchime upload MiB/s 162.728896 163.020844 171.143739 169.411553 168.584202
+Median upload 6903.74 and 168.58 MiB/s (2.4%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 4.385, host 4.541).
+median throughput below 50% of direct TCP
+Exit 1
+
+macOS experimental build - run.py --transport-only
+
+Mac idle CPU before run 91.15%
+Transport download MiB/s 154.565462 150.794114 155.793005 148.513545 155.208550
+Median 154.57 MiB/s, all bytes equal
+Transport upload MiB/s 150.884872 151.041255 149.443295 146.745391 152.147825
+Median 150.88 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 6.548, host 6.480).
+Exit 0
+
+macOS - offline configuration
+
+Baseline (30 runs) median 4.133 ms, range 3.805 to 7.649 ms
+Candidate (30 runs) median 4.099 ms, range 3.834 to 7.338 ms

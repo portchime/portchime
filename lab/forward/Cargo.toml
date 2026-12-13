@@ -1,0 +1,20 @@
+[package]
+name = "portchime-forward-lab"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+probe = ["dep:iroh", "dep:portchime", "dep:rustls", "dep:tokio"]
+
+[[bin]]
+name = "portchime-forward-lab"
+path = "main.rs"
+required-features = ["probe"]
+
+[dependencies]
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"], optional = true }
+portchime = { path = "../../crates/portchime", features = ["network"], optional = true }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "std"], optional = true }
+tokio = { version = "1.50", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "time"], optional = true }

@@ -1,0 +1,181 @@
+Ubuntu guests - Forward and direct TCP
+
+Mac idle CPU before run 87.30%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 1.009107 1.041023 1.000441 1.187895 1.083689 1.046314 1.006815 1.031148 1.001816 1.000482 1.115896 0.759695 0.942733 0.795777 0.829735 0.732236 0.888192 0.857109 1.024815 0.827360 0.806444 0.815735 0.833610 0.962483 0.833902 0.871776 0.955358 0.875484 0.923067 0.838943
+Direct TCP median 0.933 ms, slowest 1.188 ms
+Portchime latency ms 1.187645 1.130187 1.363267 1.442057 1.422725 1.347350 1.519472 1.381267 1.513514 1.389141 1.441308 1.101105 1.221561 1.318101 1.612055 1.460474 1.221937 1.418099 1.359892 1.254477 1.420974 1.286143 1.547013 1.147896 1.377059 1.320684 1.408141 1.138771 1.362684 1.245519
+Portchime median 1.363 ms, slowest 1.612 ms
+Direct TCP download MiB/s 133.847024 132.310386 99.733781 95.226243 99.666305
+Portchime download MiB/s 85.183984 86.007109 82.933559 83.151844 83.988092
+Median download 99.73 and 83.99 MiB/s (84.2%), all bytes equal
+Direct TCP upload MiB/s 129.975304 170.067889 165.484742 161.859030 161.579066
+Portchime upload MiB/s 120.694612 120.560334 121.000187 118.064015 116.594655
+Median upload 161.86 and 120.56 MiB/s (74.5%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 4.386, host 4.433).
+Exit 0
+
+Ubuntu guests - Transport only
+
+Mac idle CPU before run 90.25%
+Transport download MiB/s 80.005411 80.486082 74.213823 77.866683 85.053551
+Median 80.01 MiB/s, all bytes equal
+Transport upload MiB/s 102.766778 93.200796 98.071965 89.445325 99.298765
+Median 98.07 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 7.073, host 6.410).
+Exit 0
+
+Ubuntu guests - Interruption
+
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - surviving target observed reset in 35.078 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.608, host 0.522).
+
+Ubuntu loopback - Forward and direct TCP
+
+Mac idle CPU before run 84.43%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 0.303164 0.199998 0.200373 0.146540 0.211956 0.206082 0.219622 0.176915 0.265330 0.197539 0.238497 0.199957 0.164873 0.314330 0.302622 0.342955 0.311539 0.292664 0.173164 0.267456 0.285706 0.185331 0.181540 0.206331 0.197998 0.327788 0.287913 0.309330 0.113332 0.174707
+Direct TCP median 0.209 ms, slowest 0.343 ms
+Portchime latency ms 0.644451 0.746242 0.645619 0.838866 0.746742 0.770492 0.805408 0.723159 0.570661 0.730367 0.674326 0.759825 0.563869 0.612369 0.567286 0.622077 0.644493 0.605285 0.640868 0.402496 0.623952 0.711159 0.662201 0.601786 0.578910 0.563202 0.656534 0.449828 0.750325 0.610160
+Portchime median 0.644 ms, slowest 0.839 ms
+Direct TCP download MiB/s 3332.153716 3423.716598 3526.450195 3332.941192 3384.733867
+Portchime download MiB/s 698.254569 679.691654 698.687668 692.075198 696.779025
+Median download 3384.73 and 696.78 MiB/s (20.6%), all bytes equal
+Direct TCP upload MiB/s 3180.466687 3412.625691 3411.026388 3370.148520 3255.808630
+Portchime upload MiB/s 516.944888 522.010508 692.456143 678.410597 692.371117
+Median upload 3370.15 and 678.41 MiB/s (20.1%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 1.110, host 1.192).
+median throughput below 50% of direct TCP
+Exit 1
+
+Ubuntu loopback - Transport only
+
+Mac idle CPU before run 89.30%
+Transport download MiB/s 748.928882 647.523930 619.453730 617.269805 610.378403
+Median 619.45 MiB/s, all bytes equal
+Transport upload MiB/s 643.663210 616.238010 663.583471 675.348768 650.998443
+Median 651.00 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 1.497, host 1.517).
+Exit 0
+
+Ubuntu loopback - Interruption
+
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - surviving target observed reset in 30.070 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.170, host 0.210).
+
+macOS loopback - Forward and direct TCP
+
+Mac idle CPU before run 73.71%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 0.175584 0.148458 0.144041 0.136750 0.119750 0.116750 0.140917 0.122500 0.116833 0.128834 0.118125 0.125958 0.120708 0.119375 0.116667 0.158542 0.106208 0.142916 0.121542 0.126208 0.120250 0.103917 0.117750 0.125916 0.118166 0.108917 0.120333 0.110375 0.110333 0.129459
+Direct TCP median 0.121 ms, slowest 0.176 ms
+Portchime latency ms 0.312208 0.274708 0.284458 0.296791 0.264167 0.273750 0.267000 0.254459 0.275584 0.280500 0.354042 0.284292 0.249875 0.256417 0.275250 0.252875 0.258542 0.255542 0.255875 0.255666 0.261708 0.247208 0.257875 0.270042 0.272583 0.257375 0.253041 0.245417 0.263167 0.261667
+Portchime median 0.262 ms, slowest 0.354 ms
+Direct TCP download MiB/s 6723.218812 6617.609450 7198.897669 5752.249091 6052.891571
+Portchime download MiB/s 184.544206 189.826182 195.224325 162.946497 147.529514
+Median download 6617.61 and 184.54 MiB/s (2.8%), all bytes equal
+Direct TCP upload MiB/s 6579.369998 6349.179855 6178.525848 5711.014027 6942.435436
+Portchime upload MiB/s 175.224309 183.524407 153.458251 157.721921 146.048837
+Median upload 6349.18 and 157.72 MiB/s (2.5%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 4.425, host 4.667).
+median throughput below 50% of direct TCP
+Exit 1
+
+macOS loopback - Transport only
+
+Mac idle CPU before run 87.10%
+Transport download MiB/s 151.967429 146.009076 143.545056 140.705276 140.629064
+Median 143.55 MiB/s, all bytes equal
+Transport upload MiB/s 142.609367 143.001141 143.366874 140.726650 148.920559
+Median 143.00 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 6.989, host 7.024).
+Exit 0
+
+macOS loopback - Interruption
+
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - surviving target observed reset in 35.090 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.476, host 0.539).
+
+macOS loopback - repeat benchmark
+
+Mac idle CPU before run 92.59%
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 0.217167 0.254125 0.236292 0.284041 0.188459 0.165042 0.172958 0.175167 0.173583 0.152583 0.170500 0.162334 0.183000 0.213417 0.144458 0.288791 0.147458 0.160750 0.140500 0.156334 0.150667 0.146459 0.159417 0.138208 0.137584 0.124667 0.140583 0.208250 0.151500 0.133916
+Direct TCP median 0.162 ms, slowest 0.289 ms
+Portchime latency ms 0.460792 0.594291 0.382000 0.400292 0.369167 0.365041 0.360375 0.345125 0.378291 0.377416 0.342959 0.344416 0.391417 0.369458 0.351833 0.347584 0.321125 0.364000 0.418958 0.369667 0.348084 0.347458 0.333041 0.325208 0.303334 0.312042 0.314208 0.318209 0.357958 0.343000
+Portchime median 0.355 ms, slowest 0.594 ms
+Direct TCP download MiB/s 5766.912877 6674.285213 6435.987403 6555.809964 6548.263724
+Portchime download MiB/s 165.670415 176.994638 181.891279 176.856710 182.395443
+Median download 6548.26 and 176.99 MiB/s (2.7%), all bytes equal
+Direct TCP upload MiB/s 6640.554080 6731.940478 6479.099311 6648.170906 6655.054941
+Portchime upload MiB/s 167.723986 169.194021 172.329513 171.926448 177.153169
+Median upload 6648.17 and 171.93 MiB/s (2.6%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 4.301, host 4.345).
+median throughput below 50% of direct TCP
+Exit 1
+
+macOS loopback - repeat transport
+
+Mac idle CPU before run 92.94%
+Transport download MiB/s 153.714902 156.867455 156.106921 154.412240 144.634662
+Median 154.41 MiB/s, all bytes equal
+Transport upload MiB/s 155.438039 154.100812 145.605114 139.248758 153.582031
+Median 153.58 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 6.455, host 6.461).
+Exit 0
+
+macOS loopback - separate transport client stack sample
+
+__psynch_cvwait 1356
+__sendmsg 229
+kevent 194
+__recvmsg 182
+__psynch_mutexwait 170
+_platform_memmove 15
+aws_lc_0_47_0_aesv8_gcm_8x_dec_256 10
+
+macOS offline CLI - 1,000 services
+
+Baseline (30 runs) median 4.482 ms, range 4.087 to 8.428 ms
+Candidate (30 runs) median 4.441 ms, range 3.985 to 7.767 ms

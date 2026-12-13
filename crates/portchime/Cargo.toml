@@ -26,7 +26,11 @@ host = [
     "dep:zeroize",
     "tokio?/signal",
 ]
-network = ["dep:iroh", "dep:iroh-relay", "dep:noq", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "nix?/process", "nix?/term"]
+network = ["dep:iroh", "dep:iroh-relay", "dep:noq", "dep:rustls", "dep:socket2", "dep:tokio", "dep:tokio-rustls", "nix?/process", "nix?/term"]
+
+[[test]]
+name = "forward"
+required-features = ["network"]
 
 [[test]]
 name = "pairing"
@@ -44,7 +48,8 @@ noq = { version = "=1.7.0", default-features = false, features = ["rustls"], opt
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "std"], optional = true }
 serde_core = { version = "1", default-features = false, features = ["std"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
+tokio = { version = "1.50", features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, optional = true }
 
 [dev-dependencies]

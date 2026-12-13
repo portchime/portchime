@@ -1,0 +1,149 @@
+macOS - previous runner, crash.py (exit 1)
+
+client SIGKILL application clean-EOF 0.001 s
+client SIGKILL target reset 30.002 s
+client SIGTERM application clean-EOF 0.001 s
+client SIGTERM target reset 30.002 s
+client SIGINT application clean-EOF 0.001 s
+client SIGINT target reset 30.002 s
+host SIGKILL application reset 35.004 s
+host SIGKILL target clean-EOF 0.001 s
+host SIGTERM application reset 35.030 s
+host SIGTERM target clean-EOF 0.001 s
+host SIGINT application reset 35.004 s
+host SIGINT target clean-EOF 0.001 s
+
+macOS - current runner, crash.py and run.py --crash (both exit 0)
+
+client SIGKILL application reset 0.002 s
+client SIGKILL target reset 35.003 s
+client SIGTERM application reset 0.002 s
+client SIGTERM target reset 30.001 s
+client SIGINT application reset 0.002 s
+client SIGINT target reset 35.005 s
+host SIGKILL application reset 35.005 s
+host SIGKILL target reset 0.001 s
+host SIGTERM application reset 35.005 s
+host SIGTERM target reset 0.002 s
+host SIGINT application reset 35.005 s
+host SIGINT target reset 0.002 s
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - application reset in 0.002 s, target reset in 35.069 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.493, host 0.555).
+
+macOS - release abandoned opens (600 per run, suite followed by ten repeats)
+
+600 abandoned requests, 384 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 408 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 384 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 409 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 424 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 409 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 410 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 426 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 428 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 422 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 414 target resets, 0 empty EOFs, 32 marked controls
+
+macOS - current runner, run.py --benchmark
+
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 0.137541 0.269292 0.151583 0.228959 0.134458 0.128625 0.114166 0.123000 0.121292 0.137291 0.105958 0.119125 0.113667 0.101792 0.116833 0.116208 0.123000 0.124208 0.114791 0.127000 0.126042 0.115500 0.137292 0.127792 0.136500 0.153334 0.127833 0.105000 0.116500 0.118333
+Direct TCP median 0.124 ms, slowest 0.269 ms
+Portchime latency ms 0.320833 0.340292 0.370417 0.282333 0.280625 0.272833 0.259291 0.299458 0.272667 0.283709 0.269917 0.272083 0.268125 0.253083 0.255333 0.269125 0.252875 0.257250 0.272916 0.275542 0.266750 0.270042 0.339125 0.281791 0.284875 0.284291 0.280750 0.302042 0.281125 0.292292
+Portchime median 0.278 ms, slowest 0.370 ms
+Direct TCP download MiB/s 6739.000008 5842.081208 5320.309681 6475.466362 5693.844783
+Portchime download MiB/s 155.771217 175.187716 171.796016 167.915795 170.777482
+Median download 5842.08 and 170.78 MiB/s (2.9%), all bytes equal
+Direct TCP upload MiB/s 4894.291751 6155.843894 5818.997464 6090.573260 6462.497409
+Portchime upload MiB/s 157.855452 160.974921 163.386179 166.785947 170.923869
+Median upload 6090.57 and 163.39 MiB/s (2.7%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 4.513, host 4.545).
+median throughput below 50% of direct TCP
+Exit 1
+
+Ubuntu - previous runner, crash.py (exit 1)
+
+client SIGKILL application clean-EOF 0.001 s
+client SIGKILL target reset 30.003 s
+client SIGTERM application clean-EOF 0.001 s
+client SIGTERM target reset 35.004 s
+client SIGINT application clean-EOF 0.001 s
+client SIGINT target reset 35.003 s
+host SIGKILL application reset 35.031 s
+host SIGKILL target clean-EOF 0.001 s
+host SIGTERM application reset 35.003 s
+host SIGTERM target clean-EOF 0.001 s
+host SIGINT application reset 35.029 s
+host SIGINT target clean-EOF 0.001 s
+
+Ubuntu - current runner, crash.py and run.py --crash (both exit 0)
+
+client SIGKILL application reset 0.001 s
+client SIGKILL target reset 35.006 s
+client SIGTERM application reset 0.001 s
+client SIGTERM target reset 35.010 s
+client SIGINT application reset 0.001 s
+client SIGINT target reset 30.010 s
+host SIGKILL application reset 35.039 s
+host SIGKILL target reset 0.001 s
+host SIGTERM application reset 35.032 s
+host SIGTERM target reset 0.001 s
+host SIGINT application reset 35.016 s
+host SIGINT target reset 0.001 s
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - application reset in 0.003 s, target reset in 35.047 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.170, host 0.231).
+
+Ubuntu - release abandoned opens (600 per run, suite followed by ten repeats)
+
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 492 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+
+Ubuntu - current runner, run.py --benchmark
+
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP latency ms 0.667988 0.581698 0.381451 0.465491 0.390368 0.548365 0.513699 0.308703 0.284578 0.265287 0.320202 0.359285 0.292120 0.412784 0.289953 0.331785 0.296578 0.304995 0.307578 0.288286 0.415034 0.288370 0.330077 0.251954 0.207913 0.311578 0.294037 0.271078 0.350202 0.434451
+Direct TCP median 0.316 ms, slowest 0.668 ms
+Portchime latency ms 1.268727 1.024148 1.156812 1.163478 0.867818 1.052731 1.006065 1.036690 1.301101 1.002690 1.270519 0.902400 1.055814 0.972357 0.932108 0.855110 0.750486 0.775986 0.929233 1.046898 0.912608 0.761611 0.823069 0.810777 0.801444 0.877651 0.911192 0.829026 0.869943 0.539907
+Portchime median 0.921 ms, slowest 1.301 ms
+Direct TCP download MiB/s 3335.145429 3305.688822 3590.444302 3566.128731 3586.929833
+Portchime download MiB/s 684.492842 676.883461 688.657554 676.299089 676.388125
+Median download 3566.13 and 676.88 MiB/s (19.0%), all bytes equal
+Direct TCP upload MiB/s 3060.199674 2958.114258 2964.130776 2891.438153 2831.673972
+Portchime upload MiB/s 627.053607 398.631851 643.381931 653.734938 641.884374
+Median upload 2958.11 and 641.88 MiB/s (21.7%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 1.235, host 1.306).
+median throughput below 50% of direct TCP
+Exit 1

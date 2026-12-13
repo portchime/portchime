@@ -103,6 +103,19 @@ jobs:
           cargo clippy --frozen -p portchime-relay-tests --features relay --all-targets -- -D warnings
           cargo test --frozen -p portchime-relay-tests --features relay
 
+      - name: Check the unpublished forward with two loopback processes
+        if: matrix.features == 'network'
+        run: |
+          cargo clippy --frozen -p portchime-forward-lab --features probe --all-targets -- -D warnings
+          cargo build --frozen -p portchime-forward-lab --features probe
+          python3 -B -m unittest discover -s lab/forward
+          PORTCHIME_LAB="$PWD/target/debug/portchime-forward-lab" python3 -B lab/forward/run.py
+
+      - name: Verify both TCP endpoints after unexpected process exit
+        if: matrix.features == 'network'
+        timeout-minutes: 3
+        run: PORTCHIME_LAB="$PWD/target/debug/portchime-forward-lab" python3 -B lab/forward/crash.py --ci
+
       - name: Verify the packaged ${{ matrix.features }} build offline
         if: matrix.features != 'default'
         run: cargo package --frozen -p portchime --features '${{ matrix.features }}'

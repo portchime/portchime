@@ -31,6 +31,7 @@ $name/MUSL-COPYRIGHT
 $name/README.md
 $name/THIRD-PARTY.txt
 $name/src/config.rs
+$name/src/forward/mod.rs
 $name/src/host/code.rs
 $name/src/host/identity.rs
 $name/src/host/mod.rs
@@ -43,10 +44,12 @@ $name/src/pairing/mod.rs
 $name/src/pairing/server.rs
 $name/src/protocol/mod.rs
 $name/src/protocol/pairing.rs
+$name/src/protocol/session.rs
 $name/src/state/mod.rs
 $name/src/transport/mod.rs
 $name/src/transport/pairing.rs
 $name/tests/cli.rs
+$name/tests/forward.rs
 $name/tests/pairing.rs
 $name/tests/profile.rs
 $name/tests/transport.rs
