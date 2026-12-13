@@ -10,6 +10,15 @@ from pathlib import Path
 
 MANIFEST = "crates/portchime/Cargo.toml"
 RELEASE_FILES = {MANIFEST, "Cargo.lock", "CHANGELOG.md"}
+RECOVERY_FILES = {
+    ".github/workflows/release.yml",
+    "RELEASING.md",
+    "ci/publish.sh",
+    "ci/release.py",
+    "ci/sign-macos.sh",
+    "ci/test_release.py",
+    "ci/test_sign_macos.py",
+}
 RELEASE_TYPES = {"feat", "fix", "perf", "security"}
 OTHER_TYPES = {"build", "chore", "ci", "docs", "refactor", "revert", "style", "test"}
 TITLE = re.compile(r"([a-z]+)(?:\([^)]+\))?(!)?: \S.*")
@@ -43,9 +52,9 @@ def version_key(value):
     )
 
 
-def check_version_edit(path, old, new):
+def check_version_edit(path, old, new, ref):
     before, after = [
-        subprocess.check_output(["git", "show", f"{ref}:{path}"]) for ref in ("HEAD^1", "HEAD")
+        subprocess.check_output(["git", "show", f"{rev}:{path}"]) for rev in (f"{ref}^1", ref)
     ]
     # Check the actual bytes as well as the parsed values. This rules out
     # additional edits, even in comments or a second package at the same version.
@@ -79,18 +88,19 @@ def is_release_pr(pr, repo, app):
     )
 
 
-def check_release_diff():
-    changed = set(git("diff", "--no-renames", "--name-only", "HEAD^1", "HEAD").splitlines())
-    if changed != RELEASE_FILES or git("diff", "--summary", "HEAD^1", "HEAD"):
+def check_release_diff(ref="HEAD"):
+    parent = f"{ref}^1"
+    changed = set(git("diff", "--no-renames", "--name-only", parent, ref).splitlines())
+    if changed != RELEASE_FILES or git("diff", "--summary", parent, ref):
         raise SystemExit(
             "Release PRs must modify only the three release files without mode changes."
         )
-    old, new = version("HEAD^1"), version("HEAD")
+    old, new = version(parent), version(ref)
     if version_key(new) <= version_key(old):
         raise SystemExit("The Portchime version must increase.")
     for path in (MANIFEST, "Cargo.lock"):
-        check_version_edit(path, old, new)
-    latest = re.search(r"^## \[([0-9][^\]]*)\]", git("show", "HEAD:CHANGELOG.md"), re.MULTILINE)
+        check_version_edit(path, old, new, ref)
+    latest = re.search(r"^## \[([0-9][^\]]*)\]", git("show", f"{ref}:CHANGELOG.md"), re.MULTILINE)
     if not latest or latest[1] != new:
         raise SystemExit("The first release in the changelog must match the package version.")
 
@@ -140,12 +150,30 @@ def pulls(repo, endpoint):
     return [pr for page in json.loads(pages) for pr in page]
 
 
+def release_merge(repo, app, sha):
+    for pr in pulls(repo, f"commits/{sha}/pulls"):
+        if pr["merged_at"] and pr["merge_commit_sha"] == sha and is_release_pr(pr, repo, app):
+            check_release_diff(sha)
+            return True
+    return False
+
+
+def retry_source(repo, app, tag):
+    # The input confirms the version. Only main's own history can select a commit.
+    if tag != f"v{version('HEAD')}" or git("tag", "--list", tag):
+        raise SystemExit("Retry requires the current version and no existing tag.")
+    source = git("log", "-1", "--first-parent", "--format=%H", "--", MANIFEST)
+    changed = git("diff", "--no-renames", "--name-only", source, "HEAD").splitlines()
+    if set(changed) - RECOVERY_FILES:
+        raise SystemExit("Only release automation and its documentation can change before a retry.")
+    if not release_merge(repo, app, source):
+        raise SystemExit("The last manifest change must be a merged release app PR.")
+    return source
+
+
 def plan(event, repo, app, sha):
-    if event == "push":
-        for pr in pulls(repo, f"commits/{sha}/pulls"):
-            if pr["merged_at"] and pr["merge_commit_sha"] == sha and is_release_pr(pr, repo, app):
-                check_release_diff()
-                return "publish"
+    if event == "push" and release_merge(repo, app, sha):
+        return "publish"
 
     # release-plz selects existing PRs by branch prefix alone. Only allow it to
     # refresh a branch owned by this repository's release app.
@@ -173,9 +201,17 @@ if __name__ == "__main__":
         pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
         check_pr(pr, repo, app)
     else:
-        action = plan(event, repo, app, os.environ["GITHUB_SHA"])
+        source = os.environ["GITHUB_SHA"]
+        retry_tag = os.environ.get("RETRY_TAG")
+        if event == "workflow_dispatch" and retry_tag:
+            source = retry_source(repo, app, retry_tag)
+            action = "publish"
+        else:
+            action = plan(event, repo, app, source)
         print(f"Release decision = {action}")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"action={action}", file=output)
             if action == "publish":
-                print(f"tag=v{version('HEAD')}", file=output)
+                print(f"Release source = {source}")
+                print(f"source={source}", file=output)
+                print(f"tag=v{version(source)}", file=output)

@@ -29,6 +29,14 @@ class MacSigning(unittest.TestCase):
                 archive.add(path, arcname=f"{BUNDLE}/{name}")
         self.command("security", """
 case $1 in
+    list-keychains)
+        if [[ $# == 3 ]]; then
+            echo '    "/test/Original Keychain"'
+        else
+            test "${!#}" = "/test/Original Keychain"
+            echo "$5" > "$RUNNER_TEMP/search-list"
+        fi
+        ;;
     create-keychain) touch "${!#}" ;;
     delete-keychain) rm "${!#}" ;;
     find-identity) echo '1) 0123456789abcdef0123456789abcdef01234567 "Developer ID Application: Seeded Solutions LLC (TESTTEAM01)"' ;;
@@ -36,7 +44,11 @@ esac
 """)
         self.command("codesign", """
 case $1 in
-    --force) printf '%s' '-signed' >> "${!#}" ;;
+    --force)
+        test "$(cat "$RUNNER_TEMP/search-list")" = "$PWD/signing.keychain-db"
+        test "$RESULT" != signing
+        printf '%s' '-signed' >> "${!#}"
+        ;;
     -d) echo 'CDHash=1234567890123456789012345678901234567890' >&2 ;;
 esac
 """)
@@ -71,6 +83,8 @@ esac
             del env["NOTARY_KEY_BASE64"]
         process = subprocess.run(["bash", SCRIPT], env=env, text=True, capture_output=True)
         self.assertEqual(list(self.root.glob("sign.*")), [])
+        if result != "missing":
+            self.assertEqual((self.root / "search-list").read_text().strip(), "/test/Original Keychain")
         return process
 
     def test_only_signed_cli_and_original_documents_are_packaged(self):
@@ -89,7 +103,7 @@ esac
             self.assertTrue(archive.getmember(f"{BUNDLE}/portchime").mode & 0o111)
 
     def test_no_archive_without_matching_approval(self):
-        for failure in ("missing", "timeout", "reject", "archive", "ticket"):
+        for failure in ("missing", "signing", "timeout", "reject", "archive", "ticket"):
             with self.subTest(failure=failure):
                 self.assertNotEqual(self.sign(failure).returncode, 0)
                 self.assertFalse((self.root / "signed").exists())
