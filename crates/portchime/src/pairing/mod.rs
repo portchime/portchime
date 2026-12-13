@@ -32,9 +32,11 @@ const UNKNOWN: u8 = 5;
 const COMPLETED: u8 = 6;
 const CLIENT_WRITE_FAILED: u8 = 7;
 const NOT_ISSUED: u8 = 8;
+const HOST_WRITE_FAILED: u8 = 9;
 const COMPLETION_WAIT: Duration = Duration::from_secs(3);
 const ALREADY_SAVED: &str = "the host already saved this peer. Delivery and client save are unconfirmed. Resume the client and check its result before retrying. No services granted";
 const BOTH_SAVED: &str = "pairing already completed. The host saved the peer and the client reported saving the host. No services granted";
+const HOST_STORAGE: &str = "could not save pairing. Check host storage";
 const HOST_UNKNOWN: &str = "host save status unknown. Check both devices before retrying with the same profiles and labels";
 const CLIENT_UNKNOWN: &str = "host saved the peer. Delivery and client save are unconfirmed. Resume the client and check its result before retrying. No services granted";
 const DELIVERY_ONLY: &str = "host saved the peer. Completion delivered, client save unconfirmed. Resume the client and check its result before retrying. No services granted";
@@ -121,6 +123,7 @@ fn terminal_message(status: u8) -> &'static str {
             "the host already saved this peer. The client reported a storage failure. Check storage and retry with the same profiles and labels. No services granted"
         }
         COMPLETED => BOTH_SAVED,
+        HOST_WRITE_FAILED => HOST_STORAGE,
         FAILED => HOST_UNKNOWN,
         _ => Reason::from_code(status.into()).map_or(NO_PENDING, Reason::message),
     }
@@ -352,6 +355,7 @@ impl Confirmation {
     }
 
     /// Confirms the local comparison and waits for the other device.
+    /// Dropping this future after sending approval cannot undo a host commit.
     pub async fn confirm(self, matches: bool) -> Result<()> {
         self.confirm_until(matches, std::future::pending()).await
     }
@@ -406,7 +410,7 @@ impl Confirmation {
                     Ok(Ok(status)) if Reason::from_code(status.into()).is_some() => {
                         return Err(terminal_message(status));
                     }
-                    Ok(Ok(FAILED)) => return Err("could not save pairing. Check host storage"),
+                    Ok(Ok(FAILED)) => return Err(HOST_STORAGE),
                     _ => return Err(HOST_UNKNOWN),
                 }
                 // Even EOF after SAVED means the host committed. Delivery alone

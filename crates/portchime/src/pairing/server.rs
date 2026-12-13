@@ -21,6 +21,7 @@ enum Outcome {
     Withdrawn,
     Ended(Reason),
     Saved(u8),
+    HostWriteFailed,
     Failed,
 }
 
@@ -34,6 +35,7 @@ impl Outcome {
             Self::Saved(FAILED) => CLIENT_WRITE_FAILED,
             Self::Saved(DELIVERED) => DELIVERED,
             Self::Saved(_) => SAVED,
+            Self::HostWriteFailed => HOST_WRITE_FAILED,
             Self::Failed => FAILED,
         }
     }
@@ -261,7 +263,11 @@ async fn serve(
         let reason = Reason::from_code(status.into()).unwrap_or(Reason::Declined);
         reason.close(&request.connection);
         let _ = owner.write_u8(status).await;
-        return Outcome::Ended(reason);
+        return if status == FAILED {
+            Outcome::HostWriteFailed
+        } else {
+            Outcome::Ended(reason)
+        };
     }
     // Neither cancellation nor the invitation deadline can undo this write.
     // Report it before waiting on the peer, even if delivery will fail.
@@ -393,7 +399,12 @@ async fn ceremony(
             ));
         }
         let (stream, _) = waiting.as_mut().ok_or(Reason::Disconnected)?;
+        // A second request can enter the queue between selecting the claimant
+        // and closing admission. Refuse it before waiting for the owner's vote.
         approvals.close();
+        while let Some((mut duplicate, _)) = approvals.recv().await {
+            let _ = duplicate.write_all(&[CONFLICT]);
+        }
         stream
             .write_u8(OK)
             .await
@@ -492,6 +503,64 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_duplicate_is_refused_before_the_owner_votes() {
+        timeout(CLAIM_WAIT, async {
+            let local = SocketAddr::from(([127, 0, 0, 1], 0));
+            let key = SecretKey::generate();
+            let mut listener = Listener::bind(key.clone(), local).await.unwrap();
+            let invitation = Invitation::issue(key.public(), listener.address()).unwrap();
+            let guest = async {
+                let (endpoint, connection) = Client::connect(
+                    SecretKey::generate(),
+                    local,
+                    key.public(),
+                    invitation.address,
+                )
+                .await
+                .unwrap();
+                let (mut send, recv) = connection.open_bi().await.unwrap();
+                send.write_all(&invitation.claim[..]).await.unwrap();
+                (endpoint, send, recv)
+            };
+            let ((_endpoint, mut guest_send, _recv), request) =
+                tokio::join!(guest, reserve(&mut listener, &invitation));
+            let mut request = request.unwrap();
+
+            // The first owner attached before the claim. Queue the second
+            // request in the interval before the ceremony closes admission.
+            let (first, owner) = UnixStream::pair().unwrap();
+            let (second, duplicate) = UnixStream::pair().unwrap();
+            let mut waiting = Some((asynchronous(owner).unwrap(), "first".to_owned()));
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send((duplicate, "second".into())).unwrap();
+
+            let mut first = asynchronous(first).unwrap();
+            let mut second = asynchronous(second).unwrap();
+            let (decision, ()) = tokio::join!(
+                ceremony(&mut request, &invitation, &mut waiting, rx),
+                async {
+                    let mut prompt = [0; 5];
+                    first.read_exact(&mut prompt).await.unwrap();
+                    assert_eq!(prompt[0], OK);
+                    let status = timeout(Duration::from_secs(1), second.read_u8())
+                        .await
+                        .expect("duplicate was left waiting for the first owner's vote")
+                        .unwrap();
+                    assert_eq!(status, CONFLICT);
+                    first.write_u8(1).await.unwrap();
+                    guest_send.write_all(&[CONFIRM]).await.unwrap();
+                    guest_send.finish().unwrap();
+                }
+            );
+            assert_eq!(decision, Ok(()));
+            assert_eq!(waiting.unwrap().1, "first");
+            listener.close().await;
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn queued_cancel_cannot_skip_sending_a_committed_completion() {

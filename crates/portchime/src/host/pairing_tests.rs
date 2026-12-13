@@ -383,8 +383,13 @@ async fn a_failed_host_write_never_completes_the_client() {
         lab.run();
         let (owner, client) = lab.codes().await;
         let (a, b) = tokio::join!(owner.confirm(true), client.confirm(true));
-        assert!(a.is_err_and(|e| e.contains("storage") && !e.contains("private-marker")));
+        let original = a.unwrap_err();
+        assert!(original.contains("storage") && !original.contains("private-marker"));
         assert!(b.is_err_and(|reason| reason.contains("declined")));
+        for _ in 0..2 {
+            assert_eq!(cancel(&lab.host.dir).unwrap_err(), original);
+            assert!(approve(&lab.host.dir, "phone").await.is_err_and(|error| error == original));
+        }
         lab.stop();
         assert!(lab.host.peers().is_empty());
         assert!(lab.client.peers().is_empty());
@@ -1053,6 +1058,33 @@ async fn dropping_the_client_or_its_confirm_future_releases_the_other_side() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn abandoning_confirmation_after_both_votes_preserves_the_host_commit() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let (owner, guest) = lab.codes().await;
+        // Send Confirm, then leave the client future unpolled until the
+        // host reports its write. The transport can still acknowledge bytes.
+        let mut client_vote = Box::pin(guest.confirm(true));
+        assert!(
+            timeout(Duration::from_millis(100), &mut client_vote)
+                .await
+                .is_err()
+        );
+        let result = owner.confirm(true).await.unwrap_err();
+        assert!(result.contains("host saved") && result.contains("unconfirmed"));
+        drop(client_vote);
+        assert!(cancel(&lab.host.dir).unwrap_err().contains("already saved"));
+        lab.stop();
+        lab.run();
+        lab.stop();
+        assert!(lab.host.peers() == [(*lab.client.key.public().as_bytes(), "phone".into())]);
+        assert!(lab.client.peers().is_empty());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
