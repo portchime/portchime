@@ -1,12 +1,12 @@
 # Releasing Portchime
 
-Portchime uses [release-plz](https://release-plz.dev/) to prepare one release pull request (PR) and publish the crate when a maintainer merges that PR.
+Portchime uses [release-plz](https://release-plz.dev/) to prepare one release pull request (PR) for the crate and the Linux and macOS downloads.
 
 ## Release Schedule
 
 The [Release workflow](.github/workflows/release.yml) checks for changes every Tuesday at 9:17 AM Central time. A merge to `main` refreshes an open release PR so that the release notes and required checks stay current. Ordinary merges do not publish a release.
 
-Use a [Conventional Commits](https://www.conventionalcommits.org/) title for each PR. GitHub uses the PR title as the squash commit subject, so individual commits on a branch can use any format. Leave the Portchime version unchanged so that concurrent PRs do not compete for the next version.
+Use a [Conventional Commit title](CONTRIBUTING.md#pull-request-titles) for each PR. Keep the title as the squash commit subject when merging because the workflow checks the subjects on `main` to determine release eligibility.
 
 | Example PR Title | Starts a Scheduled Release |
 | --- | --- |
@@ -50,14 +50,29 @@ After `release.yml` is on `main`, [add a Trusted Publisher](https://crates.io/cr
 
 ## Publishing a Release
 
-1. For the first release or an urgent fix, select [Actions > Release > Run workflow](https://github.com/portchime/portchime/actions/workflows/release.yml) on `main`. This skips the schedule and title filter. Note that the YAML migration predates the title convention, and `main` already declares `0.1.0-alpha.2`. The first release PR should update only the changelog.
-2. Review the version, lockfile, and [changelog](CHANGELOG.md). Add migration instructions under `[Unreleased]` in the original feature PR so they survive automated refreshes. Note that release-plz can replace a release PR that contains manual edits.
-3. Once the required checks pass, squash and merge the app's release PR. The workflow publishes the merged commit to [crates.io](https://crates.io/crates/portchime), tags it, and creates a [GitHub release](https://github.com/portchime/portchime/releases). Versions with a prerelease suffix are marked as prereleases on GitHub.
+1. Review the scheduled release PR. To prepare a release outside the schedule, select [Actions > Release > Run workflow](https://github.com/portchime/portchime/actions/workflows/release.yml) on `main`. This skips the schedule and title filter. If the crate has no unpublished changes, release-plz may have no PR to open.
+2. Review the [changelog](CHANGELOG.md) and the version increment. The release PR must update the changelog, the Portchime version in `crates/portchime/Cargo.toml`, and the matching entry in `Cargo.lock`. The PR and publishing checks reject other changes to either Cargo file so that dependency updates receive a separate review.
+3. Once the required checks pass, squash and merge the app's release PR. The workflow checks the app identity and merge commit again before starting the release builds.
 
 Each subsequent alpha release increments the numeric suffix once. To promote a release deliberately, check out the app's release branch and run `release-plz set-version portchime@0.1.0-beta.1` (for example). Commit the resulting changes to that branch, update the PR title and description, and let the checks run again before merging.
 
+### Binary Distribution
+
+The [packaging script](ci/package.sh) checks the file list in the actual crate and installs the CLI from the extracted crate offline. Each build packages the executable, README, and license, then extracts the archive and tests the CLI so that the tests exercise the files users receive.
+
+| Runner | Rust Target | Archive |
+| --- | --- | --- |
+| Linux x86-64 | `x86_64-unknown-linux-musl` | `portchime-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| macOS ARM64 | `aarch64-apple-darwin` | `portchime-<version>-aarch64-apple-darwin.tar.gz` |
+
+The Linux binary uses musl to avoid a dependency on the runner's version of glibc. To reproduce a build on the corresponding platform, run `rustup target add <target>`, `cargo fetch --locked`, and `bash ci/package.sh <target>` from the repository root. The archive is written to `target/dist`.
+
+Both builds run from the same merge commit with read-only repository access. Once both pass, the publishing job generates `SHA256SUMS` and [GitHub attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) for all three files. The workflow uses the built-in GitHub token for attestations and the existing `crates-io` environment for Trusted Publishing.
+
+Release-plz publishes the crate, creates the version tag, and opens a draft GitHub release. The [upload script](ci/publish.sh) verifies the tag, uploads the files, and compares the names and SHA-256 digests GitHub reports with the local files before publishing the draft. This order allows [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) to be enabled. GitHub marks versions with a prerelease suffix as prereleases.
+
 ## Recovery
 
-If publication fails, check crates.io and the GitHub tag before retrying. If neither exists, correct the setup and rerun the failed job on the original merge commit. Running the workflow manually prepares a PR.
-
-If the crate is already published, verify the packaged commit in `.cargo_vcs_info.json` and complete any missing tag or GitHub release from that exact commit. A published crate version cannot be overwritten. If the tag already exists but the crate is missing, investigate the mismatch before proceeding because release-plz skips existing tags.
+1. Check [crates.io](https://crates.io/crates/portchime), the tag, and [GitHub Releases](https://github.com/portchime/portchime/releases) before retrying. If publication has not started, correct the failure and rerun the failed jobs on the original merge commit. A manual dispatch prepares a PR.
+2. If the crate and tag exist and the release is still a draft, rerun the failed publishing job. The original build artifacts are retained for seven days. After that, rerun all jobs for the original commit to rebuild the archives. The upload script can replace partial uploads on the draft and refuses to overwrite a published release.
+3. If the tag or draft is missing after publication, verify the commit in the crate's `.cargo_vcs_info.json` before restoring the missing tag or draft from that exact commit. If the tag exists but the crate is missing, investigate before proceeding because release-plz skips existing tags. A published crate version cannot be overwritten.

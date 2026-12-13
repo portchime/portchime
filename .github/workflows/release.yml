@@ -80,9 +80,50 @@ jobs:
           test "$APP_SLUG" = "$EXPECTED_SLUG"
           release-plz release-pr
 
+  build:
+    name: Package ${{ matrix.target }}
+    needs: plan
+    if: github.event_name == 'push' && needs.plan.outputs.action == 'publish'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    concurrency:
+      group: package-${{ github.sha }}-${{ matrix.target }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - *toolchain
+      - name: Build and test the packaged CLI
+        env:
+          CLI_TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$CLI_TARGET"
+          cargo fetch --locked
+          bash ci/package.sh "$CLI_TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: target/dist/portchime-*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
   publish:
     name: Publish Portchime
-    needs: plan
+    needs: [plan, build]
     if: github.event_name == 'push' && needs.plan.outputs.action == 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -93,7 +134,10 @@ jobs:
     permissions:
       contents: write # Create the version tag and GitHub release.
       pull-requests: read # release-plz verifies the PR associated with the commit.
-      id-token: write # Exchange the workflow identity for a temporary crates.io token.
+      id-token: write # Authenticate to crates.io and sign build provenance.
+      attestations: write # Store provenance for both downloads and the checksum file.
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,12 +146,30 @@ jobs:
           persist-credentials: false
       - *toolchain
       - *install-release-plz
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/downloads
+          digest-mismatch: error
+      - name: Require both archives before publishing
+        working-directory: ${{ runner.temp }}/downloads
+        run: |
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq 2
+          sha256sum "portchime-${TAG#v}-x86_64-unknown-linux-musl.tar.gz" \
+                    "portchime-${TAG#v}-aarch64-apple-darwin.tar.gz" > SHA256SUMS
+      - name: Attest the downloads and checksums
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/downloads/*.tar.gz
+            ${{ runner.temp }}/downloads/SHA256SUMS
       - name: Publish the merged release with crates.io Trusted Publishing
         env:
           GIT_TOKEN: ${{ github.token }}
         run: release-plz release
-      - name: Verify the GitHub release
+      - name: Attach and verify the downloads before publishing the draft
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.plan.outputs.tag }}
-        run: gh release view "$TAG" --json url --jq .url
+        run: bash ci/publish.sh "$RUNNER_TEMP/downloads"

@@ -4,6 +4,7 @@ set -euo pipefail
 work=$(mktemp -d /tmp/portchime-package.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 export CARGO_NET_OFFLINE=true
+dist="$PWD/target/dist"
 
 package=(cargo package --locked -p portchime --target-dir "$work/target")
 if [[ -z ${CI:-} ]]; then
@@ -11,36 +12,73 @@ if [[ -z ${CI:-} ]]; then
 fi
 "${package[@]}"
 
+# Compare the actual archive, including metadata added by Cargo. Keep the
+# versioned prefix so an unexpected second directory cannot pass the check.
+archives=("$work"/target/package/portchime-*.crate)
+[[ ${#archives[@]} == 1 ]]
+crate=${archives[0]}
+name=$(basename "$crate" .crate)
+export LC_ALL=C
+tar -tzf "$crate" | sort > "$work/files"
+diff -u - "$work/files" <<FILES
+$name/.cargo_vcs_info.json
+$name/Cargo.lock
+$name/Cargo.toml
+$name/Cargo.toml.orig
+$name/LICENSE
+$name/README.md
+$name/src/lib.rs
+$name/src/main.rs
+$name/tests/cli.rs
+FILES
+
 # Install only what Cargo would publish, without access to the workspace manifest.
 cp rust-toolchain.toml "$work/"
 cd "$work"
 mkdir source
-tar -xzf target/package/portchime-*.crate -C source --strip-components=1
-test -f source/Cargo.lock
-cargo install --locked --path source --root "$work/install" --target-dir "$work/build"
-cli="$work/install/bin/portchime"
+tar -xzf "$crate" -C source --strip-components=1
+install=(cargo install --locked --path source --root "$work/install" --target-dir "$work/build")
+target=${1:-}
+if [[ -n $target ]]; then
+    shift
+    install+=(--target "$target")
+fi
+"${install[@]}"
+executable="$work/install/bin/portchime"
 
-"$cli" init
+if [[ -n $target ]]; then
+    bundle="$name-$target"
+    mkdir -p "stage/$bundle" unpacked
+    cp "$executable" source/README.md source/LICENSE "stage/$bundle/"
+    COPYFILE_DISABLE=1 tar -czf "$bundle.tar.gz" -C stage "$bundle"
+    tar -xzf "$bundle.tar.gz" -C unpacked
+    executable="$work/unpacked/$bundle/portchime"
+fi
+
+# An optional runner allows testing a cross-compiled binary locally.
+cli=("$@" "$executable")
+"${cli[@]}" --version | diff -u - <(echo "portchime ${name#portchime-}")
+"${cli[@]}" init
 test -f portchime.yaml
-"$cli" config check
+"${cli[@]}" config check
 cat > edited.yaml <<'YAML'
 services:
   web: "[::1]:8080"
   code: "127.0.0.1:3773"
 YAML
 cp edited.yaml portchime.yaml
-if "$cli" init 2>error; then
+if "${cli[@]}" init 2>error; then
     echo "init accepted an existing configuration" >&2
     exit 1
 fi
 cmp edited.yaml portchime.yaml
 
-"$cli" config check 2>&1 | diff -u - <(echo 'Valid configuration (2 services)')
-"$cli" config show 2>&1 | diff -u - <(printf '%s\n' 'code -> [redacted]' 'web -> [redacted]')
+"${cli[@]}" config check 2>&1 | diff -u - <(echo 'Valid configuration (2 services)')
+"${cli[@]}" config show 2>&1 | diff -u - <(printf '%s\n' 'code -> [redacted]' 'web -> [redacted]')
 
 echo '  bad: "private-value"' >> portchime.yaml
 for action in check show; do
-    if "$cli" config "$action" >output 2>error; then
+    if "${cli[@]}" config "$action" >output 2>error; then
         echo "config $action accepted an invalid service" >&2
         exit 1
     fi
@@ -49,3 +87,8 @@ for action in check show; do
         exit 1
     fi
 done
+
+if [[ -n $target ]]; then
+    mkdir -p "$dist"
+    mv "$bundle.tar.gz" "$dist/"
+fi

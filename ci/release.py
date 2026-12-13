@@ -5,9 +5,11 @@ import os
 import re
 import subprocess
 import tomllib
+from itertools import zip_longest
 from pathlib import Path
 
 MANIFEST = "crates/portchime/Cargo.toml"
+RELEASE_FILES = {MANIFEST, "Cargo.lock", "CHANGELOG.md"}
 RELEASE_TYPES = {"feat", "fix", "perf", "security"}
 OTHER_TYPES = {"build", "chore", "ci", "docs", "refactor", "revert", "style", "test"}
 TITLE = re.compile(r"([a-z]+)(?:\([^)]+\))?(!)?: \S.*")
@@ -21,6 +23,52 @@ def version(ref):
     return tomllib.loads(git("show", f"{ref}:{MANIFEST}"))["package"]["version"]
 
 
+def version_key(value):
+    # SemVer orders numeric identifiers numerically and a final release after
+    # all prereleases of the same version. Build metadata has no precedence.
+    match = re.fullmatch(
+        r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+        r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+        value,
+    )
+    if not match:
+        raise SystemExit("Expected a semantic version in the Portchime manifest.")
+    pre = match[4].split(".") if match[4] else []
+    if any(part.isdigit() and part != str(int(part)) for part in pre):
+        raise SystemExit("Numeric prerelease identifiers cannot have leading zeros.")
+    return (
+        tuple(map(int, match.groups()[:3])),
+        not pre,
+        [(0, int(part)) if part.isdigit() else (1, part) for part in pre],
+    )
+
+
+def check_version_edit(path, old, new):
+    before, after = [
+        subprocess.check_output(["git", "show", f"{ref}:{path}"]) for ref in ("HEAD^1", "HEAD")
+    ]
+    # Check the actual bytes as well as the parsed values. This rules out
+    # additional edits, even in comments or a second package at the same version.
+    old_line = f'version = "{old}"\n'.encode()
+    new_line = f'version = "{new}"\n'.encode()
+    changes = [
+        (a, b)
+        for a, b in zip_longest(before.splitlines(keepends=True), after.splitlines(keepends=True))
+        if a != b
+    ]
+    if changes != [(old_line, new_line)]:
+        raise SystemExit(f"Only the Portchime version may change in {path}.")
+    if path == "Cargo.lock":
+        for data, expected in ((before, old), (after, new)):
+            entries = [
+                p["version"]
+                for p in tomllib.loads(data.decode())["package"]
+                if p["name"] == "portchime" and "source" not in p
+            ]
+            if entries != [expected]:
+                raise SystemExit("Cargo.lock must match the Portchime manifest version.")
+
+
 def is_release_pr(pr, repo, app):
     return (
         bool(app)
@@ -32,11 +80,18 @@ def is_release_pr(pr, repo, app):
 
 
 def check_release_diff():
-    changed = set(git("diff", "--name-only", "HEAD^1", "HEAD").splitlines())
-    if changed - {MANIFEST, "Cargo.lock", "CHANGELOG.md"} or "CHANGELOG.md" not in changed:
-        raise SystemExit("Release PRs must update the changelog and may only change release files.")
+    changed = set(git("diff", "--no-renames", "--name-only", "HEAD^1", "HEAD").splitlines())
+    if changed != RELEASE_FILES or git("diff", "--summary", "HEAD^1", "HEAD"):
+        raise SystemExit(
+            "Release PRs must modify only the three release files without mode changes."
+        )
+    old, new = version("HEAD^1"), version("HEAD")
+    if version_key(new) <= version_key(old):
+        raise SystemExit("The Portchime version must increase.")
+    for path in (MANIFEST, "Cargo.lock"):
+        check_version_edit(path, old, new)
     latest = re.search(r"^## \[([0-9][^\]]*)\]", git("show", "HEAD:CHANGELOG.md"), re.MULTILINE)
-    if not latest or latest[1] != version("HEAD"):
+    if not latest or latest[1] != new:
         raise SystemExit("The first release in the changelog must match the package version.")
 
 
@@ -44,7 +99,8 @@ def check_pr(pr, repo, app):
     title = TITLE.fullmatch(pr["title"])
     if not title or title[1] not in RELEASE_TYPES | OTHER_TYPES:
         raise SystemExit(
-            "Use a Conventional Commit title (e.g. fix: reject invalid service names)."
+            "Use a Conventional Commit title (e.g. fix: reject invalid service names). "
+            "See Pull Request Titles in CONTRIBUTING.md."
         )
     if is_release_pr(pr, repo, app):
         check_release_diff()

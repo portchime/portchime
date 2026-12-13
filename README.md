@@ -6,7 +6,39 @@ Note that this alpha release is limited to creating, validating, and displaying 
 
 ## Installation
 
-Install Portchime from the root of the repository. The `--locked` option tells Cargo to use the dependency versions recorded in `Cargo.lock`.
+### Precompiled CLI
+
+1. Open [GitHub Releases](https://github.com/portchime/portchime/releases) and download `SHA256SUMS` and the archive for the target platform into an empty directory. Note that releases through `0.1.0-alpha.2` require a source installation.
+
+   | Platform | Archive |
+   | --- | --- |
+   | Linux x86-64 | `portchime-<version>-x86_64-unknown-linux-musl.tar.gz` |
+   | macOS on Apple silicon | `portchime-<version>-aarch64-apple-darwin.tar.gz` |
+
+2. From the download directory, compare the SHA-256 checksum with the entry for the archive in `SHA256SUMS`. Use the [GitHub CLI](https://cli.github.com/) to verify that the Portchime release workflow built the archive from `main`. Stop if either check fails.
+
+   ```sh
+   shasum -a 256 portchime-*.tar.gz
+   cat SHA256SUMS
+   gh attestation verify portchime-*.tar.gz --repo portchime/portchime \
+     --signer-workflow portchime/portchime/.github/workflows/release.yml \
+     --source-ref refs/heads/main
+   ```
+
+3. Extract the verified archive and install the executable for the current user so that administrator access is unnecessary. Add `$HOME/.local/bin` to `PATH` if needed.
+
+   ```sh
+   tar -xzf portchime-*.tar.gz
+   mkdir -p "$HOME/.local/bin"
+   install -m 755 portchime-*/portchime "$HOME/.local/bin/portchime"
+   "$HOME/.local/bin/portchime" --version
+   ```
+
+Note that the macOS download has no Apple Developer ID signature or notarization. If macOS prevents the binary from running, use the source installation below.
+
+### From Source
+
+Install [Rust](https://rustup.rs/) and run the following command from the root of the repository. The `--locked` option tells Cargo to use the dependency versions recorded in `Cargo.lock`.
 
 ```sh
 cargo install --path crates/portchime --locked
@@ -41,6 +73,10 @@ Portchime uses `portchime.yaml` in the current directory by default. Use `--conf
    code -> [redacted]
    web -> [redacted]
    ```
+
+## Contributing
+
+See the [contribution guide](https://github.com/portchime/portchime/blob/main/CONTRIBUTING.md) for development setup, testing, and Conventional Commit titles. The [release guide](https://github.com/portchime/portchime/blob/main/RELEASING.md) describes how release-plz manages versions and publishes Portchime.
 
 ## License
 
