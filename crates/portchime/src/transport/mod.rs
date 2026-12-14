@@ -19,8 +19,8 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-const SESSION: &[u8] = b"portchime/session/1";
-const STREAM_LIMIT: u32 = 32;
+pub(crate) const SESSION: &[u8] = b"portchime/session/1";
+pub(crate) const STREAM_LIMIT: u32 = 32;
 // Bound the work spent on unauthenticated peers while allowing overlapping attempts.
 const MAX_HANDSHAKES: usize = 8;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);

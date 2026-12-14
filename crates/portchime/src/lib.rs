@@ -19,6 +19,9 @@ use std::net::SocketAddr;
 use serde_core::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde_saphyr::{MergeKeyPolicy, Tagged, budget, options};
 
+#[cfg(feature = "network")]
+#[doc(hidden)]
+pub mod forward;
 #[cfg(all(feature = "host", feature = "network"))]
 pub mod pairing;
 #[cfg(feature = "network")]

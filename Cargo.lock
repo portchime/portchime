@@ -2627,11 +2627,22 @@ dependencies = [
  "security-framework",
  "serde-saphyr",
  "serde_core",
+ "socket2",
  "subtle",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "zeroize",
+]
+
+[[package]]
+name = "portchime-forward-lab"
+version = "0.0.0"
+dependencies = [
+ "iroh",
+ "portchime",
+ "rustls",
+ "tokio",
 ]
 
 [[package]]
