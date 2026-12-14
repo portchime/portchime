@@ -48,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        features: [default, network, host]
+        features: [default, network, host, 'host,network']
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -74,7 +74,7 @@ jobs:
         run: cargo fetch --locked
 
       - name: Install native dependencies for the Linux host
-        if: matrix.features == 'host' && runner.os == 'Linux'
+        if: contains(matrix.features, 'host') && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
@@ -89,6 +89,13 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --frozen "${flags[@]}" -- -D warnings
           cargo test --workspace --frozen "${flags[@]}"
+
+      - name: Pair two CLI profiles with a disposable Secret Service
+        if: matrix.features == 'host,network' && runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
+          cargo build --frozen -p portchime --features host,network
+          python3 -B ci/pairing.py target/debug/portchime
 
       - name: Exercise the private relay separately to isolate server features
         if: matrix.features == 'network'

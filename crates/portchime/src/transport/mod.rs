@@ -1,4 +1,7 @@
-//! A Portchime endpoint authenticates a single configured peer before accepting session streams.
+//! Restricted transport for pinned sessions and one-use invitations.
+
+#[cfg(feature = "host")]
+pub(crate) mod pairing;
 
 use std::any::Any;
 use std::net::SocketAddr;
@@ -74,22 +77,50 @@ impl std::error::Error for Error {}
 
 /// The raw endpoint stays private because it can initiate early data and change routes.
 pub struct Endpoint {
-    inner: iroh::Endpoint,
     peer: EndpointId,
+    socket: Restricted,
+}
+
+enum Purpose {
+    Session,
+    #[cfg(feature = "host")]
+    PairingHost,
+    #[cfg(feature = "host")]
+    PairingClient,
+}
+
+struct Restricted {
+    inner: iroh::Endpoint,
     address: TransportAddr,
     pending: Mutex<JoinSet<Result<Connection, Error>>>,
 }
 
-fn valid_ip(addr: SocketAddr) -> bool {
+pub(crate) fn valid_ip(addr: SocketAddr) -> bool {
     !addr.ip().is_unspecified()
         && !addr.ip().is_multicast()
         && !matches!(addr, SocketAddr::V4(v4) if v4.ip().is_broadcast())
         && !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
 }
 
-impl Endpoint {
-    /// Binds one explicit route. The peer key must come from a trusted source.
-    pub async fn bind(key: SecretKey, peer: EndpointId, route: Route) -> Result<Self, Error> {
+// A burst can delay new handshakes but cannot terminate an invitation or
+// cancel a claim. Keep polling work already admitted during the refill wait.
+struct HandshakeBudget {
+    remaining: usize,
+    refill: tokio::time::Instant,
+}
+
+impl HandshakeBudget {
+    async fn wait(&mut self) {
+        if self.remaining == 0 {
+            tokio::time::sleep_until(self.refill).await;
+            self.remaining = 1;
+            self.refill = tokio::time::Instant::now() + Duration::from_secs(1);
+        }
+    }
+}
+
+impl Restricted {
+    async fn bind(key: SecretKey, route: Route, purpose: Purpose) -> Result<Self, Error> {
         let provider = CryptoProvider {
             kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
             ..aws_lc_rs::default_provider()
@@ -100,8 +131,26 @@ impl Endpoint {
             .max_concurrent_bidi_streams(0u32.into())
             .max_concurrent_uni_streams(0u32.into())
             .datagram_receive_buffer_size(None)
-            .datagram_send_buffer_size(0)
-            .build();
+            .datagram_send_buffer_size(0);
+        let alpns = match purpose {
+            Purpose::Session => vec![SESSION.to_vec()],
+            #[cfg(feature = "host")]
+            Purpose::PairingHost => vec![pairing::ALPN.to_vec()],
+            #[cfg(feature = "host")]
+            Purpose::PairingClient => vec![],
+        };
+        // A caller can drop the runtime before a queued refusal reaches the
+        // network. Bound that silent interval without timing out a comparison
+        // while both devices are alive and waiting for operator input.
+        #[cfg(feature = "host")]
+        let transport = match purpose {
+            Purpose::Session => transport,
+            Purpose::PairingHost | Purpose::PairingClient => transport
+                .max_idle_timeout(Some(iroh::endpoint::VarInt::from_u32(10_000).into()))
+                .keep_alive_interval(Duration::from_secs(2))
+                .default_path_keep_alive_interval(Duration::from_secs(2)),
+        };
+        let transport = transport.build();
         // Iroh's captive portal check sends HTTP to port 80, even when
         // the configured relay uses HTTPS on another port.
         let mut report = iroh::NetReportConfig::minimal();
@@ -113,7 +162,7 @@ impl Endpoint {
             .clear_ip_transports()
             .secret_key(key)
             .crypto_provider(Arc::new(provider))
-            .alpns(vec![SESSION.to_vec()])
+            .alpns(alpns)
             .max_tls_tickets(0)
             .transport_config(transport);
 
@@ -158,42 +207,28 @@ impl Endpoint {
         };
         Ok(Self {
             inner,
-            peer,
             address,
             pending: Mutex::new(JoinSet::new()),
         })
     }
 
-    /// Returns the address to exchange separately from the trusted peer key.
-    pub fn address(&self) -> TransportAddr {
-        self.address.clone()
-    }
-
-    /// An address hint cannot change the pinned key or select another relay.
-    pub async fn connect(&self, address: TransportAddr) -> Result<Connection, Error> {
-        match (&self.address, &address) {
-            (TransportAddr::Ip(local), TransportAddr::Ip(remote))
-                if local.is_ipv4() == remote.is_ipv4()
-                    && valid_ip(*remote)
-                    && remote.port() != 0 => {}
-            (TransportAddr::Relay(local), TransportAddr::Relay(remote)) if local == remote => {}
-            _ => return Err(Error::InvalidRoute),
-        }
-        let remote = EndpointAddr::from_parts(self.peer, [address]);
-        let connection = timeout(HANDSHAKE_LIMIT, self.inner.connect(remote, SESSION))
+    async fn connect(
+        &self,
+        peer: EndpointId,
+        address: TransportAddr,
+        protocol: &[u8],
+    ) -> Result<Connection, Error> {
+        let remote = EndpointAddr::from_parts(peer, [address]);
+        timeout(HANDSHAKE_LIMIT, self.inner.connect(remote, protocol))
             .await
             .map_err(|_| Error::TimedOut)?
-            .map_err(|_| Error::Handshake)?;
-        self.admit(connection)
+            .map_err(|_| Error::Handshake)
     }
 
-    /// Returns the next completed admission or failure. A caller can continue
-    /// accepting after a failed attempt without cancelling other handshakes.
-    pub async fn accept(&self) -> Result<Connection, Error> {
-        self.admit(self.next_handshake().await?)
-    }
-
-    async fn next_handshake(&self) -> Result<Connection, Error> {
+    async fn next_handshake(
+        &self,
+        mut budget: Option<&mut HandshakeBudget>,
+    ) -> Result<Connection, Error> {
         // Keep pending work on the endpoint so cancelling or returning from
         // accept() cannot drop a different peer's handshake.
         let mut pending = self.pending.lock().await;
@@ -203,19 +238,75 @@ impl Endpoint {
                 result = pending.join_next(), if !pending.is_empty() => {
                     return result.expect("nonempty handshake set").map_err(|_| Error::Handshake)?;
                 }
-                incoming = self.inner.accept() => {
+                incoming = async {
+                    if let Some(limit) = budget.as_deref_mut() {
+                        limit.wait().await;
+                    }
+                    self.inner.accept().await
+                } => {
                     let incoming = incoming.ok_or(Error::Closed)?;
+                    if let Some(limit) = budget.as_deref_mut() {
+                        // Require a return path before spending a pairing handshake
+                        // or one of the pending slots. Retry does not authenticate a key.
+                        if !incoming.remote_addr_validated() {
+                            if let Err(error) = incoming.retry() {
+                                error.into_incoming().refuse();
+                            }
+                            continue;
+                        }
+                        limit.remaining -= 1;
+                    }
                     if pending.len() >= MAX_HANDSHAKES {
                         incoming.refuse();
                         continue;
                     }
-                    let handshake = timeout(HANDSHAKE_LIMIT, incoming);
+                    // Once the initial burst is spent, five seconds at one
+                    // refill per second cannot sustain eight stalled handshakes.
+                    let limit = if budget.is_some() { Duration::from_secs(5) } else { HANDSHAKE_LIMIT };
+                    let handshake = timeout(limit, incoming);
                     pending.spawn(async move {
                         handshake.await.map_err(|_| Error::TimedOut)?.map_err(|_| Error::Handshake)
                     });
                 }
             }
         }
+    }
+
+    async fn close(&self) {
+        self.inner.close().await;
+        self.pending.lock().await.shutdown().await;
+    }
+}
+
+impl Endpoint {
+    /// Binds one explicit route. The peer key must come from a trusted source.
+    pub async fn bind(key: SecretKey, peer: EndpointId, route: Route) -> Result<Self, Error> {
+        let socket = Restricted::bind(key, route, Purpose::Session).await?;
+        Ok(Self { peer, socket })
+    }
+
+    /// Returns the address to exchange separately from the trusted peer key.
+    pub fn address(&self) -> TransportAddr {
+        self.socket.address.clone()
+    }
+
+    /// An address hint cannot change the pinned key or select another relay.
+    pub async fn connect(&self, address: TransportAddr) -> Result<Connection, Error> {
+        match (&self.socket.address, &address) {
+            (TransportAddr::Ip(local), TransportAddr::Ip(remote))
+                if local.is_ipv4() == remote.is_ipv4()
+                    && valid_ip(*remote)
+                    && remote.port() != 0 => {}
+            (TransportAddr::Relay(local), TransportAddr::Relay(remote)) if local == remote => {}
+            _ => return Err(Error::InvalidRoute),
+        }
+        self.admit(self.socket.connect(self.peer, address, SESSION).await?)
+    }
+
+    /// Returns the next completed admission or failure. A caller can continue
+    /// accepting after a failed attempt without cancelling other handshakes.
+    pub async fn accept(&self) -> Result<Connection, Error> {
+        self.admit(self.socket.next_handshake(None).await?)
     }
 
     fn admit(&self, connection: Connection) -> Result<Connection, Error> {
@@ -236,8 +327,7 @@ impl Endpoint {
     }
 
     pub async fn close(&self) {
-        self.inner.close().await;
-        self.pending.lock().await.shutdown().await;
+        self.socket.close().await;
     }
 }
 
@@ -262,10 +352,18 @@ fn verify(
     if expected != actual {
         return Err(Error::WrongPeer);
     }
+    verify_protocol(group, protocol, SESSION)
+}
+
+fn verify_protocol(
+    group: Option<NamedGroup>,
+    protocol: &[u8],
+    expected: &[u8],
+) -> Result<(), Error> {
     if group != Some(NamedGroup::X25519MLKEM768) {
         return Err(Error::WrongGroup);
     }
-    if protocol != SESSION {
+    if protocol != expected {
         return Err(Error::WrongProtocol);
     }
     Ok(())
@@ -345,6 +443,7 @@ mod tests {
             incoming.closed().await;
             let target = EndpointAddr::from_parts(b.public(), [host.address()]);
             let connecting = client
+                .socket
                 .inner
                 .connect_with_opts(target, SESSION, Default::default())
                 .await
@@ -368,8 +467,10 @@ mod tests {
             let client = Endpoint::bind(SecretKey::generate(), host_id, route)
                 .await
                 .unwrap();
-            let (outgoing, incoming) =
-                tokio::join!(client.connect(host.address()), host.next_handshake());
+            let (outgoing, incoming) = tokio::join!(
+                client.connect(host.address()),
+                host.socket.next_handshake(None)
+            );
             let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
 
             // Retain a host handle across denial to inspect QUIC independently
@@ -423,8 +524,8 @@ mod tests {
         let endpoint = Endpoint::bind(key, peer, Route::Direct(addr))
             .await
             .unwrap();
-        assert!(endpoint.inner.address_lookup().unwrap().is_empty());
-        assert!(endpoint.inner.addr().relay_urls().next().is_none());
+        assert!(endpoint.socket.inner.address_lookup().unwrap().is_empty());
+        assert!(endpoint.socket.inner.addr().relay_urls().next().is_none());
         assert!(
             matches!(endpoint.address(), TransportAddr::Ip(a) if a.ip().is_loopback() && a.port() != 0)
         );

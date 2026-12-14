@@ -1,5 +1,9 @@
-//! A foreground, local-only host with one writer per profile.
+//! A foreground host with one local owner and one writer per profile.
 
+mod code;
+pub use code::InvitationCode;
+#[cfg(feature = "network")]
+pub(crate) use code::PrivateCode;
 mod identity;
 mod paths;
 
@@ -49,22 +53,26 @@ fn catalog(path: &Path) -> Result<Catalog> {
 
 /// Creates a protected identity without starting a listener.
 pub fn setup(directory: &Path, config: &Path) -> Result<()> {
-    setup_with(
-        directory,
-        config,
-        identity::NewIdentity::store,
-        identity::load,
-    )
+    setup_with(directory, config, identity::Identity::store, identity::load)
 }
 
 fn setup_with(
     directory: &Path,
     config: &Path,
-    store: impl FnOnce(identity::NewIdentity, &str) -> Result<()>,
-    load: impl FnOnce(&str) -> Result<[u8; 32]>,
+    store: impl FnOnce(identity::Identity, &str) -> Result<()>,
+    load: impl FnOnce(&str) -> Result<identity::Identity>,
 ) -> Result<()> {
     let config = config.canonicalize().map_err(|_| CONFIG)?;
     catalog(&config)?;
+    initialize(directory, &config, store, load)
+}
+
+fn initialize(
+    directory: &Path,
+    config: &Path,
+    store: impl FnOnce(identity::Identity, &str) -> Result<()>,
+    load: impl FnOnce(&str) -> Result<identity::Identity>,
+) -> Result<()> {
     let directory = paths::directory(directory, true)?;
     let _lock = paths::lock(&directory)?;
     let database = paths::database(&directory, true)?;
@@ -77,7 +85,7 @@ fn setup_with(
     getrandom::fill(&mut random).map_err(|_| "could not generate profile ID")?;
     // The random profile ID and fixed purpose identify one key store entry.
     let id = format!("{:032x}", u128::from_be_bytes(random));
-    let identity = identity::NewIdentity::generate()?;
+    let identity = identity::Identity::generate()?;
     let profile = Profile {
         id,
         public_key: identity.public_key,
@@ -86,7 +94,7 @@ fn setup_with(
     // stores leaves a missing key, which startup must never replace.
     paths::create_database(&database)?;
     let result = State::open(&database)
-        .and_then(|mut state| state.initialize(&directory, &config, &profile))
+        .and_then(|mut state| state.initialize(&directory, config, &profile))
         .and_then(|()| store(identity, &profile.id));
     if result.is_err() {
         fs::remove_file(&database).map_err(|_| "setup incomplete. Check the profile directory")?;
@@ -94,14 +102,88 @@ fn setup_with(
     result?;
     // Once the provider accepted the write, a failed read must leave the
     // reference intact so the owner can retry with the same identity.
-    verify(&profile, load)
+    verify(&profile, load).map(drop)
 }
 
-fn verify(profile: &Profile, load: impl FnOnce(&str) -> Result<[u8; 32]>) -> Result<()> {
-    if load(&profile.id)? != profile.public_key {
-        return Err("host identity mismatch. Check the profile and key store");
+fn verify(
+    profile: &Profile,
+    load: impl FnOnce(&str) -> Result<identity::Identity>,
+) -> Result<identity::Identity> {
+    let identity = load(&profile.id)?;
+    if identity.public_key != profile.public_key {
+        return Err("identity mismatch. Check the profile and key store");
     }
-    Ok(())
+    Ok(identity)
+}
+
+#[cfg(feature = "network")]
+pub(crate) struct ClientProfile {
+    pub key: iroh::SecretKey,
+    pub state: State,
+    _lock: File,
+}
+
+#[cfg(feature = "network")]
+impl ClientProfile {
+    fn client_error(error: &'static str) -> &'static str {
+        match error {
+            paths::MISSING => {
+                "client profile missing. Check --profile or use pair join --create-profile for first use"
+            }
+            paths::EXISTS => {
+                "profile already exists. Retry with the same client profile without --create-profile or choose a separate --profile directory"
+            }
+            crate::state::WRONG_BINDING => {
+                "expected a client profile. Use a separate --profile directory for pairing"
+            }
+            #[cfg(target_os = "macos")]
+            identity::KEYCHAIN_DENIED => {
+                "Keychain access denied for this build. If you trust it, retry pair join with --allow-keychain-prompt"
+            }
+            other => other,
+        }
+    }
+
+    pub fn open(directory: &Path, create: bool) -> Result<Self> {
+        if create {
+            initialize(
+                directory,
+                Path::new(""),
+                identity::Identity::store,
+                identity::load,
+            )
+            .map_err(Self::client_error)?;
+        }
+        Self::load(directory, identity::load)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn retry_with_prompt(directory: &Path) -> Result<Self> {
+        Self::load(directory, identity::load_with_prompt)
+    }
+
+    fn load(
+        directory: &Path,
+        load: impl FnOnce(&str) -> Result<identity::Identity>,
+    ) -> Result<Self> {
+        let directory = paths::directory(directory, false).map_err(Self::client_error)?;
+        let lock = paths::lock(&directory)?;
+        let path = paths::database(&directory, false).map_err(Self::client_error)?;
+        let mut state = State::open(&path)?;
+        // No canonical host configuration can match the empty client binding.
+        let profile = state
+            .profile(&directory, Path::new(""))
+            .map_err(Self::client_error)?;
+        let key = verify(&profile, load)
+            .map_err(Self::client_error)?
+            .transport_key()?;
+        state.activate(&Catalog::new())?;
+        Ok(Self {
+            key,
+            state,
+            _lock: lock,
+        })
+    }
 }
 
 pub struct Host {
@@ -110,6 +192,9 @@ pub struct Host {
     config: PathBuf,
     services: Catalog,
     // Close SQLite before releasing the directory lock.
+    #[cfg(feature = "network")]
+    pairing: crate::pairing::Server,
+    #[cfg(not(feature = "network"))]
     _state: State,
     _lock: File,
 }
@@ -130,7 +215,7 @@ impl Host {
     fn open(
         directory: &Path,
         config: &Path,
-        load: impl FnOnce(&str) -> Result<[u8; 32]>,
+        load: impl FnOnce(&str) -> Result<identity::Identity>,
         read: impl FnOnce(&Path) -> Result<Catalog>,
     ) -> Result<Self> {
         let directory = paths::directory(directory, false)?;
@@ -142,7 +227,9 @@ impl Host {
         let services = read(&config)?;
         let mut state = State::open(&database)?;
         let profile = state.profile(&directory, &config)?;
-        verify(&profile, load)?;
+        let _identity = verify(&profile, load)?;
+        #[cfg(feature = "network")]
+        let key = _identity.transport_key()?;
         state.activate(&services)?;
         if stale {
             fs::remove_file(&socket).map_err(|_| SOCKET_ERROR)?;
@@ -155,6 +242,9 @@ impl Host {
             socket,
             config,
             services,
+            #[cfg(feature = "network")]
+            pairing: crate::pairing::Server::new(key, state),
+            #[cfg(not(feature = "network"))]
             _state: state,
             _lock: lock,
         })
@@ -166,8 +256,12 @@ impl Host {
 
     /// Serves a single fixed-size request per authenticated connection.
     pub fn serve(self) -> Result<()> {
+        #[cfg(feature = "network")]
+        let mut host = self;
+        #[cfg(not(feature = "network"))]
+        let host = self;
         loop {
-            let (mut stream, _) = match self.listener.accept() {
+            let (mut stream, _) = match host.listener.accept() {
                 Ok(connection) => connection,
                 Err(err)
                     if matches!(
@@ -187,18 +281,21 @@ impl Host {
             }
             match request[0] {
                 STATUS => {
-                    let unapplied = catalog(&self.config).as_ref() != Ok(&self.services);
+                    let unapplied = catalog(&host.config).as_ref() != Ok(&host.services);
                     let mut reply = [0; 5];
                     reply[0] = u8::from(unapplied);
-                    reply[1..].copy_from_slice(&(self.services.len() as u32).to_be_bytes());
+                    reply[1..].copy_from_slice(&(host.services.len() as u32).to_be_bytes());
                     let _ = stream.write_all(&reply);
                 }
                 STOP => {
                     // Acknowledgment means a subsequent run can take the lock.
-                    drop(self);
+                    drop(host);
                     let _ = stream.write_all(&[STOP]);
                     return Ok(());
                 }
+                #[cfg(feature = "network")]
+                op => host.pairing.handle(op, stream),
+                #[cfg(not(feature = "network"))]
                 _ => (),
             }
         }
@@ -230,13 +327,18 @@ fn authenticate(stream: &UnixStream, owner: u32) -> Result<()> {
     stream.set_write_timeout(Some(TIMEOUT)).map_err(|_| OFFLINE)
 }
 
-fn request<const N: usize>(directory: &Path, op: u8) -> Result<[u8; N]> {
+pub(crate) fn admin(directory: &Path) -> Result<UnixStream> {
     let directory = paths::directory(directory, false)?;
     if !paths::has_socket(&directory)? {
         return Err(OFFLINE);
     }
-    let mut stream = UnixStream::connect(directory.join(paths::SOCKET)).map_err(|_| OFFLINE)?;
+    let stream = UnixStream::connect(directory.join(paths::SOCKET)).map_err(|_| OFFLINE)?;
     authenticate(&stream, geteuid().as_raw())?;
+    Ok(stream)
+}
+
+fn request<const N: usize>(directory: &Path, op: u8) -> Result<[u8; N]> {
+    let mut stream = admin(directory)?;
     let mut reply = [0; N];
     stream
         .write_all(&[op])
@@ -284,7 +386,7 @@ mod tests {
             &dir,
             &config,
             |identity, id| {
-                stored = Some((id.to_owned(), identity.public_key));
+                stored = Some((id.to_owned(), identity));
                 Ok(())
             },
             |_| Err("locked"),
@@ -320,7 +422,7 @@ mod tests {
         paths::create_database(&path).unwrap();
         let profile = Profile {
             id: "b".repeat(32),
-            public_key: [3; 32],
+            public_key: identity::Identity::from_bytes(&[3; 32]).unwrap().public_key,
         };
         State::open(&path)
             .unwrap()
@@ -331,7 +433,11 @@ mod tests {
         fs::copy(&config, &other).unwrap();
         assert!(Host::open(&dir, &other, |_| panic!("unexpected key lookup"), catalog).is_err());
 
-        for key in [Err("missing"), Err("locked"), Ok([4; 32])] {
+        for key in [
+            Err("missing"),
+            Err("locked"),
+            identity::Identity::from_bytes(&[4; 32]),
+        ] {
             let rejected = Host::open(&dir, &config, |_| key, catalog);
             assert!(rejected.is_err());
             assert!(!paths::has_socket(&dir).unwrap());
@@ -344,7 +450,7 @@ mod tests {
                 &config,
                 |id| {
                     assert_eq!(id, profile.id);
-                    Ok(profile.public_key)
+                    identity::Identity::from_bytes(&[3; 32])
                 },
                 catalog,
             )
@@ -451,3 +557,6 @@ mod tests {
         assert!(candidate <= baseline + Duration::from_millis(500));
     }
 }
+
+#[cfg(all(test, feature = "network"))]
+mod pairing_tests;

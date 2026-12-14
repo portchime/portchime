@@ -10,8 +10,9 @@ use super::Result;
 
 const UNSAFE: &str =
     "unsafe profile path, owner, or permissions. Use a private directory (0700) and files (0600)";
-const MISSING: &str = "host profile missing. Use host setup to create a profile";
+pub(super) const MISSING: &str = "host profile missing. Use host setup to create a profile";
 const DATABASE: &str = "host.sqlite";
+pub(super) const EXISTS: &str = "profile already exists. Use host run to verify it or choose a new --profile directory for a new identity";
 pub(super) const SOCKET: &str = "admin.sock";
 
 fn check_access(owner: u32, mode: u32, required: u32) -> Result<()> {
@@ -68,7 +69,7 @@ pub(super) fn lock(directory: &Path) -> Result<File> {
         .open(directory)
         .map_err(|_| UNSAFE)?;
     file.try_lock()
-        .map_err(|_| "host profile already in use or cannot be locked")?;
+        .map_err(|_| "profile already in use or cannot be locked. Check the --profile directory")?;
     Ok(file)
 }
 
@@ -98,9 +99,7 @@ pub(super) fn database(directory: &Path, setup: bool) -> Result<PathBuf> {
     let path = directory.join(DATABASE);
     let exists = private_file(&path, false)?;
     if setup && exists {
-        return Err(
-            "profile already exists. Use host run to verify it or choose a new --profile directory for a new identity",
-        );
+        return Err(EXISTS);
     }
     if !setup && !exists {
         return Err(MISSING);

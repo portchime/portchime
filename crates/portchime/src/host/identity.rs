@@ -4,8 +4,10 @@ use zeroize::Zeroizing;
 use super::Result;
 
 const PURPOSE: &str = "com.portchime.host.ed25519.v1";
+#[cfg(target_os = "macos")]
+pub(super) const KEYCHAIN_DENIED: &str = "Keychain access denied for this build. If you trust it, retry host run with --allow-keychain-prompt";
 const UNAVAILABLE: &str = "protected key store locked or unavailable. Unlock it and retry";
-const MISSING: &str = "protected identity missing or invalid. Check the original key store. For a new identity, run host setup with a new --profile directory";
+const MISSING: &str = "protected identity missing or invalid. Check the original key store before creating a new --profile directory";
 
 fn public_key(bytes: &[u8]) -> Result<[u8; 32]> {
     let mut seed = Seed::from_slice(bytes).map_err(|_| MISSING)?;
@@ -14,17 +16,33 @@ fn public_key(bytes: &[u8]) -> Result<[u8; 32]> {
     Ok(*pair.map_err(|_| MISSING)?.pk)
 }
 
-pub(super) struct NewIdentity {
+pub(super) struct Identity {
     seed: Zeroizing<[u8; 32]>,
     pub public_key: [u8; 32],
 }
 
-impl NewIdentity {
+impl Identity {
     pub fn generate() -> Result<Self> {
         let mut seed = Zeroizing::new([0u8; 32]);
-        getrandom::fill(seed.as_mut()).map_err(|_| "could not generate a host identity")?;
+        getrandom::fill(seed.as_mut()).map_err(|_| "could not generate the profile identity")?;
         let public_key = public_key(seed.as_ref())?;
         Ok(Self { seed, public_key })
+    }
+
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let public_key = public_key(bytes)?;
+        let mut seed = Zeroizing::new([0; 32]);
+        seed.copy_from_slice(bytes);
+        Ok(Self { seed, public_key })
+    }
+
+    #[cfg(feature = "network")]
+    pub fn transport_key(&self) -> Result<iroh::SecretKey> {
+        let key = iroh::SecretKey::from_bytes(&self.seed);
+        if key.public().as_bytes() != &self.public_key {
+            return Err(MISSING);
+        }
+        Ok(key)
     }
 
     pub fn store(self, id: &str) -> Result<()> {
@@ -84,28 +102,29 @@ mod platform {
             .map_err(|_| UNAVAILABLE)
     }
 
-    pub(in crate::host) fn load(id: &str) -> Result<[u8; 32]> {
+    pub(in crate::host) fn load(id: &str) -> Result<Identity> {
         let _interaction = SecKeychain::disable_user_interaction().map_err(|_| UNAVAILABLE)?;
         read(id, false)
     }
 
-    pub(in crate::host) fn load_with_prompt(id: &str) -> Result<[u8; 32]> {
+    pub(in crate::host) fn load_with_prompt(id: &str) -> Result<Identity> {
         read(id, true)
     }
 
-    fn read(id: &str, prompt: bool) -> Result<[u8; 32]> {
+    fn read(id: &str, prompt: bool) -> Result<Identity> {
         // An upgraded executable can need approval for the original item even
         // when the keychain is unlocked. Never change the item's access list.
-        let (secret, _) = keychain(UNLOCKED | READABLE)?.find_generic_password(PURPOSE, id)
+        let (secret, _) = keychain(UNLOCKED | READABLE)?
+            .find_generic_password(PURPOSE, id)
             .map_err(|err| match err.code() {
                 ITEM_NOT_FOUND => MISSING,
-                INTERACTION_NOT_ALLOWED | AUTH_FAILED if !prompt =>
-                    "Keychain access denied for this build. If you trust it, retry host run with --allow-keychain-prompt",
-                INTERACTION_NOT_ALLOWED | AUTH_FAILED | USER_CANCELED =>
-                    "Keychain access was not approved. Check permission for this build",
+                INTERACTION_NOT_ALLOWED | AUTH_FAILED if !prompt => KEYCHAIN_DENIED,
+                INTERACTION_NOT_ALLOWED | AUTH_FAILED | USER_CANCELED => {
+                    "Keychain access was not approved. Check permission for this build"
+                }
                 _ => UNAVAILABLE,
             })?;
-        public_key(&secret)
+        Identity::from_bytes(&secret)
     }
 }
 
@@ -156,7 +175,7 @@ mod platform {
         Ok(())
     }
 
-    pub(in crate::host) fn load(id: &str) -> Result<[u8; 32]> {
+    pub(in crate::host) fn load(id: &str) -> Result<Identity> {
         let service = service()?;
         let collection = collection(&service)?;
         let items = collection
@@ -169,7 +188,7 @@ mod platform {
             return Err(UNAVAILABLE);
         }
         let secret = Zeroizing::new(item.get_secret().map_err(|_| UNAVAILABLE)?);
-        public_key(&secret)
+        Identity::from_bytes(&secret)
     }
 }
 
