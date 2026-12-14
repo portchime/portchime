@@ -206,6 +206,7 @@ async fn reject_requests(conn: &Connection, open: Open) -> Result<()> {
 struct Outcomes {
     failed: u64,
     busy: u64,
+    interrupted: u64,
 }
 
 impl Outcomes {
@@ -213,6 +214,7 @@ impl Outcomes {
         if let Err(error) = result {
             self.failed += 1;
             self.busy += u64::from(error == ForwardError::Busy);
+            self.interrupted += u64::from(error == ForwardError::Interrupted);
         }
     }
 }
@@ -252,6 +254,18 @@ async fn client(
             line = input.next_line() => match line?.as_deref() {
                 Some("stop") => break,
                 Some("busy") => println!("{}", outcomes.busy),
+                Some("interrupted") => println!("{}", outcomes.interrupted),
+                Some("second") => {
+                    // Every connection from this peer shares the forwarding
+                    // slots, so a full session must refuse this one as well.
+                    let other = connect().await?;
+                    check(&other, peer)?;
+                    let frame = request(selector);
+                    let refused = timeout(Duration::from_secs(5), reject(&other, &frame, 4)).await;
+                    other.close(0u32.into(), b"");
+                    let busy = matches!(refused, Ok(Ok(())));
+                    println!("{}", if busy { "Busy" } else { "Unexpected" });
+                }
                 Some("drain") => {
                     while let Some(result) = tasks.join_next().await {
                         outcomes.record(result?);

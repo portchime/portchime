@@ -3,6 +3,7 @@
 //! admitted by [crate::transport::Endpoint] are supported.
 
 use std::net::SocketAddr;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream, Side};
 use rustls::NamedGroup;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -289,19 +290,39 @@ pub fn forward(
     }
 }
 
-async fn finish_upload(send: &mut SendStream) -> std::io::Result<()> {
-    send.finish()?;
-    // A stop can arrive after the outer select polls stopped() and before
-    // finish(), which also returns Ok for a stopped sender. Check once more
-    // without waiting for an ACK that could delay the reverse half.
-    let mut stopped = std::pin::pin!(send.stopped());
-    std::future::poll_fn(|cx| {
-        Poll::Ready(match stopped.as_mut().poll(cx) {
-            Poll::Ready(Ok(Some(_)) | Err(_)) => Err(std::io::ErrorKind::ConnectionReset.into()),
-            Poll::Pending | Poll::Ready(Ok(None)) => Ok(()),
-        })
-    })
-    .await
+// Poll once without waiting, for a check that must not delay its caller.
+async fn poll_now<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+// After the local FIN no read is pending, so a later reset would have no
+// consumer while the reverse half waits on QUIC. Read readiness stays set
+// after EOF and would spin, so wait for the error condition alone. A peer
+// that still waits for its reply never raises one, however long it stays
+// silent. An ordinary close raises one only when its kernel resets a late
+// write or stops tracking the closed socket. Linux reports the latter in
+// reply to a keepalive probe from this leg.
+async fn reset_after_eof(socket: &TcpStream) {
+    loop {
+        // The wait fails only when the runtime is shutting down.
+        let Ok(ready) = socket.ready(Interest::ERROR).await else {
+            return;
+        };
+        // Tokio may return without the requested readiness.
+        if !ready.is_error() {
+            continue;
+        }
+        // Only a pending socket error is terminal. A caller's socket can also
+        // raise error readiness for its error queue. Reading the pending error
+        // clears it, so act on it at once.
+        if !matches!(socket.take_error(), Ok(None)) {
+            return;
+        }
+        // Clear the cached readiness so that the next wait needs a new event.
+        let _ = socket.try_io(Interest::ERROR, || {
+            Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
+        });
+    }
 }
 
 // Dropping a bare QUIC sender implies FIN, which would turn a cancelled or
@@ -392,13 +413,20 @@ impl Stream {
 
     async fn copy(&mut self, mut leg: TcpLeg) -> Result<(), Error> {
         let (mut reader, mut writer) = leg.socket.split();
-        let stopped = self.send.stopped();
+        // This one registration serves the stop check and the later wait for
+        // the acknowledgement. noq removes a registration only when the peer
+        // stops the stream or acknowledges its finish. One made after that
+        // would last as long as the connection, as does the registration of
+        // any stream that ends in a local reset.
+        let mut stopped = pin!(self.send.stopped());
+        let mut acknowledged = false;
         let upload = async {
             let mut bytes = vec![0; BUFFER];
             loop {
                 let count = reader.read(&mut bytes).await?;
                 if count == 0 {
-                    return finish_upload(&mut self.send).await;
+                    self.send.finish()?;
+                    return Ok::<_, std::io::Error>(reader);
                 }
                 self.send.write_all(&bytes[..count]).await?;
             }
@@ -421,15 +449,63 @@ impl Stream {
             TcpLeg::restore_close(writer.as_ref())?;
             writer.shutdown().await
         };
-        let transfer = async { tokio::try_join!(upload, download) };
-        tokio::select! {
-            // noq can return Ok from finish() after STOP_SENDING. Give a
-            // queued stop priority over simultaneous clean EOFs in both legs.
-            biased;
-            Ok(Some(_)) | Err(_) = stopped => return Err(Error::Interrupted),
-            result = transfer => result,
+        let transfer = async {
+            let mut upload = pin!(upload);
+            let mut download = pin!(download);
+            tokio::select! {
+                reader = &mut upload => {
+                    let reader = reader?;
+                    tokio::select! {
+                        biased;
+                        result = &mut download => result.map(|()| true),
+                        () = reset_after_eof(reader.as_ref()) => Ok(false),
+                    }
+                }
+                result = &mut download => {
+                    result?;
+                    upload.await.map(|_| true)
+                }
+            }
+        };
+        let mut transfer = pin!(transfer);
+        let complete = loop {
+            tokio::select! {
+                // noq can return Ok from finish() after STOP_SENDING. Give a
+                // queued stop priority over simultaneous clean EOFs in both legs.
+                biased;
+                result = &mut stopped, if !acknowledged => match result {
+                    // The peer acknowledged the finished upload, so no stop
+                    // can follow.
+                    Ok(None) => acknowledged = true,
+                    Ok(Some(_)) | Err(_) => return Err(Error::Interrupted),
+                },
+                result = &mut transfer => break result,
+            }
         }
         .map_err(|_| Error::Interrupted)?;
+        if !complete {
+            // The local peer reset after its clean FIN, so only the reverse
+            // half is unfinished. Dropping the stream at once would withdraw
+            // a finished upload that the remote endpoint has not yet
+            // acknowledged. Allow a bounded interval for that acknowledgement.
+            // This is best effort. A remote worker that has not yet copied
+            // the payload still discards it when the stop arrives.
+            if !acknowledged {
+                let _ = timeout(CONTROL, stopped).await;
+            }
+            return Err(Error::Interrupted);
+        }
+        // finish() also returns Ok for a stopped sender, and a stop can be
+        // processed after the select last polled the registration. Check it
+        // once more without waiting for an acknowledgement.
+        if !acknowledged
+            && matches!(
+                poll_now(stopped.as_mut()).await,
+                Poll::Ready(Ok(Some(_)) | Err(_))
+            )
+        {
+            return Err(Error::Interrupted);
+        }
         self.complete = true;
         Ok(())
     }
@@ -518,18 +594,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_detects_a_stop_arriving_after_the_initial_poll() {
+    async fn finish_reports_success_after_a_stop_that_the_registration_still_reports() {
         timeout(CONTROL, async {
             let (_client, _host, outgoing, incoming) = pair().await;
             let (mut request, mut response) = outgoing.open_bi().await.unwrap();
             request.finish().unwrap();
             let (mut send, _recv) = incoming.accept_bi().await.unwrap();
+            let mut stopped = pin!(send.stopped());
+            assert!(poll_now(stopped.as_mut()).await.is_pending());
             response.stop(1u32.into()).unwrap();
-            assert!(send.stopped().await.unwrap().is_some());
-            assert_eq!(
-                finish_upload(&mut send).await.unwrap_err().kind(),
-                std::io::ErrorKind::ConnectionReset
-            );
+            let seen = loop {
+                if let Poll::Ready(seen) = poll_now(stopped.as_mut()).await {
+                    break seen;
+                }
+                tokio::task::yield_now().await;
+            };
+            // noq accepts the finish, so only the registration shows the stop.
+            assert!(send.finish().is_ok());
+            assert!(seen.unwrap().is_some());
         })
         .await
         .unwrap();
@@ -600,6 +682,117 @@ mod tests {
                     std::io::ErrorKind::ConnectionReset
                 );
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_after_eof_aborts_only_the_unfinished_direction() {
+        timeout(Duration::from_secs(10), async {
+            let (_client, _host, outgoing, incoming) = pair().await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for immediate in [false, true] {
+                let mut app = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let (mut request, mut response) = outgoing.open_bi().await.unwrap();
+                request.write_all(b"x").await.unwrap();
+                let (send, mut recv) = incoming.accept_bi().await.unwrap();
+                assert_eq!(recv.read_u8().await.unwrap(), b'x');
+                let mut stream = Stream::new(send, recv);
+                let leg = TcpLeg::new(socket, None).unwrap();
+                app.write_all(b"complete").await.unwrap();
+                app.shutdown().await.unwrap();
+                let copy = stream.copy(leg);
+                if immediate {
+                    // This runtime has one thread, so the copy first runs
+                    // after the kernel holds the payload, FIN, and reset.
+                    app.set_zero_linger().unwrap();
+                    drop(app);
+                    assert_eq!(copy.await, Err(Error::Interrupted));
+                } else {
+                    // Reset only after the finished upload has reached the
+                    // peer. The silent reverse half must not end the copy.
+                    let mut copy = pin!(copy);
+                    let body = tokio::select! {
+                        result = &mut copy => panic!("a silent peer ended the copy: {result:?}"),
+                        body = response.read_to_end(8) => body.unwrap(),
+                    };
+                    assert_eq!(body, b"complete");
+                    app.set_zero_linger().unwrap();
+                    drop(app);
+                    assert_eq!(copy.await, Err(Error::Interrupted));
+                }
+                drop(stream);
+                // The peer sees a stop for the direction that cannot finish.
+                assert!(request.stopped().await.unwrap().is_some());
+                // Linux reports the FIN before the reset, so the finished
+                // upload must still end cleanly. macOS reports the reset in
+                // place of an unread FIN, which is an ordinary abort.
+                if immediate && cfg!(target_os = "linux") {
+                    assert_eq!(response.read_to_end(8).await.unwrap(), b"complete");
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_starts_after_a_stop_never_ends_a_payload_cleanly() {
+        timeout(Duration::from_secs(10), async {
+            let (_client, _host, outgoing, incoming) = pair().await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut delivered = 0;
+            for _ in 0..8 {
+                let mut app = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut target = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (remote_socket, _) = listener.accept().await.unwrap();
+                let (mut tx, rx) = outgoing.open_bi().await.unwrap();
+                tx.write_all(b"x").await.unwrap();
+                let (remote_tx, mut remote_rx) = incoming.accept_bi().await.unwrap();
+                assert_eq!(remote_rx.read_u8().await.unwrap(), b'x');
+                let acknowledged = tx.stopped();
+                let mut local = Stream::new(tx, rx);
+                let mut remote = Stream::new(remote_tx, remote_rx);
+                app.write_all(b"complete").await.unwrap();
+                app.shutdown().await.unwrap();
+                {
+                    // The local worker resets only after the remote endpoint
+                    // has acknowledged the finished upload.
+                    let mut copy = pin!(local.copy(TcpLeg::new(socket, None).unwrap()));
+                    tokio::select! {
+                        result = &mut copy => panic!("a silent peer ended the copy: {result:?}"),
+                        result = acknowledged => assert_eq!(result.unwrap(), None),
+                    }
+                    app.set_zero_linger().unwrap();
+                    drop(app);
+                    assert_eq!(copy.await, Err(Error::Interrupted));
+                }
+                drop(local);
+                // The remote worker first runs once the stop has arrived. It
+                // may discard the acknowledged payload, but a partial payload
+                // must never end in a clean EOF.
+                assert!(remote.send.stopped().await.unwrap().is_some());
+                let leg = TcpLeg::new(remote_socket, None).unwrap();
+                assert_eq!(remote.copy(leg).await, Err(Error::Interrupted));
+                drop(remote);
+                let mut body = Vec::new();
+                let end = target.read_to_end(&mut body).await;
+                assert!(
+                    end.is_err() || body == b"complete",
+                    "{body:?} ended cleanly"
+                );
+                delivered += usize::from(body == b"complete");
+            }
+            println!("a worker that started after the stop delivered {delivered} of 8 payloads");
         })
         .await
         .unwrap();

@@ -1,0 +1,1378 @@
+Checkpoint 17a3e24 - original diagnostic, macOS release runner bc697e68
+
+app reset ['opened', 'opened', 'opened', 'opened']
+app fin-reset ['busy', 'busy', 'opened', 'opened']
+app fin-close ['busy', 'busy', 'busy', 'opened']
+app healthy ['busy', 'busy']
+target reset ['opened', 'opened', 'opened', 'opened']
+target fin-reset ['busy', 'busy', 'opened', 'opened']
+target fin-close ['busy', 'busy', 'busy', 'opened']
+target healthy ['busy', 'busy']
+
+Checkpoint 17a3e24 - original diagnostic, Ubuntu release runner 3d59bbb1
+
+app reset ['opened', 'opened', 'opened', 'opened']
+app fin-reset ['busy', 'busy', 'opened', 'opened']
+app fin-close ['busy', 'busy', 'busy', 'opened']
+app healthy ['busy', 'busy']
+target reset ['opened', 'opened', 'opened', 'opened']
+target fin-reset ['busy', 'busy', 'opened', 'opened']
+target fin-close ['busy', 'busy', 'busy', 'opened']
+target healthy ['busy', 'busy']
+
+Kernel report after FIN - macOS kernel.py
+
+Darwin 27.0.0 arm64
+FIN then reset, with keepalive - after FIN read(eof=1,fflags=0). After the peer's action write(eof=1,fflags=ECONNRESET) read(eof=1,fflags=ECONNRESET), error after 0.000 s. Pending error ECONNRESET, then none.
+FIN then close, with keepalive - after FIN read(eof=1,fflags=0). After the peer's action write(eof=1,fflags=ECONNRESET) read(eof=1,fflags=ECONNRESET), error after 60.060 s. Pending error ECONNRESET, then none.
+FIN then wait, with keepalive - after FIN read(eof=1,fflags=0). After the peer's action no event, no error in 100.002 s. Pending error none, then none.
+FIN then close, without keepalive - after FIN read(eof=1,fflags=0). After the peer's action write(eof=1,fflags=ECONNRESET) read(eof=1,fflags=ECONNRESET), error after 60.001 s. Pending error ECONNRESET, then none.
+
+Kernel report after FIN - Ubuntu kernel.py
+
+Linux 6.8.0-147-generic aarch64
+FIN then reset, with keepalive - after FIN IN|OUT|RDHUP. After the peer's action IN|OUT|RDHUP|HUP|ERR, error after 0.000 s. Pending error EPIPE, then none.
+FIN then close, with keepalive - after FIN IN|OUT|RDHUP. After the peer's action IN|OUT|RDHUP|HUP|ERR, error after 65.921 s. Pending error EPIPE, then none.
+FIN then wait, with keepalive - after FIN IN|OUT|RDHUP. After the peer's action no event, no error in 100.110 s. Pending error none, then none.
+FIN then close, without keepalive - after FIN IN|OUT|RDHUP. After the peer's action no event, no error in 100.099 s. Pending error none, then none.
+
+Checkpoint forwarding source with the new unit test - macOS release
+
+test forward::tests::reset_after_eof_aborts_only_the_unfinished_direction ... FAILED
+called `Result::unwrap()` on an `Err` value: Elapsed(())
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 10.01s
+
+Checkpoint forwarding source with the new integration tests - macOS release
+
+test cancellation_after_one_clean_half_close_resets_the_remaining_reader ... ok
+test both_half_closes_preserve_the_reverse_direction ... ok
+only 0 of 31 slots recovered
+test reset_after_half_close_frees_every_slot_while_the_other_peer_stays_silent ... FAILED
+only 0 of 32 slots recovered
+test ordinary_close_after_half_close_holds_its_slot_until_a_late_write_is_refused ... FAILED
+test silent_half_closed_peers_keep_their_slots_and_receive_late_replies ... ok
+test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 17 filtered out; finished in 8.41s
+
+Checkpoint forwarding source with the new runner commands - macOS halfclose.py --wait 6 --long 0
+
+app reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.016 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+only 0 of 31 slots recovered
+
+Checkpoint forwarding source with the new unit test - Ubuntu release
+
+test forward::tests::reset_after_eof_aborts_only_the_unfinished_direction ... FAILED
+called `Result::unwrap()` on an `Err` value: Elapsed(())
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 10.01s
+
+Checkpoint forwarding source with the new integration tests - Ubuntu release
+
+test cancellation_after_one_clean_half_close_resets_the_remaining_reader ... ok
+test both_half_closes_preserve_the_reverse_direction ... ok
+only 0 of 31 slots recovered
+test reset_after_half_close_frees_every_slot_while_the_other_peer_stays_silent ... FAILED
+only 0 of 32 slots recovered
+test ordinary_close_after_half_close_holds_its_slot_until_a_late_write_is_refused ... FAILED
+test silent_half_closed_peers_keep_their_slots_and_receive_late_replies ... ok
+test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 17 filtered out; finished in 8.41s
+
+Checkpoint forwarding source with the new runner commands - Ubuntu halfclose.py --wait 6 --long 0
+
+app reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.023 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+only 0 of 31 slots recovered
+
+Candidate - macOS release runner 0df85a3b, network library and forwarding tests
+
+a worker that started after the stop delivered 0 of 8 payloads
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.10s
+31 slots recovered: first after 23.677083ms and 1 refusals, all after 27.318583ms
+1 slots recovered: first after 109.667µs and 0 refusals, all after 110µs
+600 abandoned requests, 444 target resets, 0 empty EOFs, 32 marked controls
+31 slots recovered: first after 972.709µs and 0 refusals, all after 12.697ms
+1 slots recovered: first after 864.125µs and 0 refusals, all after 865.625µs
+32 slots recovered: first after 25.591709ms and 1 refusals, all after 36.383334ms
+32 slots recovered: first after 21.988458ms and 1 refusals, all after 30.456958ms
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.12s
+
+Candidate - macOS halfclose.py
+
+app reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.017 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then reset - first slot after 0.001 s and 0 refusals, 31 after 0.016 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then reset - first slot after 0.001 s and 0 refusals, 32 after 0.016 s with silent counterparts, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then ordinary close - all slots held through 2 s of silence, then one late byte per survivor freed the first after 0.002 s and all 32 after 0.018 s, 32 fresh controls verified.
+app healthy half-close - 32 silent streams kept their slots for 15 s, Busy before and after, 32 complete 32 KiB replies through EOF.
+app ordinary close among waiting peers - 16 of 16 closed slots returned between 60.3 and 60.3 s without a write, 16 waiting peers kept theirs for 90 s and read complete replies.
+target reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.017 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then reset - first slot after 0.001 s and 0 refusals, 31 after 0.014 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then reset - first slot after 0.001 s and 0 refusals, 32 after 0.016 s with silent counterparts, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then ordinary close - all slots held through 2 s of silence, then one late byte per survivor freed the first after 0.002 s and all 32 after 0.017 s, 32 fresh controls verified.
+target healthy half-close - 32 silent streams kept their slots for 15 s, Busy before and after, 32 complete 32 KiB replies through EOF.
+target ordinary close among waiting peers - 16 of 16 closed slots returned between 60.1 and 60.2 s without a write, 16 waiting peers kept theirs for 90 s and read complete replies.
+
+Candidate - macOS halfclose.py --wait 75 --long 0
+
+app reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.017 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then reset - first slot after 0.001 s and 0 refusals, 31 after 0.018 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then reset - first slot after 0.001 s and 0 refusals, 32 after 0.019 s with silent counterparts, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then ordinary close - all slots held through 2 s of silence, then one late byte per survivor freed the first after 0.003 s and all 32 after 0.026 s, 32 fresh controls verified.
+app healthy half-close - 32 silent streams kept their slots for 75 s, Busy before and after, 32 complete 32 KiB replies through EOF.
+target reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.019 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then reset - first slot after 0.001 s and 0 refusals, 31 after 0.019 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then reset - first slot after 0.001 s and 0 refusals, 32 after 0.017 s with silent counterparts, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then ordinary close - all slots held through 2 s of silence, then one late byte per survivor freed the first after 0.003 s and all 32 after 0.026 s, 32 fresh controls verified.
+target healthy half-close - 32 silent streams kept their slots for 75 s, Busy before and after, 32 complete 32 KiB replies through EOF.
+
+Candidate - Ubuntu release runner fa381784, network library and forwarding tests
+
+a worker that started after the stop delivered 0 of 8 payloads
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.05s
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+31 slots recovered: first after 25.382218ms and 1 refusals, all after 26.830471ms
+1 slots recovered: first after 76.292µs and 0 refusals, all after 76.667µs
+31 slots recovered: first after 417.417µs and 0 refusals, all after 3.028256ms
+1 slots recovered: first after 619.668µs and 0 refusals, all after 620.751µs
+32 slots recovered: first after 26.940681ms and 1 refusals, all after 30.532897ms
+32 slots recovered: first after 24.751095ms and 1 refusals, all after 28.143852ms
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.38s
+
+Candidate - Ubuntu halfclose.py
+
+app reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.024 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then reset - first slot after 0.001 s and 0 refusals, 31 after 0.022 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then reset - first slot after 0.001 s and 0 refusals, 32 after 0.022 s with silent counterparts, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then ordinary close - all slots held through 2 s of silence, then one late byte per survivor freed the first after 0.004 s and all 32 after 0.038 s, 32 fresh controls verified.
+app healthy half-close - 32 silent streams kept their slots for 15 s, Busy before and after, 32 complete 32 KiB replies through EOF.
+app ordinary close among waiting peers - 16 of 16 closed slots returned between 61.1 and 61.1 s without a write, 16 waiting peers kept theirs for 90 s and read complete replies.
+target reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.023 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then reset - first slot after 0.001 s and 0 refusals, 31 after 0.022 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then reset - first slot after 0.001 s and 0 refusals, 32 after 0.021 s with silent counterparts, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then ordinary close - all slots held through 2 s of silence, then one late byte per survivor freed the first after 0.003 s and all 32 after 0.038 s, 32 fresh controls verified.
+target healthy half-close - 32 silent streams kept their slots for 15 s, Busy before and after, 32 complete 32 KiB replies through EOF.
+target ordinary close among waiting peers - 16 of 16 closed slots returned between 66.0 and 66.0 s without a write, 16 waiting peers kept theirs for 90 s and read complete replies.
+
+Candidate - Ubuntu halfclose.py --wait 75 --long 0
+
+app reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.024 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then reset - first slot after 0.001 s and 0 refusals, 31 after 0.022 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then reset - first slot after 0.001 s and 0 refusals, 32 after 0.022 s with silent counterparts, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+app FIN then ordinary close - all slots held through 2 s of silence, then one late byte per survivor freed the first after 0.003 s and all 32 after 0.038 s, 32 fresh controls verified.
+app healthy half-close - 32 silent streams kept their slots for 75 s, Busy before and after, 32 complete 32 KiB replies through EOF.
+target reset without FIN - first slot after 0.001 s and 0 refusals, 31 after 0.024 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then reset - first slot after 0.001 s and 0 refusals, 31 after 0.022 s with silent counterparts, sibling reply intact, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then reset - first slot after 0.001 s and 0 refusals, 32 after 0.023 s with silent counterparts, 32 fresh controls verified, Busy on the session and a second connection, zero extra accepts.
+target FIN then ordinary close - all slots held through 2 s of silence, then one late byte per survivor freed the first after 0.003 s and all 32 after 0.039 s, 32 fresh controls verified.
+target healthy half-close - 32 silent streams kept their slots for 75 s, Busy before and after, 32 complete 32 KiB replies through EOF.
+
+Reply and FIN followed immediately by a reset - macOS, 100 trials per line
+
+checkpoint bc697e68
+direct TCP - {'complete reply then reset': 98, 'complete reply then EOF': 2}
+forwarded, target replies - {'reply lost or truncated, then reset': 99, 'complete reply then reset': 1}
+forwarded, app replies - {'reply lost or truncated, then reset': 93, 'complete reply then EOF': 7}
+candidate 0df85a3b
+direct TCP - {'complete reply then reset': 98, 'complete reply then EOF': 2}
+forwarded, target replies - {'complete reply then EOF': 7, 'reply lost or truncated, then reset': 93}
+forwarded, app replies - {'reply lost or truncated, then reset': 96, 'complete reply then EOF': 4}
+
+Reply and FIN followed immediately by a reset - Ubuntu, 100 trials per line
+
+checkpoint 3d59bbb1
+direct TCP - {'complete reply then EOF': 100}
+forwarded, target replies - {'complete reply then EOF': 100}
+forwarded, app replies - {'complete reply then EOF': 100}
+candidate fa381784
+direct TCP - {'complete reply then EOF': 100}
+forwarded, target replies - {'complete reply then EOF': 100}
+forwarded, app replies - {'complete reply then EOF': 100}
+candidate without the acknowledgement wait 514b3403
+direct TCP - {'complete reply then EOF': 100}
+forwarded, target replies - {'reply lost or truncated, then reset': 100}
+forwarded, app replies - {'reply lost or truncated, then reset': 100}
+
+Retained stop notifications - macOS registrations.py, candidate
+
+abandoned_dials_reset_and_release_all_slots - 930 registrations, 0 on a closed stream, at most 32 kept at once.
+reset_after_half_close_frees_every_slot_while_the_other_peer_stays_silent - 320 registrations, 0 on a closed stream, at most 33 kept at once.
+repeated_local_resets_leave_the_session_usable - 602 registrations, 0 on a closed stream, at most 101 kept at once.
+client_resets_without_a_stop_reset_every_target - 202 registrations, 0 on a closed stream, at most 101 kept at once.
+the transport kept stop notifications for ended streams
+
+Stalled uploads - macOS stalled.py, checkpoint runner bc697e68
+
+app sender reset after stalling at 2831 to 2887 KiB - all 32 slots stayed occupied for 15 s until the paused readers drained, 32 readers saw a reset, then 32 fresh controls were verified.
+target sender reset after stalling at 2319 to 2887 KiB - all 32 slots stayed occupied for 15 s until the paused readers drained, 32 readers saw a reset, then 32 fresh controls were verified.
+slots stayed occupied while paused readers held reset uploads
+
+Stalled uploads - macOS stalled.py, candidate runner 0df85a3b
+
+app sender reset after stalling at 2319 to 3095 KiB - all 32 slots stayed occupied for 15 s until the paused readers drained, 32 readers saw a reset, then 32 fresh controls were verified.
+target sender reset after stalling at 2319 to 2887 KiB - all 32 slots stayed occupied for 15 s until the paused readers drained, 32 readers saw a reset, then 32 fresh controls were verified.
+slots stayed occupied while paused readers held reset uploads
+
+Runner CPU during 60 s of silence - macOS, checkpoint bc697e68 then candidate 0df85a3b
+
+app half-closed - runner CPU over 60 s of silence with 32 waiting streams: client 0.03 s, host 0.03 s
+target half-closed - runner CPU over 60 s of silence with 32 waiting streams: client 0.01 s, host 0.01 s
+app half-closed - runner CPU over 60 s of silence with 32 waiting streams: client 0.01 s, host 0.01 s
+target half-closed - runner CPU over 60 s of silence with 32 waiting streams: client 0.01 s, host 0.01 s
+
+Retained stop notifications - Ubuntu registrations.py, candidate
+
+abandoned_dials_reset_and_release_all_slots - 924 registrations, 0 on a closed stream, at most 32 kept at once.
+reset_after_half_close_frees_every_slot_while_the_other_peer_stays_silent - 320 registrations, 0 on a closed stream, at most 33 kept at once.
+repeated_local_resets_leave_the_session_usable - 602 registrations, 0 on a closed stream, at most 101 kept at once.
+client_resets_without_a_stop_reset_every_target - 202 registrations, 0 on a closed stream, at most 101 kept at once.
+the transport kept stop notifications for ended streams
+
+Stalled uploads - Ubuntu stalled.py, checkpoint runner 3d59bbb1
+
+app sender reset after stalling at 6447 to 9661 KiB - all 32 slots stayed occupied for 15 s until the paused readers drained, 32 readers saw a reset, then 32 fresh controls were verified.
+target sender reset after stalling at 8125 to 9021 KiB - all 32 slots stayed occupied for 15 s until the paused readers drained, 32 readers saw a reset, then 32 fresh controls were verified.
+slots stayed occupied while paused readers held reset uploads
+
+Stalled uploads - Ubuntu stalled.py, candidate runner fa381784
+
+app sender reset after stalling at 6419 to 9533 KiB - all 32 slots stayed occupied for 15 s until the paused readers drained, 32 readers saw a reset, then 32 fresh controls were verified.
+target sender reset after stalling at 6355 to 9021 KiB - all 32 slots stayed occupied for 15 s until the paused readers drained, 32 readers saw a reset, then 32 fresh controls were verified.
+slots stayed occupied while paused readers held reset uploads
+
+Runner CPU during 60 s of silence - Ubuntu, checkpoint 3d59bbb1 then candidate fa381784
+
+app half-closed - runner CPU over 60 s of silence with 32 waiting streams: client 0.03 s, host 0.03 s
+target half-closed - runner CPU over 60 s of silence with 32 waiting streams: client 0.03 s, host 0.03 s
+app half-closed - runner CPU over 60 s of silence with 32 waiting streams: client 0.02 s, host 0.03 s
+target half-closed - runner CPU over 60 s of silence with 32 waiting streams: client 0.03 s, host 0.03 s
+
+Candidate - macOS release capacity runs
+
+600 abandoned requests, 439 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 425 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 417 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 412 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 421 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 435 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 431 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 435 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 428 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 433 target resets, 0 empty EOFs, 32 marked controls
+600 interrupted transfers, 261 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 307 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 295 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 295 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 297 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 270 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 255 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 263 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 275 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 251 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+
+Candidate - macOS release crash.py with inherited ignored SIGINT, then run.py --crash
+
+client SIGKILL application reset 0.002 s
+client SIGKILL target reset 30.030 s
+client SIGKILL application-after-FIN reset 0.002 s
+client SIGKILL target-after-FIN reset 30.030 s
+client SIGKILL both unread replies verified through EOF
+client SIGTERM application reset 0.001 s
+client SIGTERM target reset 30.003 s
+client SIGINT application reset 0.002 s
+client SIGINT target reset 30.004 s
+host SIGKILL application reset 35.007 s
+host SIGKILL target reset 0.002 s
+host SIGKILL application-after-FIN reset 35.007 s
+host SIGKILL target-after-FIN reset 0.002 s
+host SIGKILL both unread replies verified through EOF
+host SIGTERM application reset 35.029 s
+host SIGTERM target reset 0.002 s
+host SIGINT application reset 35.034 s
+host SIGINT target reset 0.001 s
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - application reset in 0.002 s, target reset in 30.093 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.441, host 0.491).
+
+Candidate - macOS release reader.py
+
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 1 partial payloads
+upload external keepalive False - 21 resets, 9 timeouts, 0 clean EOFs, 7 partial payloads
+All 30 client forwards finished before reader cleanup.
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+All 30 client forwards finished before reader cleanup.
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 24 resets, 6 timeouts, 0 clean EOFs, 4 partial payloads
+All 30 client forwards finished before reader cleanup.
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+All 30 client forwards finished before reader cleanup.
+at least one forwarded reader stalled
+
+Candidate - Ubuntu release capacity runs
+
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 abandoned requests, 515 target resets, 0 empty EOFs, 32 marked controls
+600 interrupted transfers, 241 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 242 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 244 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 241 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 244 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 241 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 241 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 240 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 241 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+600 interrupted transfers, 240 target resets, 32 verified controls on the original session, one Busy, zero extra accepts.
+
+Candidate - Ubuntu release crash.py with inherited ignored SIGINT, then run.py --crash
+
+client SIGKILL application reset 0.001 s
+client SIGKILL target reset 30.041 s
+client SIGKILL application-after-FIN reset 0.001 s
+client SIGKILL target-after-FIN reset 30.041 s
+client SIGKILL both unread replies verified through EOF
+client SIGTERM application reset 0.002 s
+client SIGTERM target reset 35.021 s
+client SIGINT application reset 0.001 s
+client SIGINT target reset 35.008 s
+host SIGKILL application reset 35.036 s
+host SIGKILL target reset 0.001 s
+host SIGKILL application-after-FIN reset 35.036 s
+host SIGKILL target-after-FIN reset 0.001 s
+host SIGKILL both unread replies verified through EOF
+host SIGTERM application reset 35.017 s
+host SIGTERM target reset 0.001 s
+host SIGINT application reset 35.028 s
+host SIGINT target reset 0.001 s
+Stalled handshake - host timed out one attempt with zero target accepts.
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Killed client - application reset in 0.001 s, target reset in 35.128 s.
+Host rejected 5 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 0.169, host 0.212).
+
+Candidate - Ubuntu release reader.py
+
+direct external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+upload external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+All 30 client forwards finished before reader cleanup.
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 30 partial payloads
+All 30 client forwards finished before reader cleanup.
+download external keepalive False - 30 resets, 0 timeouts, 0 clean EOFs, 17 partial payloads
+All 30 client forwards finished before reader cleanup.
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 18 partial payloads
+All 30 client forwards finished before reader cleanup.
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+
+Candidate - macOS formatting, Clippy, tests, debug process checks, and packages
+
+ok    fmt
+ok    clippy-default
+ok    test-default
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+ok    clippy-host
+ok    test-host
+test result: ok. 15 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+ok    clippy-network
+ok    test-network
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.15s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.17s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.14s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+ok    clippy-host,network
+ok    test-host,network
+test result: ok. 31 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.10s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.12s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.16s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+ok    clippy-relay
+ok    test-relay
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.50s
+ok    clippy-lab
+ok    build-lab
+ok    lab-unittest
+Ran 2 tests in 0.000s
+OK
+ok    lab-run
+ok    lab-crash-ci
+ok    package-host
+ok    package-network
+ok    package-host,network
+ok    package-archive
+
+Candidate - Ubuntu formatting, Clippy, tests, debug process checks, and packages
+
+ok    fmt
+ok    clippy-default
+ok    test-default
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ok    clippy-host
+FAIL  test-host
+test result: FAILED. 14 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.05s
+ok    clippy-network
+ok    test-network
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.06s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.44s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.23s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ok    clippy-host,network
+ok    test-host,network
+test result: ok. 31 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.06s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.46s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.21s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ok    clippy-relay
+ok    test-relay
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.59s
+ok    clippy-lab
+ok    build-lab
+ok    lab-unittest
+Ran 2 tests in 0.000s
+OK
+ok    lab-run
+ok    lab-crash-ci
+ok    package-host
+ok    package-network
+ok    package-host,network
+ok    package-archive
+
+Candidate - macOS loopback run.py --benchmark and --transport-only
+
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP median 0.125 ms, slowest 0.182 ms
+Portchime median 0.283 ms, slowest 0.446 ms
+Direct TCP download MiB/s 6924.814477 6483.940412 6646.847369 6344.747386 6639.578526
+Portchime download MiB/s 170.230498 182.079015 177.012547 178.433417 179.723892
+Median download 6639.58 and 178.43 MiB/s (2.7%), all bytes equal
+Direct TCP upload MiB/s 6365.704813 6682.823111 6882.460460 6612.822409 6937.951353
+Portchime upload MiB/s 176.115827 168.412318 170.653868 166.643070 173.539791
+Median upload 6682.82 and 170.65 MiB/s (2.6%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 4.317, host 4.323).
+median throughput below 50% of direct TCP
+Transport download MiB/s 149.416197 152.229191 153.912087 154.107754 156.404744
+Median 153.91 MiB/s, all bytes equal
+Transport upload MiB/s 151.769403 155.202371 155.300713 152.319511 157.342147
+Median 155.20 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 6.343, host 6.397).
+
+macOS loopback run.py --benchmark, checkpoint bc697e68 and candidate 0df85a3b alternated
+
+checkpoint round 1
+Direct TCP median 0.167 ms, slowest 0.245 ms
+Portchime median 0.387 ms, slowest 0.586 ms
+Median download 6261.21 and 182.53 MiB/s (2.9%), all bytes equal
+Median upload 6991.03 and 172.38 MiB/s (2.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.270, host 4.294).
+median throughput below 50% of direct TCP
+candidate round 1
+Direct TCP median 0.124 ms, slowest 0.189 ms
+Portchime median 0.273 ms, slowest 0.341 ms
+Median download 6662.88 and 182.29 MiB/s (2.7%), all bytes equal
+Median upload 6669.71 and 174.34 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.226, host 4.261).
+median throughput below 50% of direct TCP
+checkpoint round 2
+Direct TCP median 0.158 ms, slowest 0.258 ms
+Portchime median 0.367 ms, slowest 0.478 ms
+Median download 6427.61 and 188.12 MiB/s (2.9%), all bytes equal
+Median upload 6696.55 and 174.48 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.155, host 4.192).
+median throughput below 50% of direct TCP
+candidate round 2
+Direct TCP median 0.117 ms, slowest 0.156 ms
+Portchime median 0.279 ms, slowest 0.330 ms
+Median download 6118.01 and 181.62 MiB/s (3.0%), all bytes equal
+Median upload 6197.37 and 171.94 MiB/s (2.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.244, host 4.254).
+median throughput below 50% of direct TCP
+checkpoint round 3
+Direct TCP median 0.170 ms, slowest 0.303 ms
+Portchime median 0.374 ms, slowest 0.592 ms
+Median download 6395.18 and 178.88 MiB/s (2.8%), all bytes equal
+Median upload 5942.32 and 175.26 MiB/s (2.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.215, host 4.277).
+median throughput below 50% of direct TCP
+candidate round 3
+Direct TCP median 0.172 ms, slowest 0.376 ms
+Portchime median 0.371 ms, slowest 0.499 ms
+Median download 6382.00 and 181.49 MiB/s (2.8%), all bytes equal
+Median upload 6349.86 and 169.50 MiB/s (2.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.310, host 4.321).
+median throughput below 50% of direct TCP
+checkpoint round 4
+Direct TCP median 0.123 ms, slowest 0.236 ms
+Portchime median 0.271 ms, slowest 0.315 ms
+Median download 6460.27 and 168.62 MiB/s (2.6%), all bytes equal
+Median upload 6076.07 and 170.21 MiB/s (2.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.315, host 4.542).
+median throughput below 50% of direct TCP
+candidate round 4
+Direct TCP median 0.166 ms, slowest 0.337 ms
+Portchime median 0.365 ms, slowest 0.512 ms
+Median download 6631.64 and 179.20 MiB/s (2.7%), all bytes equal
+Median upload 6402.64 and 169.18 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.301, host 4.314).
+median throughput below 50% of direct TCP
+checkpoint round 5
+Direct TCP median 0.125 ms, slowest 0.198 ms
+Portchime median 0.279 ms, slowest 0.299 ms
+Median download 6580.61 and 184.26 MiB/s (2.8%), all bytes equal
+Median upload 6303.43 and 167.25 MiB/s (2.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.313, host 4.341).
+median throughput below 50% of direct TCP
+candidate round 5
+Direct TCP median 0.169 ms, slowest 0.251 ms
+Portchime median 0.368 ms, slowest 0.514 ms
+Median download 6217.77 and 176.85 MiB/s (2.8%), all bytes equal
+Median upload 6635.93 and 169.27 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.329, host 4.348).
+median throughput below 50% of direct TCP
+checkpoint round 6
+Direct TCP median 0.162 ms, slowest 0.346 ms
+Portchime median 0.365 ms, slowest 0.509 ms
+Median download 6175.79 and 182.60 MiB/s (3.0%), all bytes equal
+Median upload 6671.91 and 175.26 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.227, host 4.291).
+median throughput below 50% of direct TCP
+candidate round 6
+Direct TCP median 0.162 ms, slowest 0.234 ms
+Portchime median 0.366 ms, slowest 0.604 ms
+Median download 6538.06 and 181.23 MiB/s (2.8%), all bytes equal
+Median upload 6549.66 and 167.32 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.349, host 4.345).
+median throughput below 50% of direct TCP
+checkpoint round 7
+Direct TCP median 0.155 ms, slowest 0.262 ms
+Portchime median 0.356 ms, slowest 0.451 ms
+Median download 6287.02 and 174.69 MiB/s (2.8%), all bytes equal
+Median upload 6028.38 and 168.93 MiB/s (2.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.374, host 4.420).
+median throughput below 50% of direct TCP
+candidate round 7
+Direct TCP median 0.121 ms, slowest 0.226 ms
+Portchime median 0.275 ms, slowest 0.308 ms
+Median download 6439.55 and 179.12 MiB/s (2.8%), all bytes equal
+Median upload 6218.40 and 165.21 MiB/s (2.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.410, host 4.434).
+median throughput below 50% of direct TCP
+checkpoint round 8
+Direct TCP median 0.169 ms, slowest 0.275 ms
+Portchime median 0.362 ms, slowest 0.525 ms
+Median download 6362.59 and 175.73 MiB/s (2.8%), all bytes equal
+Median upload 6101.85 and 170.34 MiB/s (2.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.344, host 4.399).
+median throughput below 50% of direct TCP
+candidate round 8
+Direct TCP median 0.125 ms, slowest 0.190 ms
+Portchime median 0.279 ms, slowest 0.316 ms
+Median download 6610.75 and 174.72 MiB/s (2.6%), all bytes equal
+Median upload 5854.44 and 172.76 MiB/s (3.0%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.406, host 4.448).
+median throughput below 50% of direct TCP
+checkpoint round 9
+Direct TCP median 0.170 ms, slowest 0.260 ms
+Portchime median 0.365 ms, slowest 0.552 ms
+Median download 6483.20 and 174.72 MiB/s (2.7%), all bytes equal
+Median upload 6527.95 and 169.23 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.335, host 4.355).
+median throughput below 50% of direct TCP
+candidate round 9
+Direct TCP median 0.164 ms, slowest 0.319 ms
+Portchime median 0.369 ms, slowest 0.510 ms
+Median download 6564.30 and 174.73 MiB/s (2.7%), all bytes equal
+Median upload 6420.89 and 169.07 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.414, host 4.439).
+median throughput below 50% of direct TCP
+checkpoint round 10
+Direct TCP median 0.126 ms, slowest 0.225 ms
+Portchime median 0.275 ms, slowest 0.314 ms
+Median download 6398.11 and 184.77 MiB/s (2.9%), all bytes equal
+Median upload 6521.85 and 176.64 MiB/s (2.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.174, host 4.187).
+median throughput below 50% of direct TCP
+candidate round 10
+Direct TCP median 0.163 ms, slowest 0.352 ms
+Portchime median 0.377 ms, slowest 0.734 ms
+Median download 6395.44 and 178.36 MiB/s (2.8%), all bytes equal
+Median upload 6369.03 and 167.25 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.411, host 4.422).
+median throughput below 50% of direct TCP
+checkpoint round 11
+Direct TCP median 0.134 ms, slowest 0.175 ms
+Portchime median 0.289 ms, slowest 0.344 ms
+Median download 6509.16 and 181.29 MiB/s (2.8%), all bytes equal
+Median upload 6126.28 and 174.98 MiB/s (2.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.196, host 4.226).
+median throughput below 50% of direct TCP
+candidate round 11
+Direct TCP median 0.168 ms, slowest 0.352 ms
+Portchime median 0.371 ms, slowest 0.725 ms
+Median download 6235.23 and 176.29 MiB/s (2.8%), all bytes equal
+Median upload 6545.25 and 169.01 MiB/s (2.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.318, host 4.353).
+median throughput below 50% of direct TCP
+checkpoint round 12
+Direct TCP median 0.170 ms, slowest 0.372 ms
+Portchime median 0.358 ms, slowest 0.430 ms
+Median download 6755.30 and 179.21 MiB/s (2.7%), all bytes equal
+Median upload 6171.90 and 172.04 MiB/s (2.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.282, host 4.331).
+median throughput below 50% of direct TCP
+candidate round 12
+Direct TCP median 0.164 ms, slowest 0.276 ms
+Portchime median 0.374 ms, slowest 0.570 ms
+Median download 6249.75 and 179.31 MiB/s (2.9%), all bytes equal
+Median upload 5920.10 and 169.34 MiB/s (2.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 4.326, host 4.336).
+median throughput below 50% of direct TCP
+
+Candidate - Ubuntu loopback run.py --benchmark and --transport-only
+
+Denied - wrong peer, wrong pin, classical TLS, wrong protocol, unknown service, and malformed frames. Zero target accepts.
+Direct X25519MLKEM768 - HTTP 200, masked WebSocket, both half-closes, concurrent streams, and a slow reader. 7 target accepts.
+Application reset - partial upload aborted and another HTTP request succeeded.
+Interrupted - both TCP legs reset after exchanging partial payloads.
+Recovered - previously working grant denied with zero accepts. Replacement opened once.
+Direct TCP median 0.179 ms, slowest 0.304 ms
+Portchime median 0.535 ms, slowest 0.747 ms
+Direct TCP download MiB/s 3563.114108 3565.578794 3502.797778 3637.082167 3670.605800
+Portchime download MiB/s 771.365719 570.753788 777.897860 779.852083 495.908042
+Median download 3565.58 and 771.37 MiB/s (21.6%), all bytes equal
+Direct TCP upload MiB/s 1357.152807 3269.554709 3107.639403 3146.529916 3220.404159
+Portchime upload MiB/s 470.432422 682.679614 678.931227 487.542330 414.553894
+Median upload 3146.53 and 487.54 MiB/s (15.5%), all bytes equal
+Host rejected 4 connection attempts.
+Stopped - listener closed. Runner CPU seconds (client 1.089, host 1.157).
+median throughput below 50% of direct TCP
+Transport download MiB/s 448.640618 599.858349 601.449228 602.258348 625.469010
+Median 601.45 MiB/s, all bytes equal
+Transport upload MiB/s 612.531690 613.017924 610.696154 618.834499 607.599876
+Median 612.53 MiB/s, all bytes equal
+Direct X25519MLKEM768 - transport CPU seconds (client 1.568, host 1.607).
+
+Ubuntu loopback run.py --benchmark, checkpoint 3d59bbb1 and candidate fa381784 alternated
+
+checkpoint round 1
+Direct TCP median 0.322 ms, slowest 0.520 ms
+Portchime median 0.840 ms, slowest 1.206 ms
+Median download 3495.58 and 667.09 MiB/s (19.1%), all bytes equal
+Median upload 3338.65 and 642.03 MiB/s (19.2%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.163, host 1.252).
+median throughput below 50% of direct TCP
+candidate round 1
+Direct TCP median 0.240 ms, slowest 0.382 ms
+Portchime median 0.778 ms, slowest 0.994 ms
+Median download 3450.85 and 504.36 MiB/s (14.6%), all bytes equal
+Median upload 3426.42 and 502.01 MiB/s (14.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.161, host 1.254).
+median throughput below 50% of direct TCP
+checkpoint round 2
+Direct TCP median 0.258 ms, slowest 0.465 ms
+Portchime median 0.837 ms, slowest 1.079 ms
+Median download 3580.54 and 664.82 MiB/s (18.6%), all bytes equal
+Median upload 3354.20 and 660.83 MiB/s (19.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.159, host 1.225).
+median throughput below 50% of direct TCP
+candidate round 2
+Direct TCP median 0.266 ms, slowest 0.373 ms
+Portchime median 0.797 ms, slowest 0.947 ms
+Median download 3457.34 and 683.44 MiB/s (19.8%), all bytes equal
+Median upload 3407.81 and 483.30 MiB/s (14.2%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.161, host 1.236).
+median throughput below 50% of direct TCP
+checkpoint round 3
+Direct TCP median 0.260 ms, slowest 0.481 ms
+Portchime median 0.772 ms, slowest 0.946 ms
+Median download 3504.84 and 687.43 MiB/s (19.6%), all bytes equal
+Median upload 3355.22 and 673.77 MiB/s (20.1%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.148, host 1.185).
+median throughput below 50% of direct TCP
+candidate round 3
+Direct TCP median 0.292 ms, slowest 0.407 ms
+Portchime median 0.844 ms, slowest 1.415 ms
+Median download 3540.95 and 669.82 MiB/s (18.9%), all bytes equal
+Median upload 3384.54 and 653.28 MiB/s (19.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.170, host 1.246).
+median throughput below 50% of direct TCP
+checkpoint round 4
+Direct TCP median 0.219 ms, slowest 0.367 ms
+Portchime median 0.751 ms, slowest 0.894 ms
+Median download 3527.53 and 664.38 MiB/s (18.8%), all bytes equal
+Median upload 3359.71 and 500.60 MiB/s (14.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.180, host 1.230).
+median throughput below 50% of direct TCP
+candidate round 4
+Direct TCP median 0.268 ms, slowest 0.416 ms
+Portchime median 0.809 ms, slowest 0.984 ms
+Median download 3462.30 and 492.59 MiB/s (14.2%), all bytes equal
+Median upload 3306.40 and 656.95 MiB/s (19.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.169, host 1.232).
+median throughput below 50% of direct TCP
+checkpoint round 5
+Direct TCP median 0.272 ms, slowest 0.428 ms
+Portchime median 0.767 ms, slowest 1.083 ms
+Median download 3469.34 and 657.65 MiB/s (19.0%), all bytes equal
+Median upload 3360.90 and 677.25 MiB/s (20.2%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.155, host 1.220).
+median throughput below 50% of direct TCP
+candidate round 5
+Direct TCP median 0.287 ms, slowest 0.567 ms
+Portchime median 0.827 ms, slowest 1.260 ms
+Median download 3460.83 and 685.13 MiB/s (19.8%), all bytes equal
+Median upload 3360.27 and 650.28 MiB/s (19.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.161, host 1.232).
+median throughput below 50% of direct TCP
+checkpoint round 6
+Direct TCP median 0.244 ms, slowest 0.404 ms
+Portchime median 0.792 ms, slowest 0.994 ms
+Median download 3545.56 and 663.69 MiB/s (18.7%), all bytes equal
+Median upload 3446.88 and 484.76 MiB/s (14.1%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.153, host 1.224).
+median throughput below 50% of direct TCP
+candidate round 6
+Direct TCP median 0.269 ms, slowest 0.420 ms
+Portchime median 0.819 ms, slowest 1.053 ms
+Median download 3437.23 and 506.95 MiB/s (14.7%), all bytes equal
+Median upload 3321.27 and 645.97 MiB/s (19.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.173, host 1.247).
+median throughput below 50% of direct TCP
+checkpoint round 7
+Direct TCP median 0.261 ms, slowest 0.375 ms
+Portchime median 0.750 ms, slowest 0.925 ms
+Median download 3527.95 and 661.36 MiB/s (18.7%), all bytes equal
+Median upload 3293.38 and 669.04 MiB/s (20.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.162, host 1.233).
+median throughput below 50% of direct TCP
+candidate round 7
+Direct TCP median 0.224 ms, slowest 0.481 ms
+Portchime median 0.683 ms, slowest 1.020 ms
+Median download 3473.47 and 688.96 MiB/s (19.8%), all bytes equal
+Median upload 3367.64 and 511.03 MiB/s (15.2%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.116, host 1.214).
+median throughput below 50% of direct TCP
+checkpoint round 8
+Direct TCP median 0.254 ms, slowest 0.458 ms
+Portchime median 0.772 ms, slowest 0.975 ms
+Median download 3466.42 and 688.78 MiB/s (19.9%), all bytes equal
+Median upload 3368.94 and 663.93 MiB/s (19.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.149, host 1.206).
+median throughput below 50% of direct TCP
+candidate round 8
+Direct TCP median 0.249 ms, slowest 0.431 ms
+Portchime median 0.848 ms, slowest 0.994 ms
+Median download 3485.16 and 650.78 MiB/s (18.7%), all bytes equal
+Median upload 3466.11 and 652.60 MiB/s (18.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.165, host 1.236).
+median throughput below 50% of direct TCP
+checkpoint round 9
+Direct TCP median 0.236 ms, slowest 0.399 ms
+Portchime median 0.802 ms, slowest 0.903 ms
+Median download 3470.03 and 654.31 MiB/s (18.9%), all bytes equal
+Median upload 3454.02 and 646.25 MiB/s (18.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.189, host 1.247).
+median throughput below 50% of direct TCP
+candidate round 9
+Direct TCP median 0.264 ms, slowest 0.498 ms
+Portchime median 0.850 ms, slowest 1.067 ms
+Median download 3474.00 and 653.32 MiB/s (18.8%), all bytes equal
+Median upload 3410.98 and 631.97 MiB/s (18.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.164, host 1.240).
+median throughput below 50% of direct TCP
+checkpoint round 10
+Direct TCP median 0.294 ms, slowest 0.433 ms
+Portchime median 0.846 ms, slowest 1.040 ms
+Median download 3467.95 and 657.00 MiB/s (18.9%), all bytes equal
+Median upload 3371.07 and 639.80 MiB/s (19.0%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.163, host 1.247).
+median throughput below 50% of direct TCP
+candidate round 10
+Direct TCP median 0.283 ms, slowest 0.479 ms
+Portchime median 0.761 ms, slowest 0.972 ms
+Median download 3471.16 and 666.70 MiB/s (19.2%), all bytes equal
+Median upload 3334.51 and 634.94 MiB/s (19.0%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.155, host 1.239).
+median throughput below 50% of direct TCP
+checkpoint round 11
+Direct TCP median 0.260 ms, slowest 0.381 ms
+Portchime median 0.786 ms, slowest 0.975 ms
+Median download 3445.61 and 666.09 MiB/s (19.3%), all bytes equal
+Median upload 3256.29 and 509.30 MiB/s (15.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.154, host 1.222).
+median throughput below 50% of direct TCP
+candidate round 11
+Direct TCP median 0.238 ms, slowest 0.427 ms
+Portchime median 0.832 ms, slowest 1.045 ms
+Median download 3477.89 and 678.41 MiB/s (19.5%), all bytes equal
+Median upload 3312.59 and 642.00 MiB/s (19.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.159, host 1.229).
+median throughput below 50% of direct TCP
+checkpoint round 12
+Direct TCP median 0.263 ms, slowest 0.488 ms
+Portchime median 0.839 ms, slowest 1.296 ms
+Median download 3473.21 and 664.75 MiB/s (19.1%), all bytes equal
+Median upload 3430.45 and 492.68 MiB/s (14.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.186, host 1.240).
+median throughput below 50% of direct TCP
+candidate round 12
+Direct TCP median 0.258 ms, slowest 0.433 ms
+Portchime median 0.764 ms, slowest 0.912 ms
+Median download 3476.51 and 661.93 MiB/s (19.0%), all bytes equal
+Median upload 3418.31 and 649.07 MiB/s (19.0%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.175, host 1.230).
+median throughput below 50% of direct TCP
+checkpoint round 13
+Direct TCP median 0.284 ms, slowest 0.573 ms
+Portchime median 0.871 ms, slowest 1.095 ms
+Median download 3523.27 and 678.36 MiB/s (19.3%), all bytes equal
+Median upload 3441.26 and 684.87 MiB/s (19.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.126, host 1.209).
+median throughput below 50% of direct TCP
+candidate round 13
+Direct TCP median 0.307 ms, slowest 0.612 ms
+Portchime median 0.863 ms, slowest 1.145 ms
+Median download 3460.38 and 668.48 MiB/s (19.3%), all bytes equal
+Median upload 3413.56 and 652.15 MiB/s (19.1%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.161, host 1.229).
+median throughput below 50% of direct TCP
+checkpoint round 14
+Direct TCP median 0.260 ms, slowest 0.567 ms
+Portchime median 0.878 ms, slowest 1.209 ms
+Median download 3449.51 and 676.88 MiB/s (19.6%), all bytes equal
+Median upload 3368.49 and 628.91 MiB/s (18.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.169, host 1.221).
+median throughput below 50% of direct TCP
+candidate round 14
+Direct TCP median 0.269 ms, slowest 0.435 ms
+Portchime median 0.848 ms, slowest 1.019 ms
+Median download 3542.98 and 663.20 MiB/s (18.7%), all bytes equal
+Median upload 3332.45 and 666.40 MiB/s (20.0%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.163, host 1.246).
+median throughput below 50% of direct TCP
+checkpoint round 15
+Direct TCP median 0.308 ms, slowest 0.464 ms
+Portchime median 0.873 ms, slowest 1.282 ms
+Median download 3453.77 and 679.25 MiB/s (19.7%), all bytes equal
+Median upload 3403.36 and 665.85 MiB/s (19.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.161, host 1.227).
+median throughput below 50% of direct TCP
+candidate round 15
+Direct TCP median 0.277 ms, slowest 0.463 ms
+Portchime median 0.740 ms, slowest 0.930 ms
+Median download 3478.13 and 688.91 MiB/s (19.8%), all bytes equal
+Median upload 3362.11 and 662.09 MiB/s (19.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.176, host 1.225).
+median throughput below 50% of direct TCP
+checkpoint round 16
+Direct TCP median 0.238 ms, slowest 0.373 ms
+Portchime median 0.793 ms, slowest 0.939 ms
+Median download 3456.83 and 678.43 MiB/s (19.6%), all bytes equal
+Median upload 3441.91 and 669.92 MiB/s (19.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.153, host 1.217).
+median throughput below 50% of direct TCP
+candidate round 16
+Direct TCP median 0.272 ms, slowest 0.474 ms
+Portchime median 0.802 ms, slowest 0.986 ms
+Median download 3486.91 and 674.28 MiB/s (19.3%), all bytes equal
+Median upload 3427.97 and 656.93 MiB/s (19.2%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.166, host 1.226).
+median throughput below 50% of direct TCP
+checkpoint round 17
+Direct TCP median 0.289 ms, slowest 0.453 ms
+Portchime median 0.883 ms, slowest 7.507 ms
+Median download 3463.51 and 515.06 MiB/s (14.9%), all bytes equal
+Median upload 3367.44 and 654.58 MiB/s (19.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.191, host 1.242).
+median throughput below 50% of direct TCP
+candidate round 17
+Direct TCP median 0.270 ms, slowest 0.376 ms
+Portchime median 0.871 ms, slowest 1.014 ms
+Median download 3498.28 and 656.41 MiB/s (18.8%), all bytes equal
+Median upload 3459.68 and 634.60 MiB/s (18.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.177, host 1.254).
+median throughput below 50% of direct TCP
+checkpoint round 18
+Direct TCP median 0.308 ms, slowest 0.438 ms
+Portchime median 0.861 ms, slowest 1.053 ms
+Median download 3501.64 and 648.72 MiB/s (18.5%), all bytes equal
+Median upload 3371.20 and 509.05 MiB/s (15.1%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.187, host 1.247).
+median throughput below 50% of direct TCP
+candidate round 18
+Direct TCP median 0.256 ms, slowest 0.359 ms
+Portchime median 0.769 ms, slowest 0.914 ms
+Median download 3489.02 and 695.34 MiB/s (19.9%), all bytes equal
+Median upload 3368.57 and 653.94 MiB/s (19.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.150, host 1.213).
+median throughput below 50% of direct TCP
+checkpoint round 19
+Direct TCP median 0.303 ms, slowest 0.476 ms
+Portchime median 0.879 ms, slowest 1.275 ms
+Median download 3468.21 and 652.05 MiB/s (18.8%), all bytes equal
+Median upload 3360.25 and 519.35 MiB/s (15.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.180, host 1.254).
+median throughput below 50% of direct TCP
+candidate round 19
+Direct TCP median 0.247 ms, slowest 0.397 ms
+Portchime median 0.759 ms, slowest 1.002 ms
+Median download 3523.61 and 669.16 MiB/s (19.0%), all bytes equal
+Median upload 3322.50 and 665.14 MiB/s (20.0%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.141, host 1.228).
+median throughput below 50% of direct TCP
+checkpoint round 20
+Direct TCP median 0.282 ms, slowest 0.515 ms
+Portchime median 0.881 ms, slowest 1.083 ms
+Median download 3496.89 and 666.59 MiB/s (19.1%), all bytes equal
+Median upload 3362.20 and 631.18 MiB/s (18.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.176, host 1.224).
+median throughput below 50% of direct TCP
+candidate round 20
+Direct TCP median 0.278 ms, slowest 0.469 ms
+Portchime median 0.876 ms, slowest 1.475 ms
+Median download 3504.52 and 662.79 MiB/s (18.9%), all bytes equal
+Median upload 3390.31 and 495.27 MiB/s (14.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.149, host 1.241).
+median throughput below 50% of direct TCP
+checkpoint round 21
+Direct TCP median 0.256 ms, slowest 0.414 ms
+Portchime median 0.767 ms, slowest 0.917 ms
+Median download 3469.12 and 678.93 MiB/s (19.6%), all bytes equal
+Median upload 3429.50 and 654.25 MiB/s (19.1%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.158, host 1.224).
+median throughput below 50% of direct TCP
+candidate round 21
+Direct TCP median 0.285 ms, slowest 0.462 ms
+Portchime median 0.875 ms, slowest 1.179 ms
+Median download 3402.55 and 661.86 MiB/s (19.5%), all bytes equal
+Median upload 3394.76 and 640.69 MiB/s (18.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.171, host 1.234).
+median throughput below 50% of direct TCP
+checkpoint round 22
+Direct TCP median 0.267 ms, slowest 0.428 ms
+Portchime median 0.815 ms, slowest 0.955 ms
+Median download 3499.99 and 525.98 MiB/s (15.0%), all bytes equal
+Median upload 3428.74 and 680.81 MiB/s (19.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.157, host 1.201).
+median throughput below 50% of direct TCP
+candidate round 22
+Direct TCP median 0.275 ms, slowest 0.414 ms
+Portchime median 0.817 ms, slowest 0.959 ms
+Median download 3519.76 and 664.83 MiB/s (18.9%), all bytes equal
+Median upload 3314.96 and 488.91 MiB/s (14.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.197, host 1.255).
+median throughput below 50% of direct TCP
+checkpoint round 23
+Direct TCP median 0.308 ms, slowest 0.441 ms
+Portchime median 0.848 ms, slowest 1.017 ms
+Median download 3424.22 and 677.66 MiB/s (19.8%), all bytes equal
+Median upload 3435.77 and 664.74 MiB/s (19.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.170, host 1.229).
+median throughput below 50% of direct TCP
+candidate round 23
+Direct TCP median 0.287 ms, slowest 0.438 ms
+Portchime median 0.808 ms, slowest 0.961 ms
+Median download 3453.19 and 660.77 MiB/s (19.1%), all bytes equal
+Median upload 3397.30 and 654.78 MiB/s (19.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.174, host 1.234).
+median throughput below 50% of direct TCP
+checkpoint round 24
+Direct TCP median 0.261 ms, slowest 0.391 ms
+Portchime median 0.793 ms, slowest 0.962 ms
+Median download 3446.30 and 648.37 MiB/s (18.8%), all bytes equal
+Median upload 3283.87 and 509.83 MiB/s (15.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.168, host 1.235).
+median throughput below 50% of direct TCP
+candidate round 24
+Direct TCP median 0.306 ms, slowest 0.480 ms
+Portchime median 0.832 ms, slowest 1.172 ms
+Median download 3439.51 and 679.70 MiB/s (19.8%), all bytes equal
+Median upload 3348.28 and 654.68 MiB/s (19.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.149, host 1.243).
+median throughput below 50% of direct TCP
+checkpoint round 25
+Direct TCP median 0.293 ms, slowest 0.485 ms
+Portchime median 0.829 ms, slowest 0.945 ms
+Median download 3464.05 and 662.65 MiB/s (19.1%), all bytes equal
+Median upload 3409.30 and 487.59 MiB/s (14.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.163, host 1.237).
+median throughput below 50% of direct TCP
+candidate round 25
+Direct TCP median 0.263 ms, slowest 0.474 ms
+Portchime median 0.765 ms, slowest 0.923 ms
+Median download 3467.10 and 659.90 MiB/s (19.0%), all bytes equal
+Median upload 3348.00 and 657.84 MiB/s (19.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.157, host 1.209).
+median throughput below 50% of direct TCP
+checkpoint round 26
+Direct TCP median 0.302 ms, slowest 0.494 ms
+Portchime median 0.862 ms, slowest 1.118 ms
+Median download 3501.12 and 672.77 MiB/s (19.2%), all bytes equal
+Median upload 3404.63 and 668.96 MiB/s (19.6%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.155, host 1.236).
+median throughput below 50% of direct TCP
+candidate round 26
+Direct TCP median 0.252 ms, slowest 0.426 ms
+Portchime median 0.829 ms, slowest 1.065 ms
+Median download 3487.58 and 654.94 MiB/s (18.8%), all bytes equal
+Median upload 3396.04 and 628.73 MiB/s (18.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.180, host 1.239).
+median throughput below 50% of direct TCP
+checkpoint round 27
+Direct TCP median 0.265 ms, slowest 0.499 ms
+Portchime median 0.842 ms, slowest 1.020 ms
+Median download 3431.53 and 665.35 MiB/s (19.4%), all bytes equal
+Median upload 3346.18 and 645.20 MiB/s (19.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.178, host 1.232).
+median throughput below 50% of direct TCP
+candidate round 27
+Direct TCP median 0.252 ms, slowest 0.412 ms
+Portchime median 0.817 ms, slowest 1.045 ms
+Median download 3406.89 and 683.26 MiB/s (20.1%), all bytes equal
+Median upload 3294.08 and 643.55 MiB/s (19.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.153, host 1.230).
+median throughput below 50% of direct TCP
+checkpoint round 28
+Direct TCP median 0.294 ms, slowest 0.445 ms
+Portchime median 0.806 ms, slowest 1.002 ms
+Median download 3504.61 and 655.37 MiB/s (18.7%), all bytes equal
+Median upload 3367.35 and 656.28 MiB/s (19.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.194, host 1.251).
+median throughput below 50% of direct TCP
+candidate round 28
+Direct TCP median 0.267 ms, slowest 0.404 ms
+Portchime median 0.807 ms, slowest 0.969 ms
+Median download 3478.70 and 677.98 MiB/s (19.5%), all bytes equal
+Median upload 3353.48 and 636.54 MiB/s (19.0%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.148, host 1.231).
+median throughput below 50% of direct TCP
+checkpoint round 29
+Direct TCP median 0.301 ms, slowest 0.552 ms
+Portchime median 0.907 ms, slowest 1.262 ms
+Median download 3517.64 and 664.86 MiB/s (18.9%), all bytes equal
+Median upload 3362.40 and 656.93 MiB/s (19.5%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.173, host 1.221).
+median throughput below 50% of direct TCP
+candidate round 29
+Direct TCP median 0.242 ms, slowest 0.448 ms
+Portchime median 0.808 ms, slowest 0.925 ms
+Median download 3501.38 and 670.56 MiB/s (19.2%), all bytes equal
+Median upload 3397.26 and 669.15 MiB/s (19.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.151, host 1.250).
+median throughput below 50% of direct TCP
+checkpoint round 30
+Direct TCP median 0.239 ms, slowest 0.421 ms
+Portchime median 0.744 ms, slowest 1.187 ms
+Median download 3428.67 and 682.17 MiB/s (19.9%), all bytes equal
+Median upload 3342.51 and 511.28 MiB/s (15.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.152, host 1.222).
+median throughput below 50% of direct TCP
+candidate round 30
+Direct TCP median 0.274 ms, slowest 0.430 ms
+Portchime median 0.929 ms, slowest 1.422 ms
+Median download 3489.62 and 668.04 MiB/s (19.1%), all bytes equal
+Median upload 3439.33 and 520.25 MiB/s (15.1%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.164, host 1.240).
+median throughput below 50% of direct TCP
+checkpoint round 31
+Direct TCP median 0.231 ms, slowest 0.435 ms
+Portchime median 0.768 ms, slowest 0.962 ms
+Median download 3423.85 and 664.22 MiB/s (19.4%), all bytes equal
+Median upload 3515.06 and 656.01 MiB/s (18.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.170, host 1.218).
+median throughput below 50% of direct TCP
+candidate round 31
+Direct TCP median 0.270 ms, slowest 0.495 ms
+Portchime median 0.899 ms, slowest 1.208 ms
+Median download 3462.63 and 668.28 MiB/s (19.3%), all bytes equal
+Median upload 3377.53 and 498.19 MiB/s (14.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.198, host 1.276).
+median throughput below 50% of direct TCP
+checkpoint round 32
+Direct TCP median 0.279 ms, slowest 0.407 ms
+Portchime median 0.804 ms, slowest 0.965 ms
+Median download 3454.66 and 662.69 MiB/s (19.2%), all bytes equal
+Median upload 3361.87 and 513.12 MiB/s (15.3%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.168, host 1.235).
+median throughput below 50% of direct TCP
+candidate round 32
+Direct TCP median 0.324 ms, slowest 0.585 ms
+Portchime median 0.929 ms, slowest 1.324 ms
+Median download 3430.15 and 658.05 MiB/s (19.2%), all bytes equal
+Median upload 3379.47 and 499.36 MiB/s (14.8%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.194, host 1.256).
+median throughput below 50% of direct TCP
+checkpoint round 33
+Direct TCP median 0.246 ms, slowest 0.469 ms
+Portchime median 0.796 ms, slowest 1.003 ms
+Median download 3433.24 and 680.06 MiB/s (19.8%), all bytes equal
+Median upload 3367.53 and 653.49 MiB/s (19.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.166, host 1.208).
+median throughput below 50% of direct TCP
+candidate round 33
+Direct TCP median 0.254 ms, slowest 0.527 ms
+Portchime median 0.842 ms, slowest 1.044 ms
+Median download 3399.72 and 673.61 MiB/s (19.8%), all bytes equal
+Median upload 3366.30 and 637.32 MiB/s (18.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.137, host 1.226).
+median throughput below 50% of direct TCP
+checkpoint round 34
+Direct TCP median 0.283 ms, slowest 0.451 ms
+Portchime median 0.896 ms, slowest 1.277 ms
+Median download 3476.98 and 675.81 MiB/s (19.4%), all bytes equal
+Median upload 3433.11 and 665.62 MiB/s (19.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.157, host 1.257).
+median throughput below 50% of direct TCP
+candidate round 34
+Direct TCP median 0.299 ms, slowest 0.505 ms
+Portchime median 0.858 ms, slowest 1.167 ms
+Median download 3504.10 and 677.26 MiB/s (19.3%), all bytes equal
+Median upload 3372.48 and 509.30 MiB/s (15.1%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.139, host 1.235).
+median throughput below 50% of direct TCP
+checkpoint round 35
+Direct TCP median 0.245 ms, slowest 0.437 ms
+Portchime median 0.796 ms, slowest 0.999 ms
+Median download 3444.71 and 668.43 MiB/s (19.4%), all bytes equal
+Median upload 3315.72 and 653.36 MiB/s (19.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.156, host 1.210).
+median throughput below 50% of direct TCP
+candidate round 35
+Direct TCP median 0.244 ms, slowest 0.443 ms
+Portchime median 0.799 ms, slowest 1.030 ms
+Median download 3410.44 and 667.65 MiB/s (19.6%), all bytes equal
+Median upload 3422.22 and 647.92 MiB/s (18.9%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.161, host 1.213).
+median throughput below 50% of direct TCP
+checkpoint round 36
+Direct TCP median 0.298 ms, slowest 0.548 ms
+Portchime median 0.881 ms, slowest 1.380 ms
+Median download 3449.00 and 677.79 MiB/s (19.7%), all bytes equal
+Median upload 3330.81 and 644.62 MiB/s (19.4%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.182, host 1.220).
+median throughput below 50% of direct TCP
+candidate round 36
+Direct TCP median 0.245 ms, slowest 0.546 ms
+Portchime median 0.838 ms, slowest 1.108 ms
+Median download 3461.21 and 683.20 MiB/s (19.7%), all bytes equal
+Median upload 3358.25 and 660.62 MiB/s (19.7%), all bytes equal
+Stopped - listener closed. Runner CPU seconds (client 1.146, host 1.218).
+median throughput below 50% of direct TCP
+
+macOS release reader.py, checkpoint bc697e68 and candidate alternated, guest paused
+
+checkpoint round 1
+direct external keepalive False - 2 resets, 28 timeouts, 0 clean EOFs, 1 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+upload external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 6 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 28 resets, 2 timeouts, 0 clean EOFs, 10 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+at least one forwarded reader stalled
+candidate round 1
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+upload external keepalive False - 22 resets, 8 timeouts, 0 clean EOFs, 5 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 7 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 4 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 7 partial payloads
+at least one forwarded reader stalled
+checkpoint round 2
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 2 partial payloads
+upload external keepalive False - 26 resets, 4 timeouts, 0 clean EOFs, 8 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 9 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+at least one forwarded reader stalled
+candidate round 2
+direct external keepalive False - 1 resets, 29 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive False - 26 resets, 4 timeouts, 0 clean EOFs, 1 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 23 resets, 7 timeouts, 0 clean EOFs, 9 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+at least one forwarded reader stalled
+checkpoint round 3
+direct external keepalive False - 1 resets, 29 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive False - 22 resets, 8 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 3 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 26 resets, 4 timeouts, 0 clean EOFs, 4 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 3 partial payloads
+at least one forwarded reader stalled
+candidate round 3
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive False - 23 resets, 7 timeouts, 0 clean EOFs, 8 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 21 resets, 9 timeouts, 0 clean EOFs, 1 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+at least one forwarded reader stalled
+checkpoint round 4
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+upload external keepalive False - 24 resets, 6 timeouts, 0 clean EOFs, 6 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 7 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 24 resets, 6 timeouts, 0 clean EOFs, 3 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+at least one forwarded reader stalled
+candidate round 4
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 8 partial payloads
+upload external keepalive False - 26 resets, 4 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 7 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 15 resets, 15 timeouts, 0 clean EOFs, 4 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 10 partial payloads
+at least one forwarded reader stalled
+checkpoint round 5
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 2 partial payloads
+upload external keepalive False - 26 resets, 4 timeouts, 0 clean EOFs, 9 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 20 resets, 10 timeouts, 0 clean EOFs, 5 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+at least one forwarded reader stalled
+candidate round 5
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive False - 23 resets, 7 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 3 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 7 partial payloads
+at least one forwarded reader stalled
+checkpoint round 6
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 2 partial payloads
+upload external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 2 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 23 resets, 7 timeouts, 0 clean EOFs, 4 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+at least one forwarded reader stalled
+candidate round 6
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 7 partial payloads
+upload external keepalive False - 26 resets, 4 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 1 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 28 resets, 2 timeouts, 0 clean EOFs, 10 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+at least one forwarded reader stalled
+checkpoint round 7
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 3 partial payloads
+upload external keepalive False - 23 resets, 7 timeouts, 0 clean EOFs, 6 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 18 resets, 12 timeouts, 0 clean EOFs, 5 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+at least one forwarded reader stalled
+candidate round 7
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 2 partial payloads
+upload external keepalive False - 26 resets, 4 timeouts, 0 clean EOFs, 5 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 9 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 19 resets, 11 timeouts, 0 clean EOFs, 6 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 6 partial payloads
+at least one forwarded reader stalled
+checkpoint round 8
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 2 partial payloads
+upload external keepalive False - 20 resets, 10 timeouts, 0 clean EOFs, 3 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 6 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+at least one forwarded reader stalled
+candidate round 8
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive False - 25 resets, 5 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 7 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 24 resets, 6 timeouts, 0 clean EOFs, 2 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 3 partial payloads
+at least one forwarded reader stalled
+checkpoint round 9
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+upload external keepalive False - 23 resets, 7 timeouts, 0 clean EOFs, 8 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 4 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 23 resets, 7 timeouts, 0 clean EOFs, 3 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 7 partial payloads
+at least one forwarded reader stalled
+candidate round 9
+direct external keepalive False - 0 resets, 30 timeouts, 0 clean EOFs, 0 partial payloads
+direct external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 2 partial payloads
+upload external keepalive False - 27 resets, 3 timeouts, 0 clean EOFs, 5 partial payloads
+upload external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 5 partial payloads
+Idle 45 s and two 8 MiB transfers paused for 16 s - bytes and EOF verified.
+download external keepalive False - 24 resets, 6 timeouts, 0 clean EOFs, 6 partial payloads
+download external keepalive True - 30 resets, 0 timeouts, 0 clean EOFs, 8 partial payloads
+at least one forwarded reader stalled
+
+Ubuntu host feature suite repeated, candidate then checkpoint (20 runs each, then 30 runs each listing failures)
+
+candidate host suite: 17 passed, 3 failed of 20
+checkpoint host suite: 18 passed, 2 failed of 20
+checkpoint:       1 called `Result::unwrap()` on an `Err` value: "host profile already in use or cannot be locked"
+checkpoint:       1 test host::tests::authentication_precedes_migration_and_readiness ... FAILED
+checkpoint:       1 test result: FAILED. 14 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.04s
+candidate:       4 called `Result::unwrap()` on an `Err` value: "host profile already in use or cannot be locked"
+candidate:       1 test host::tests::authentication_precedes_migration_and_readiness ... FAILED
+candidate:       3 test host::tests::failed_read_after_storage_preserves_the_key_reference ... FAILED
+candidate:       1 test result: FAILED. 13 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s
+candidate:       2 test result: FAILED. 14 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s

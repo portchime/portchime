@@ -9,7 +9,8 @@ use portchime::forward::{Error, Open, Service, forward};
 use portchime::transport::{Endpoint, Route};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, timeout};
 
 const OPEN: Open = Open {
     service: [17; 16],
@@ -130,6 +131,196 @@ async fn no_accept(listener: &TcpListener) {
             .await
             .is_err()
     );
+}
+
+type Control = (SendStream, RecvStream, TcpStream);
+
+/// Returns `None` when the host answers `Busy` without dialing.
+async fn try_open(connection: &Connection, listener: &TcpListener) -> Option<Control> {
+    let (mut tx, mut rx) = connection.open_bi().await.unwrap();
+    tx.write_all(&request()).await.unwrap();
+    let mut status = [9; 5];
+    rx.read_exact(&mut status).await.unwrap();
+    if status == [4, 0, 0, 0, 0] {
+        return None;
+    }
+    assert_eq!(status, OK);
+    let (target, _) = listener.accept().await.unwrap();
+    Some((tx, rx, target))
+}
+
+/// How a session's slots came back after their peers left.
+struct Recovery {
+    controls: Vec<Control>,
+    /// `Busy` replies before the first slot returned.
+    refusals: usize,
+    first: Duration,
+    all: Duration,
+}
+
+/// Holds `count` fresh controls on one session. A retained forwarding slot
+/// answers `Busy`. The limit covers the whole operation, including an open
+/// that hangs instead of being refused.
+async fn recover(
+    connection: &Connection,
+    listener: &TcpListener,
+    count: usize,
+    limit: Duration,
+) -> Recovery {
+    let start = Instant::now();
+    let mut found = Recovery {
+        controls: Vec::new(),
+        refusals: 0,
+        first: Duration::ZERO,
+        all: Duration::ZERO,
+    };
+    let opened = timeout(limit, async {
+        while found.controls.len() < count {
+            if let Some(control) = try_open(connection, listener).await {
+                if found.controls.is_empty() {
+                    found.first = start.elapsed();
+                }
+                found.controls.push(control);
+                continue;
+            }
+            if found.controls.is_empty() {
+                found.refusals += 1;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        opened.is_ok(),
+        "only {} of {count} slots recovered",
+        found.controls.len()
+    );
+    found.all = start.elapsed();
+    found
+}
+
+/// The 33rd request on the full session and a request on a second connection
+/// must both receive `Busy` before any dial.
+async fn expect_full(session: &Connection, second: &Connection, listener: &TcpListener) {
+    timeout(Duration::from_secs(2), reply(session, &request(), 4))
+        .await
+        .expect("same-session overflow must reply Busy");
+    reply(second, &request(), 4).await;
+    no_accept(listener).await;
+}
+
+async fn exchange_markers(controls: Vec<Control>) {
+    for (index, (mut tx, mut rx, mut target)) in controls.into_iter().enumerate() {
+        let marker = [index as u8];
+        tx.write_all(&marker).await.unwrap();
+        tx.finish().unwrap();
+        let mut body = Vec::new();
+        target.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, marker);
+        let answer = [255 - index as u8];
+        target.write_all(&answer).await.unwrap();
+        target.shutdown().await.unwrap();
+        assert_eq!(rx.read_to_end(1).await.unwrap(), answer);
+    }
+}
+
+/// A full session in which every `first` peer has sent one marked byte and
+/// FIN. Every `second` peer has read both and stays open without writing.
+struct HalfClosed {
+    // Dropping the endpoints would close both connections.
+    _pair: Pair,
+    session: Connection,
+    second_connection: Connection,
+    listener: TcpListener,
+    first: Vec<TcpStream>,
+    second: Vec<TcpStream>,
+    forwards: JoinSet<Result<(), Error>>,
+}
+
+impl HalfClosed {
+    async fn fill(client_first: bool) -> Self {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let service = pair.service(listener.local_addr().unwrap());
+        let session = pair.serve(service.clone()).await;
+        let second_connection = pair.serve(service).await;
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        let mut forwards = JoinSet::new();
+        for index in 0..32 {
+            let (app, socket) = sockets(LOCAL).await;
+            let (client, host) = (session.clone(), pair.host_id);
+            forwards.spawn(async move { forward(&client, host, OPEN, socket).await });
+            let (target, _) = listener.accept().await.unwrap();
+            let (mut sender, mut reader) = if client_first {
+                (app, target)
+            } else {
+                (target, app)
+            };
+            sender.write_all(&[index]).await.unwrap();
+            sender.shutdown().await.unwrap();
+            let mut body = Vec::new();
+            reader.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, [index]);
+            first.push(sender);
+            second.push(reader);
+        }
+        let held = Self {
+            _pair: pair,
+            session,
+            second_connection,
+            listener,
+            first,
+            second,
+            forwards,
+        };
+        held.expect_full().await;
+        held
+    }
+
+    async fn expect_full(&self) {
+        expect_full(&self.session, &self.second_connection, &self.listener).await;
+    }
+
+    async fn recover(&self, count: usize) -> Recovery {
+        let found = recover(&self.session, &self.listener, count, Duration::from_secs(5)).await;
+        println!(
+            "{count} slots recovered: first after {:?} and {} refusals, all after {:?}",
+            found.first, found.refusals, found.all
+        );
+        found
+    }
+
+    /// Joins the next `count` client forwards on their own, within a bound,
+    /// and returns how many ended with an interruption.
+    async fn join(&mut self, count: usize) -> usize {
+        let mut interrupted = 0;
+        for _ in 0..count {
+            let joined = timeout(Duration::from_secs(5), self.forwards.join_next()).await;
+            match joined
+                .expect("a client forward stayed open")
+                .unwrap()
+                .unwrap()
+            {
+                Ok(()) => {}
+                Err(Error::Interrupted) => interrupted += 1,
+                Err(error) => panic!("unexpected forward result: {error}"),
+            }
+        }
+        interrupted
+    }
+}
+
+/// A survivor has already read a clean EOF, so the abort of the reverse
+/// direction reaches it when the kernel refuses a later write.
+async fn expect_refused_write(socket: &mut TcpStream) {
+    let start = Instant::now();
+    while let Ok(()) = socket.write_all(b"z").await {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "the survivor's socket stayed open"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[test]
@@ -739,6 +930,164 @@ async fn abandoned_dials_reset_and_release_all_slots() {
             assert!((1..=ROUNDS).contains(&resets));
         };
         tokio::join!(client, target);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reset_after_half_close_frees_every_slot_while_the_other_peer_stays_silent() {
+    timeout(Duration::from_secs(40), async {
+        for client_first in [true, false] {
+            let mut held = HalfClosed::fill(client_first).await;
+            // One sibling stays half-closed and keeps waiting for its reply.
+            let mut waiting = held.first.pop().unwrap();
+            for socket in held.first.drain(..) {
+                socket.set_zero_linger().unwrap();
+                drop(socket);
+            }
+            // The silent peers stay open. Closing or writing to them would
+            // free the very slots under test.
+            let mut controls = held.recover(31).await.controls;
+            held.expect_full().await;
+            // Every client forward must end on its own. A later write from a
+            // survivor could otherwise wake a worker that was still stuck.
+            assert_eq!(held.join(31).await, 31);
+
+            let mut late = held.second.pop().unwrap();
+            late.write_all(b"late").await.unwrap();
+            late.shutdown().await.unwrap();
+            let mut body = Vec::new();
+            waiting.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"late");
+            assert_eq!(held.join(1).await, 0);
+            controls.extend(held.recover(1).await.controls);
+            held.expect_full().await;
+            exchange_markers(controls).await;
+
+            for socket in &mut held.second {
+                expect_refused_write(socket).await;
+            }
+            no_accept(&held.listener).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn late_replies_reach_silent_half_closed_peers(client_first: bool) {
+    let mut held = HalfClosed::fill(client_first).await;
+    // Portchime probes each TCP leg after five idle seconds. Wait past the
+    // first probes so that an idle but healthy reader is exercised.
+    sleep(Duration::from_secs(8)).await;
+    held.expect_full().await;
+    for (index, (reader, writer)) in held.first.iter_mut().zip(&mut held.second).enumerate() {
+        let answer = [index as u8; 3];
+        writer.write_all(&answer).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, answer);
+    }
+    assert_eq!(held.join(32).await, 0);
+    no_accept(&held.listener).await;
+}
+
+#[tokio::test]
+async fn silent_half_closed_peers_keep_their_slots_and_receive_late_replies() {
+    timeout(Duration::from_secs(40), async {
+        tokio::join!(
+            late_replies_reach_silent_half_closed_peers(true),
+            late_replies_reach_silent_half_closed_peers(false)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_close_after_half_close_holds_its_slot_until_a_late_write_is_refused() {
+    timeout(Duration::from_secs(40), async {
+        for client_first in [true, false] {
+            let mut held = HalfClosed::fill(client_first).await;
+            // An ordinary close after FIN puts nothing more on the wire, so it
+            // looks like a peer that still waits. Silence must not free a slot.
+            held.first.clear();
+            sleep(Duration::from_secs(2)).await;
+            held.expect_full().await;
+
+            // The closed peer's kernel answers the first late byte with a
+            // reset. These bytes are test data, never a liveness probe.
+            for socket in &mut held.second {
+                socket.write_all(b"r").await.unwrap();
+            }
+            let controls = held.recover(32).await.controls;
+            held.expect_full().await;
+            assert_eq!(held.join(32).await, 32);
+            exchange_markers(controls).await;
+            no_accept(&held.listener).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+// The next two tests end many streams on one session by a reset. They pass
+// on their own, and the lab's registration check runs them against an
+// instrumented transport to count what each stream leaves behind.
+#[tokio::test]
+async fn repeated_local_resets_leave_the_session_usable() {
+    timeout(Duration::from_secs(40), async {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let conn = pair
+            .serve(pair.service(listener.local_addr().unwrap()))
+            .await;
+        for client_first in [true, false] {
+            for _ in 0..100 {
+                let (mut app, socket) = sockets(LOCAL).await;
+                let proxy = forward(&conn, pair.host_id, OPEN, socket);
+                let exchange = async {
+                    let (mut target, _) = listener.accept().await.unwrap();
+                    exchange_prefix(&mut app, &mut target).await;
+                    let (abort, mut survivor) = if client_first {
+                        (app, target)
+                    } else {
+                        (target, app)
+                    };
+                    abort.set_zero_linger().unwrap();
+                    drop(abort);
+                    expect_reset(&mut survivor).await;
+                };
+                assert_eq!(tokio::join!(proxy, exchange).0, Err(Error::Interrupted));
+            }
+        }
+        open(&conn, &listener).await;
+        no_accept(&listener).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn client_resets_without_a_stop_reset_every_target() {
+    timeout(Duration::from_secs(40), async {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let conn = pair
+            .serve(pair.service(listener.local_addr().unwrap()))
+            .await;
+        // Keep each receiver so that the client never stops the host's sender.
+        let mut receivers = Vec::new();
+        for _ in 0..100 {
+            let (mut tx, mut rx, mut target) = open(&conn, &listener).await;
+            tx.reset(1u32.into()).unwrap();
+            assert!(rx.read(&mut [0]).await.is_err());
+            expect_reset(&mut target).await;
+            receivers.push(rx);
+        }
+        open(&conn, &listener).await;
+        no_accept(&listener).await;
     })
     .await
     .unwrap();
