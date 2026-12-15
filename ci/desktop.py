@@ -313,6 +313,16 @@ def mac_store():
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
     ]
     security.SecKeychainDelete.argtypes = [ctypes.c_void_p]
+
+    class Settings(ctypes.Structure):
+        # SecKeychainSettings from Security/SecKeychain.h, version 1.
+        _fields_ = [
+            ("version", ctypes.c_uint32), ("lock_on_sleep", ctypes.c_ubyte),
+            ("use_interval", ctypes.c_ubyte), ("seconds", ctypes.c_uint32),
+        ]
+
+    for operation in (security.SecKeychainSetSettings, security.SecKeychainCopySettings):
+        operation.argtypes = [ctypes.c_void_p, ctypes.POINTER(Settings)]
     password = os.urandom(32).hex().encode()
     ref = ctypes.c_void_p()
     path = str(Path.cwd() / "desktop.keychain")
@@ -321,6 +331,20 @@ def mac_store():
     )
     require(status == 0, "Could not create disposable Keychain")
     try:
+        # Two minutes for pairing and three 180-second grant prompts can
+        # outlast the five-minute idle lock. Keep sleep and idle locking
+        # enabled on this disposable store, with time for operator input.
+        settings = Settings(1, True, True, 900)
+        require(
+            security.SecKeychainSetSettings(ref, ctypes.byref(settings)) == 0,
+            "Could not configure disposable Keychain",
+        )
+        actual = Settings(1)
+        require(
+            security.SecKeychainCopySettings(ref, ctypes.byref(actual)) == 0
+            and actual.lock_on_sleep and actual.seconds == settings.seconds,
+            "Could not verify disposable Keychain settings",
+        )
         files = [Path(path + "-db"), Path(path)]
         selected = [file for file in files if file.is_file() and not file.is_symlink()]
         require(len(selected) == 1, "Could not select disposable Keychain")

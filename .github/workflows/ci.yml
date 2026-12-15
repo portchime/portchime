@@ -102,6 +102,8 @@ jobs:
         run: |
           cargo build --frozen -p portchime --features desktop
           python3 -B ci/desktop.py target/debug/portchime
+          python3 -B -m unittest discover -s lab/physical
+          python3 -B lab/physical/rehearse.py --exe target/debug/portchime
 
       - name: Exercise the private relay separately to isolate server features
         if: matrix.features == 'network'

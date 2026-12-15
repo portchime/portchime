@@ -35,6 +35,11 @@ impl Session {
         bind: IpAddr,
         route: SocketAddr,
     ) -> Result<Self> {
+        if bind.is_ipv4() != route.is_ipv4() || bind.is_loopback() != route.ip().is_loopback() {
+            return Err(
+                "use --bind with a local address matching the route's IP family and loopback scope",
+            );
+        }
         let (key, host) = crate::host::client_keys(directory, label)?;
         let endpoint = Endpoint::bind(key, host, Route::Direct((bind, 0).into()))
             .await
@@ -75,7 +80,10 @@ impl Session {
                 Some(result) = workers.join_next(), if !workers.is_empty() => {
                     match result {
                         Err(_) => return Err(INTERRUPTED),
-                        Ok(Err(Error::Denied)) => return Err(DENIED),
+                        Ok(Err(Error::Denied)) => {
+                            let _ = writeln!(std::io::stderr(), "Host refused Open on the active session.");
+                            return Err(DENIED);
+                        }
                         Ok(Err(error)) => {
                             let _ = writeln!(std::io::stderr(), "error: {error}");
                         }
@@ -206,6 +214,44 @@ mod tests {
         timeout(Duration::from_secs(5), check_fixed_ports())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn incompatible_bind_is_rejected_before_profile_access() {
+        for route in ["[::1]:1234", "192.0.2.2:1234"] {
+            let error = Session::connect(
+                Path::new(""),
+                "unused",
+                "127.0.0.1".parse().unwrap(),
+                route.parse().unwrap(),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(error.contains("--bind"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn fixed_listener_respects_wildcard_reservations_without_connecting() {
+        // Bind only. No service is exposed on any external interface.
+        for (any, ip) in [("0.0.0.0:0", "127.0.0.1"), ("[::]:0", "::1")] {
+            let any: SocketAddr = any.parse().unwrap();
+            let reserved = if any.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            }
+            .unwrap();
+            reserved.set_reuseaddr(true).unwrap();
+            reserved.bind(any).unwrap();
+            let address =
+                SocketAddr::new(ip.parse().unwrap(), reserved.local_addr().unwrap().port());
+            assert_eq!(fixed_listener(address).unwrap_err(), UNAVAILABLE);
+            drop(reserved);
+            assert!(fixed_listener(address).is_ok());
+        }
     }
 
     async fn check_fixed_ports() {

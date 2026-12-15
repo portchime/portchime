@@ -5,6 +5,8 @@ use rusqlite::OptionalExtension;
 use super::*;
 use crate::forward::Open;
 
+pub(crate) const UNCONFIRMED: &str =
+    "repeat desktop pairing from the trusted host display with the existing profiles and labels";
 pub(crate) const STALE: &str =
     "the device or service is missing or has changed. Check status before granting access";
 
@@ -61,7 +63,7 @@ pub(super) fn invalidate(tx: &Transaction<'_>) -> Result<usize> {
     // follows a restart and there are no live workers to cancel.
     tx.execute(
         "DELETE FROM grants WHERE NOT EXISTS (
-            SELECT 1 FROM current_grants WHERE id = grants.id
+            SELECT 1 FROM current_grants JOIN confirmed_peers ON peer = public_key WHERE id = grants.id
          )",
         [],
     )
@@ -110,7 +112,7 @@ impl State {
     pub(crate) fn paired(&self, key: &[u8; 32]) -> Result<bool> {
         self.0
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM peers WHERE public_key = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM peers JOIN confirmed_peers USING(public_key) WHERE public_key = ?1)",
                 [key],
                 |row| row.get(0),
             )
@@ -119,6 +121,9 @@ impl State {
 
     pub(crate) fn preview(&self, label: &str, name: &str) -> Result<Preview> {
         let peer = self.peer(label)?.ok_or(STALE)?;
+        if !self.paired(&peer)? {
+            return Err(UNCONFIRMED);
+        }
         let (service, revision, address) = self
             .0
             .query_row(
@@ -146,7 +151,8 @@ impl State {
         let inserted = tx
             .execute(
                 "INSERT INTO grants (id, peer, service, revision)
-                 SELECT ?1, p.public_key, s.id, s.revision FROM peers p, services s
+                 SELECT ?1, p.public_key, s.id, s.revision
+                 FROM peers p JOIN confirmed_peers USING(public_key) CROSS JOIN services s
                  WHERE p.label = ?2 AND p.public_key = ?3
                    AND s.active = 1 AND s.name = ?4 AND s.id = ?5
                    AND s.revision = ?6 AND s.address = ?7
@@ -335,7 +341,11 @@ mod tests {
                      PRAGMA user_version = 3;",
                 )
                 .unwrap();
-            let before = state.preview("phone", "code");
+            let before = if services.is_empty() {
+                None
+            } else {
+                Some(super::super::tests::record(&state, "code"))
+            };
             drop(state);
 
             let mut state = State::open(&path).unwrap();
@@ -348,13 +358,19 @@ mod tests {
                 profile.public_key
             );
             assert!(matches!(state.profile(&dir, &dir), Err(WRONG_BINDING)));
-            assert!(state.preview("phone", "code") == before);
+            assert!(!state.paired(&PHONE).unwrap());
+            assert!(matches!(state.preview("phone", "code"), Err(UNCONFIRMED)));
             assert_eq!(state.peer("phone"), Ok(Some(PHONE)));
             assert_eq!(state.confirmed_peer("phone"), Ok(None));
             assert_eq!(state.save_peer(&OTHER, "phone"), Err(PEER_CONFLICT));
             assert_eq!(state.confirmed_peer("phone"), Ok(None));
             state.save_peer(&PHONE, "phone").unwrap();
             assert_eq!(state.confirmed_peer("phone"), Ok(Some(PHONE)));
+            assert!(state.paired(&PHONE).unwrap());
+            if let Some((id, revision)) = before {
+                let restored = state.preview("phone", "code").unwrap();
+                assert_eq!((restored.service, restored.revision), (id, revision));
+            }
             let approved: i64 = state
                 .0
                 .query_row("SELECT approved_at FROM peers", [], |row| row.get(0))

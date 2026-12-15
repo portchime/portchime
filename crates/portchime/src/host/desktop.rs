@@ -1,8 +1,8 @@
 //! Owner-only requests on the profile's authenticated Unix socket.
 
 use super::*;
-use crate::policy::STOPPED;
-use crate::state::STALE;
+use crate::policy::{STOPPED, WRONG_KEY};
+use crate::state::{STALE, UNCONFIRMED};
 use crate::transport::Sessions;
 use std::net::SocketAddr;
 use std::thread;
@@ -80,6 +80,8 @@ impl Host {
             Err(STALE) => (1, &[][..]),
             Err(STOPPED) => (2, &[][..]),
             Err(UNAPPLIED) => (3, &[][..]),
+            Err(WRONG_KEY) => (5, &[][..]),
+            Err(UNCONFIRMED) => (6, &[][..]),
             _ => (4, &[][..]),
         };
         let _ = stream
@@ -188,6 +190,8 @@ fn call(directory: &Path, op: u8, names: &[&str], proof: &[u8]) -> Result<Vec<u8
         1 => Err(STALE),
         2 => Err(STOPPED),
         3 => Err(UNAPPLIED),
+        5 => Err(WRONG_KEY),
+        6 => Err(UNCONFIRMED),
         _ => Err(INTERRUPTED),
     }
 }

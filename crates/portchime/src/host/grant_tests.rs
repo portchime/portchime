@@ -346,6 +346,11 @@ async fn concurrent_admissions_share_capacity_across_services_and_connections() 
         let fifth = d.connect().await;
         assert_eq!(list(&fifth, None).await.len(), 2);
         assert_eq!(desktop::revoke(d.dir(), "phone", "code"), Ok(true));
+        // Data slots are available again, but the fifth session is still
+        // reserved for control traffic.
+        let (_send, mut reply) = request(&fifth, web).await;
+        assert_eq!(Status::read(&mut reply).await, Ok(Status::Busy));
+        quiet(&d.web).await;
         for (id, _, recv, target) in &mut active {
             if *id == code {
                 assert!(recv.received_reset().await.unwrap().is_some());

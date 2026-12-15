@@ -14,6 +14,8 @@ use crate::protocol::session::{Status, page};
 use crate::state::{Catalog, PEER_CONFLICT, Preview, Result, STALE, State};
 
 pub(crate) const STOPPED: &str = "profile stopped. Check storage, restart without --session, verify status, and repeat the change before serving";
+pub(crate) const WRONG_KEY: &str =
+    "client key does not match the paired device. Check the client's identity display";
 const TEARDOWN: Duration = Duration::from_millis(1500);
 const HOST_LIMIT: usize = 128;
 const PEER_LIMIT: usize = 32;
@@ -30,7 +32,7 @@ pub(crate) struct Owner {
     state: State,
     stopped: bool,
     pending: Option<([u8; 16], Preview)>,
-    sessions: HashMap<usize, Connection>,
+    sessions: HashMap<u64, Connection>,
     streams: HashMap<u64, Work>,
     next: u64,
 }
@@ -122,8 +124,11 @@ impl Policy {
     pub fn grant(&self, label: &str, name: &str, token: [u8; 16], key: Key) -> Result<Open> {
         self.change(|owner| {
             let (issued, preview) = owner.pending.take().ok_or(STALE)?;
-            if token != issued || key != preview.peer {
+            if token != issued {
                 return Err(STALE);
+            }
+            if key != preview.peer {
+                return Err(WRONG_KEY);
             }
             owner.state.grant(label, name, preview)
         })
@@ -160,7 +165,7 @@ impl Policy {
         let mut owner = self.lock()?;
         let result = write(&mut owner);
         owner.pending = None;
-        if matches!(result, Err(STALE)) {
+        if matches!(result, Err(STALE | WRONG_KEY)) {
             return result;
         }
         if result.is_err() || owner.invalidate().is_err() {
@@ -228,7 +233,10 @@ impl Policy {
             return None;
         }
         let control_only = count >= 4 || owner.sessions.len() >= 64;
-        let id = connection.stable_id();
+        // A detached worker can outlive the transport after unpair. Its
+        // registration must not remove a later connection at the same address.
+        let id = owner.next;
+        owner.next += 1;
         owner.sessions.insert(id, connection.clone());
         Some(Session {
             policy: self.clone(),
@@ -241,7 +249,7 @@ impl Policy {
 
 pub(crate) struct Session {
     policy: Arc<Policy>,
-    id: usize,
+    id: u64,
     peer: Key,
     control_only: bool,
 }
@@ -396,8 +404,7 @@ mod tests {
     use super::*;
     use crate::state::Profile;
 
-    #[test]
-    fn a_cancelled_worker_cannot_promote_or_release_the_owner_before_teardown() {
+    fn held_worker() -> (tempfile::TempDir, Opening, oneshot::Receiver<()>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("db");
@@ -436,6 +443,32 @@ mod tests {
             policy: policy.clone(),
             id: 0,
             target,
+        };
+        (dir, opening, cancelled)
+    }
+
+    #[test]
+    fn teardown_timeout_stops_the_profile_even_after_removal_commits() {
+        let (_dir, opening, cancelled) = held_worker();
+        let policy = opening.policy.clone();
+        let start = std::time::Instant::now();
+        assert_eq!(policy.revoke("phone", "code"), Err(STOPPED));
+        assert!(start.elapsed() >= TEARDOWN);
+        cancelled.blocking_recv().unwrap();
+        assert!(!opening.promote());
+        drop(opening);
+        assert!(matches!(policy.preview("phone", "code"), Err(STOPPED)));
+        assert!(matches!(policy.status(), Err(STOPPED)));
+    }
+
+    #[test]
+    fn a_cancelled_worker_cannot_promote_or_release_the_owner_before_teardown() {
+        let (_dir, opening, cancelled) = held_worker();
+        let policy = opening.policy.clone();
+        let (peer, selector) = {
+            let owner = policy.lock().unwrap();
+            let work = &owner.streams[&opening.id];
+            (work.peer, work.selector)
         };
         let owner = policy.clone();
         let worker = std::thread::spawn(move || owner.revoke("phone", "code"));

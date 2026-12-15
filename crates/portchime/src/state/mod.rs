@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 #[cfg(feature = "desktop")]
 mod grants;
 #[cfg(feature = "desktop")]
-pub(crate) use grants::{Preview, STALE};
+pub(crate) use grants::{Preview, STALE, UNCONFIRMED};
 
 pub(crate) type Catalog = BTreeMap<String, SocketAddr>;
 pub(crate) type Result<T> = std::result::Result<T, &'static str>;
@@ -263,7 +263,7 @@ mod tests {
         state
     }
 
-    fn record(state: &State, name: &str) -> ([u8; 16], i64) {
+    pub(super) fn record(state: &State, name: &str) -> ([u8; 16], i64) {
         state
             .0
             .query_row(

@@ -200,6 +200,8 @@ pub struct Host {
     pairing: crate::pairing::Server,
     #[cfg(feature = "desktop")]
     sessions: Option<desktop::Listener>,
+    #[cfg(feature = "desktop")]
+    removed_on_start: usize,
     #[cfg(not(feature = "network"))]
     _state: State,
     _lock: File,
@@ -236,7 +238,7 @@ impl Host {
         let _identity = verify(&profile, load)?;
         #[cfg(feature = "network")]
         let key = _identity.transport_key()?;
-        state.activate(&services)?;
+        let _removed = state.activate(&services)?;
         if stale {
             fs::remove_file(&socket).map_err(|_| SOCKET_ERROR)?;
         }
@@ -252,10 +254,17 @@ impl Host {
             pairing: crate::pairing::Server::new(key, state),
             #[cfg(feature = "desktop")]
             sessions: None,
+            #[cfg(feature = "desktop")]
+            removed_on_start: _removed,
             #[cfg(not(feature = "network"))]
             _state: state,
             _lock: lock,
         })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn removed_on_start(&self) -> usize {
+        self.removed_on_start
     }
 
     pub fn service_count(&self) -> usize {

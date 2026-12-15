@@ -166,12 +166,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     };
                     let host = start(&directory, &cli.config)?;
                     #[cfg(feature = "desktop")]
+                    if host.removed_on_start() > 0 {
+                        eprintln!(
+                            "Grants removed during startup reconciliation: {}",
+                            host.removed_on_start()
+                        );
+                    }
+                    #[cfg(feature = "desktop")]
                     let host = if let Some(address) = session {
                         let mut host = host;
                         host.enable_sessions(address)?;
+                        let count = host.service_count();
+                        let suffix = if count == 1 { "" } else { "s" };
                         println!(
-                            "Host ready ({} active services). Direct sessions enabled.",
-                            host.service_count()
+                            "Host ready ({count} active service{suffix}). Direct sessions enabled."
                         );
                         host
                     } else {

@@ -9,7 +9,7 @@ The default executable remains offline. The `host,network` build supports [pairi
 **Use separate profiles and disposable key stores for testing.** A build without desktop support cannot reopen a version 4 database. Keep the original database and key store together if recovery is needed. Restoring an older database could restore access that the owner revoked.
 
 1. Transfer the private invitation directly from the trusted host display (or over an independently authenticated, confidential channel) because the invitation supplies the host key. Compare all eight digits on both screens and enter the other device's code only if they match. The separate host IP check limits where the client connects. It cannot establish who supplied the invitation.
-2. Repeat pairing with the same protected profiles and labels for an upgraded client. Omit `--create-profile` because the key must stay the same. Earlier records do not establish how the invitation arrived, so the desktop client requires a completed desktop enrollment before reconnecting. A retry creates no additional grants.
+2. Repeat pairing with the same protected profiles and labels for an upgraded client. Omit `--create-profile` because the key must stay the same. Earlier records do not establish how the invitation arrived, so both devices require completed desktop enrollment before the host grants access or the client reconnects. A retry creates no additional grants.
 3. Run `identity` on the intended client's private terminal. For each grant, verify the alias, destination, and revision on the host, then enter the full client public key from that terminal. A label or the short pairing code alone cannot authorize a grant. A replacement grant closes the previous forwards and issues a fresh ID.
 
 ## Reproducing the Demo
@@ -63,5 +63,9 @@ The host has one profile lock, protected identity, SQLite connection, and policy
 | `unpair phone` | Cancel any pending enrollment before removing the peer so an earlier vote cannot restore it. All grants and sessions for that key end. Pair again before issuing fresh grants. |
 | Interrupted route or owner command | Discard interrupted application streams. Check `status` before retrying an owner change because the commit may already have completed. Reconnect explicitly and use current IDs. |
 | Commit failure | Service stops for the profile. Repair storage, start with `host run` without `--session`, check `status`, repeat the failed change, and verify the result before enabling sessions. A previous grant can still be on disk. |
+
+For a LAN session, supply `--bind` on both `list` and `open` because the default client address is IPv4 loopback. Use the same address family and loopback scope as the approved route. Each invocation creates a separate session. Four simultaneous forwards share 32 stream slots per device. A fifth session is reserved for control requests so that List remains available. A fifth `open` can bind locally but receives Busy for every Open on that session. A sixth session is refused until one closes.
+
+A missing selector fails locally before Open. A denial on a running listener also prints `Host refused Open on the active session.` because the client received a host response. If teardown takes longer than 1.5 seconds, the owner fails the operation and stops the profile, including other sessions. Check the committed policy before restarting with network access.
 
 Note that revocation cannot retract delivered bytes, reverse an application action, or invalidate an independent application credential. Keep invitations, comparison codes, keys, and private prompts out of diagnostic output.

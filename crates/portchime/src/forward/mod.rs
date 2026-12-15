@@ -105,6 +105,22 @@ impl Listener {
         if address.port() != 0 {
             socket.set_reuseaddr(true)?;
         }
+        // On macOS SO_REUSEADDR can shadow a wildcard reservation. Bind
+        // the wildcard without listening while claiming the exact address.
+        // A connect probe would create an accept in another application.
+        #[cfg(target_os = "macos")]
+        let _reservation = if address.port() != 0 {
+            let reservation = tcp_socket(address)?;
+            reservation.set_reuseaddr(true)?;
+            let any = match address {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+            };
+            reservation.bind(SocketAddr::new(any, address.port()))?;
+            Some(reservation)
+        } else {
+            None
+        };
         socket.bind(address)?;
         let listener = socket.listen(1024)?;
         if !loopback(listener.local_addr()?) {
