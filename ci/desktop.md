@@ -22,9 +22,13 @@ The [CLI check](desktop.py) runs the actual executable in a temporary directory.
    cargo fetch --locked
    cargo build --release --frozen -p portchime --features desktop
    python3 -B ci/desktop.py target/release/portchime
+   python3 -B -m unittest discover -s lab/desktop
+   python3 -B -m lab.desktop.run target/release/portchime
    ```
 
    The fixture pairs with zero grants, rejects the wrong key, grants only `code`, and verifies zero TCP accepts for `web` on denial. After both grants, it exchanges a masked WebSocket frame and an HTTP response. A successful revoke must close the old WebSocket, keep a fresh marker out of the target, and preserve both ends of the original HTTP connection. It checks a new request over the original session, restart, replacement, and unpair.
+
+   The [independent lab](../lab/desktop/README.md) uses the same executable with its own targets, profiles, and acceptance checks. Its controls deliberately reconnect HTTP, deliver a partial frame, and leave a socket idle so that a successful response or a quiet connection cannot conceal a failure. Note that the lab also checks the host's denial on the retained session because a fresh command can refuse an old handle locally.
 
 2. Run the Rust suite separately so that the protocol and cancellation checks do not depend on the Python fixture. The held dial stops after TCP connect and before promotion. The target can therefore accept a socket, but the opening cannot send success or application bytes after cancellation. A deferred SQLite constraint forces an error at commit. The tests also exercise simultaneous opens on four connections, real wire denials, and reuse of the requested IPv4 and IPv6 ports after an orderly close.
 

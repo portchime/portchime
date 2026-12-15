@@ -153,7 +153,8 @@ def pair(exe):
     with (
         private_command(exe, "server", "pair", "approve", "--label", "phone") as owner,
         private_command(
-            exe, "client", "pair", "join", "--create-profile", "--label", "laptop"
+            exe, "client", "pair", "join", "--create-profile",
+            "--host", LOCAL[0], "--label", "laptop",
         ) as guest,
     ):
         guest.wait_for(b"Enter the invitation (input hidden) ")
@@ -193,6 +194,7 @@ def catalog(key):
 
 
 def grant(exe, name, destination, key):
+    require(identity(exe) == key, "Client identity changed before grant")
     with private_command(exe, "server", "grant", "phone", name) as screen:
         screen.wait_for(b"Enter the client key to grant access (input hidden) ")
         preview = (
@@ -216,16 +218,23 @@ def listing(data):
     return entries
 
 
+def check_host_denial(returncode, stdout, stderr):
+    # A fresh command can report access denied based on List alone.
+    refusal = b"Host refused Open on the active session.\n" + DENIED
+    # The revoked stream can report its reset before the listener retries.
+    require(
+        returncode == 1
+        and not stdout
+        and stderr in (refusal, b"error: forward interrupted\n" + refusal),
+        "Missing host denial on the original session",
+    )
+
+
 def denied_retry(listener, process):
-    # The running listener submits an Open on its original session. A new
-    # invocation can decline the same selector based on List alone.
     with socket.create_connection(listener, LIMIT) as retry:
         expect_closed(retry)
     stdout, stderr = process.communicate(timeout=LIMIT)
-    require(
-        process.returncode == 1 and not stdout and stderr.endswith(DENIED),
-        "The original forward did not report access denied",
-    )
+    check_host_denial(process.returncode, stdout, stderr)
 
 
 class Desktop:

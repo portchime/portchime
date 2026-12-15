@@ -5,10 +5,10 @@ The desktop acceptance lab verifies that revoking `code` stops an active WebSock
 ## Run the Lab
 
 1. Use a trusted Portchime executable built with the `desktop` feature because the lab creates profiles and grants access to two disposable loopback services. The lab uses Python 3.9 or later and creates a separate Keychain on macOS. On Linux, install `dbus-daemon` and `gnome-keyring` so that the lab can start a private Secret Service.
-2. From the repository root, supply the executable path so that the lab can exercise a build in another worktree.
+2. From the repository root, supply the same executable used for the [desktop CLI check](../../ci/desktop.md#reproducing-the-demo) so that both checks exercise the same build. An absolute path also works for a build in another worktree.
 
    ```sh
-   python3 -B -m lab.desktop.run ../portchime-p06-desktop/target/release/portchime
+   python3 -B -m lab.desktop.run target/release/portchime
    ```
 
 3. Check for `Desktop acceptance passed` and exit status 0. A failed check stops the run. The lab closes the sockets, stops its child processes, and removes the temporary profiles and key store on exit. Use Ctrl+C to interrupt a run so that cleanup can finish.
@@ -19,7 +19,9 @@ The desktop acceptance lab verifies that revoking `code` stops an active WebSock
 - **After revocation** - The command must confirm removal within two seconds. The lab tries a fresh masked frame on the original WebSocket and requires both ends to close with zero additional bytes at the target. Note that the local write can complete before the client learns of the closure. Both the running listener and a fresh command must report denial, and the HTTP target must receive the next marker on connection `#1`.
 - **After restart** - Only `web` remains available. A fresh grant must allow a new WebSocket while the old handle still fails. Each target should finish with two accepts. Connection `#2` is intentional after restart.
 
-The lab transfers the invitation between private terminals, compares both codes, and verifies the client's full public key and the grant destination. Only the test markers and connection numbers appear in the traffic summary. Note that a fresh CLI command checks the service list before binding. The retry on the running listener exercises a new Open on the existing session.
+The lab transfers the entire invitation between private terminals, supplies the expected loopback address separately, compares all eight digits, and enters the other terminal's code on each side. Before each grant, the lab reads the full key from the client's terminal again, compares it with the verified key, and checks the service, destination, and revision. Only the test markers and connection numbers appear in the traffic summary.
+
+Note that a fresh command can reject a selector based on the service list alone. The retry on the running listener must also report that the host refused Open on the existing session so that a local denial cannot satisfy both checks.
 
 ## Test the Fixtures
 
