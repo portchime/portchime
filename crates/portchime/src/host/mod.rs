@@ -4,7 +4,11 @@ mod code;
 pub use code::InvitationCode;
 #[cfg(feature = "network")]
 pub(crate) use code::PrivateCode;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 mod identity;
+#[cfg(all(test, feature = "desktop"))]
+mod load_tests;
 mod paths;
 
 use std::fs::{self, File, OpenOptions};
@@ -194,6 +198,8 @@ pub struct Host {
     // Close SQLite before releasing the directory lock.
     #[cfg(feature = "network")]
     pairing: crate::pairing::Server,
+    #[cfg(feature = "desktop")]
+    sessions: Option<desktop::Listener>,
     #[cfg(not(feature = "network"))]
     _state: State,
     _lock: File,
@@ -244,6 +250,8 @@ impl Host {
             services,
             #[cfg(feature = "network")]
             pairing: crate::pairing::Server::new(key, state),
+            #[cfg(feature = "desktop")]
+            sessions: None,
             #[cfg(not(feature = "network"))]
             _state: state,
             _lock: lock,
@@ -254,7 +262,7 @@ impl Host {
         self.services.len()
     }
 
-    /// Serves a single fixed-size request per authenticated connection.
+    /// Serves a single bounded request per authenticated connection.
     pub fn serve(self) -> Result<()> {
         #[cfg(feature = "network")]
         let mut host = self;
@@ -293,6 +301,8 @@ impl Host {
                     let _ = stream.write_all(&[STOP]);
                     return Ok(());
                 }
+                #[cfg(feature = "desktop")]
+                op @ desktop::PREVIEW..=desktop::REPORT => host.manage(op, stream)?,
                 #[cfg(feature = "network")]
                 op => host.pairing.handle(op, stream),
                 #[cfg(not(feature = "network"))]
@@ -560,3 +570,18 @@ mod tests {
 
 #[cfg(all(test, feature = "network"))]
 mod pairing_tests;
+
+#[cfg(feature = "desktop")]
+pub(crate) fn client_keys(
+    directory: &Path,
+    label: &str,
+) -> Result<(iroh::SecretKey, iroh::EndpointId)> {
+    // A foreground forward holds an immutable pin. Release the exclusive
+    // profile lock before network I/O so another service can run concurrently.
+    let client = ClientProfile::open(directory, false)?;
+    let peer = client.state.confirmed_peer(label)?.ok_or(
+        "host not confirmed for desktop. Repeat pairing directly from the trusted host display",
+    )?;
+    let host = iroh::EndpointId::from_bytes(&peer).map_err(|_| "invalid paired host key")?;
+    Ok((client.key, host))
+}

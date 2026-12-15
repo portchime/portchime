@@ -1,6 +1,8 @@
-//! Unstable, in-memory forwarding for the unpublished lab and integration tests.
-//! This module has no persistent enrollment or grant store. Only connections
-//! admitted by [crate::transport::Endpoint] are supported.
+//! Loopback TCP forwarding over admitted sessions. The unpublished lab's
+//! single in-memory Service is independent of the desktop policy owner.
+
+#[cfg(feature = "desktop")]
+pub(crate) mod desktop;
 
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
@@ -98,6 +100,11 @@ impl Listener {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let socket = tcp_socket(address)?;
+        // Allow a fixed port to be rebound after an orderly close leaves
+        // accepted connections in TIME_WAIT. Never share a live listener.
+        if address.port() != 0 {
+            socket.set_reuseaddr(true)?;
+        }
         socket.bind(address)?;
         let listener = socket.listen(1024)?;
         if !loopback(listener.local_addr()?) {
@@ -205,42 +212,55 @@ impl Service {
             connection.close(1u32.into(), b"busy");
             return Err(Error::Busy);
         };
-        // Keep the transport's handshake and pairing limits independent of
-        // forwarding. Extra credit admits a control reply, never a TCP dial.
-        connection.set_max_concurrent_bi_streams(SESSION_CREDIT.into());
-        let mut workers = JoinSet::new();
-        let mut violations = 0;
-        loop {
-            tokio::select! {
-                biased;
-                result = workers.join_next(), if !workers.is_empty() => {
-                    match result {
-                        Some(Ok(Err(Error::Invalid))) => {
-                            violations += 1;
-                            if violations >= 3 {
-                                connection.close(1u32.into(), b"invalid");
-                                return Err(Error::Invalid);
-                            }
-                        }
-                        Some(Err(_)) => return Err(Error::Interrupted),
-                        _ => {}
-                    }
-                }
-                incoming = connection.accept_bi(), if workers.len() < SESSION_CREDIT as usize => {
-                    let (send, recv) = incoming.map_err(|_| Error::Interrupted)?;
-                    let mut stream = Stream::new(send, recv);
-                    let peer = connection.remote_id();
-                    let service = self.clone();
-                    workers.spawn(async move {
-                        let Ok(_slot) = service.streams.try_acquire() else {
-                            stream.reject(Status::Busy).await;
-                            return Err(Error::Busy);
-                        };
-                        stream.handle(peer, &service).await
-                    });
-                }
-                _ = connection.closed() => return Err(Error::Interrupted),
+        let service = self.clone();
+        let peer = connection.remote_id();
+        serve_connection(connection, move |mut stream| {
+            let service = service.clone();
+            async move {
+                let Ok(_slot) = service.streams.try_acquire() else {
+                    stream.reject(Status::Busy).await;
+                    return Err(Error::Busy);
+                };
+                stream.handle(peer, &service).await
             }
+        })
+        .await
+    }
+}
+
+async fn serve_connection<F>(
+    connection: Connection,
+    dispatch: impl Fn(Stream) -> F,
+) -> Result<(), Error>
+where
+    F: Future<Output = Result<(), Error>> + Send + 'static,
+{
+    // Keep the transport's handshake and pairing limits independent of
+    // forwarding. Extra credit admits a control reply, never a TCP dial.
+    connection.set_max_concurrent_bi_streams(SESSION_CREDIT.into());
+    let mut workers = JoinSet::new();
+    let mut violations = 0;
+    loop {
+        tokio::select! {
+            biased;
+            result = workers.join_next(), if !workers.is_empty() => {
+                match result {
+                    Some(Ok(Err(Error::Invalid))) => {
+                        violations += 1;
+                        if violations >= 3 {
+                            connection.close(1u32.into(), b"invalid");
+                            return Err(Error::Invalid);
+                        }
+                    }
+                    Some(Err(_)) => return Err(Error::Interrupted),
+                    _ => {}
+                }
+            }
+            incoming = connection.accept_bi(), if workers.len() < SESSION_CREDIT as usize => {
+                let (send, recv) = incoming.map_err(|_| Error::Interrupted)?;
+                workers.spawn(dispatch(Stream::new(send, recv)));
+            }
+            _ = connection.closed() => return Err(Error::Interrupted),
         }
     }
 }
@@ -390,6 +410,15 @@ impl Stream {
         target: SocketAddr,
         dial: impl Future<Output = std::io::Result<TcpStream>>,
     ) -> Result<(), Error> {
+        self.connect_checked(target, dial, || true).await
+    }
+
+    async fn connect_checked(
+        &mut self,
+        target: SocketAddr,
+        dial: impl Future<Output = std::io::Result<TcpStream>>,
+        promote: impl FnOnce() -> bool,
+    ) -> Result<(), Error> {
         let socket = tokio::select! {
             biased;
             _ = self.send.stopped() => return Err(Error::Interrupted),
@@ -404,6 +433,11 @@ impl Stream {
             self.reject(Status::Unavailable).await;
             return Err(Error::Unavailable);
         };
+        if !promote() {
+            drop(socket);
+            self.reject(Status::Denied).await;
+            return Err(Error::Denied);
+        }
         timeout(CONTROL, self.send.write_all(&Status::Ok.encode()))
             .await
             .map_err(|_| Error::TimedOut)?

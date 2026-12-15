@@ -278,6 +278,46 @@ impl Restricted {
     }
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) struct Sessions {
+    socket: Restricted,
+    budget: HandshakeBudget,
+}
+
+#[cfg(feature = "desktop")]
+impl Sessions {
+    pub async fn bind(key: SecretKey, address: SocketAddr) -> Result<Self, Error> {
+        let socket = Restricted::bind(key, Route::Direct(address), Purpose::Session).await?;
+        if socket.address != TransportAddr::Ip(address) {
+            socket.close().await;
+            return Err(Error::Bind);
+        }
+        Ok(Self {
+            socket,
+            budget: HandshakeBudget {
+                remaining: 32,
+                refill: tokio::time::Instant::now() + Duration::from_secs(1),
+            },
+        })
+    }
+
+    // Stream credit stays at zero until the policy owner admits this key.
+    pub async fn accept(&mut self) -> Result<Connection, Error> {
+        let connection = self.socket.next_handshake(Some(&mut self.budget)).await?;
+        if let Err(error) =
+            verify_protocol(negotiated_group(&connection), connection.alpn(), SESSION)
+        {
+            connection.close(1u32.into(), b"denied");
+            return Err(error);
+        }
+        Ok(connection)
+    }
+
+    pub async fn close(&self) {
+        let _ = timeout(Duration::from_millis(500), self.socket.close()).await;
+    }
+}
+
 impl Endpoint {
     /// Binds one explicit route. The peer key must come from a trusted source.
     pub async fn bind(key: SecretKey, peer: EndpointId, route: Route) -> Result<Self, Error> {

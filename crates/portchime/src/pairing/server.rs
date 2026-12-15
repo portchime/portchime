@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 
 use iroh::{EndpointId, SecretKey};
@@ -9,6 +9,11 @@ use tokio::task::JoinSet;
 use super::*;
 use crate::state::State;
 use crate::transport::{Error, pairing::Listener};
+
+#[cfg(not(feature = "desktop"))]
+type Store = std::sync::Mutex<State>;
+#[cfg(feature = "desktop")]
+type Store = crate::policy::Policy;
 
 type Approval = (UnixStream, String);
 type Prompt = (Admin, String);
@@ -42,8 +47,8 @@ impl Outcome {
 }
 
 pub(crate) struct Server {
-    key: SecretKey,
-    state: Arc<Mutex<State>>,
+    pub(crate) key: SecretKey,
+    pub(crate) state: Arc<Store>,
     pending: Option<Pending>,
     last: Option<Outcome>,
     #[cfg(test)]
@@ -62,7 +67,7 @@ impl Server {
     pub fn new(key: SecretKey, state: State) -> Self {
         Self {
             key,
-            state: Arc::new(Mutex::new(state)),
+            state: Arc::new(Store::new(state)),
             pending: None,
             last: None,
             #[cfg(test)]
@@ -172,7 +177,7 @@ impl Server {
         }
     }
 
-    fn stop(&mut self) -> u8 {
+    pub(crate) fn stop(&mut self) -> u8 {
         let Some(pending) = self.pending.take() else {
             return self.last.map_or(NOT_ISSUED, Outcome::status);
         };
@@ -199,7 +204,7 @@ async fn serve(
     mut stream: UnixStream,
     mut approvals: mpsc::Receiver<Approval>,
     mut cancelled: oneshot::Receiver<()>,
-    state: &Mutex<State>,
+    state: &Store,
 ) -> Outcome {
     if stream
         .write_all(&[OK])

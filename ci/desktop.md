@@ -1,0 +1,67 @@
+# Desktop Verification
+
+The opt-in `desktop` feature lets the owner of a running host grant a paired device access to a particular revision of a local TCP service.
+
+## Profiles and Trust
+
+The default executable remains offline. The `host,network` build supports [pairing](pairing.md) with schema version 3. Desktop activation upgrades both host and client databases to version 4, after verifying the configuration binding and protected key. Versions 1 and 2 also receive the earlier migrations. Existing identities, peer labels, approval times, and unchanged catalog entries are preserved. The grant table starts empty.
+
+**Use separate profiles and disposable key stores for testing.** A build without desktop support cannot reopen a version 4 database. Keep the original database and key store together if recovery is needed. Restoring an older database could restore access that the owner revoked.
+
+1. Transfer the private invitation directly from the trusted host display (or over an independently authenticated, confidential channel) because the invitation supplies the host key. Compare all eight digits on both screens and enter the other device's code only if they match. The separate host IP check limits where the client connects. It cannot establish who supplied the invitation.
+2. Repeat pairing with the same protected profiles and labels for an upgraded client. Omit `--create-profile` because the key must stay the same. Earlier records do not establish how the invitation arrived, so the desktop client requires a completed desktop enrollment before reconnecting. A retry creates no additional grants.
+3. Run `identity` on the intended client's private terminal. For each grant, verify the alias, destination, and revision on the host, then enter the full client public key from that terminal. A label or the short pairing code alone cannot authorize a grant. A replacement grant closes the previous forwards and issues a fresh ID.
+
+## Reproducing the Demo
+
+The [CLI check](desktop.py) runs the actual executable in a temporary directory. It creates a separate macOS Keychain or a private Linux D-Bus session with an unlocked GNOME Keyring. Linux needs the native development packages listed in [the workflow](../.github/workflows/ci.yml), `dbus-daemon`, and `gnome-keyring`. Only run trusted builds because both the executable and the optional Rust integration test have access to the disposable store.
+
+1. Build and run the fixture from the repository root so that it can reuse the forwarding and pairing fixtures. Keep the version and locked dependencies unchanged.
+
+   ```sh
+   cargo fetch --locked
+   cargo build --release --frozen -p portchime --features desktop
+   python3 -B ci/desktop.py target/release/portchime
+   ```
+
+   The fixture pairs with zero grants, rejects the wrong key, grants only `code`, and verifies zero TCP accepts for `web` on denial. After both grants, it exchanges a masked WebSocket frame and an HTTP response. A successful revoke must close the old WebSocket, keep a fresh marker out of the target, and preserve both ends of the original HTTP connection. It checks a new request over the original session, restart, replacement, and unpair.
+
+2. Run the Rust suite separately so that the protocol and cancellation checks do not depend on the Python fixture. The held dial stops after TCP connect and before promotion. The target can therefore accept a socket, but the opening cannot send success or application bytes after cancellation. A deferred SQLite constraint forces an error at commit. The tests also exercise simultaneous opens on four connections, real wire denials, and reuse of the requested IPv4 and IPv6 ports after an orderly close.
+
+   ```sh
+   cargo test --frozen -p portchime --features desktop
+   ```
+
+   The protected-store test is ignored in ordinary runs to keep personal key stores out of the test suite. To run it, pass the executable path printed by the first command below as the last argument to the second command.
+
+   ```sh
+   cargo test --release --frozen -p portchime --features desktop --test grants --no-run
+   python3 -B ci/desktop.py target/release/portchime "$GRANTS_TEST_BINARY"
+   ```
+
+3. Run the load test alone on an idle computer because the test counts the IP sockets of its own process. Each of 30 rounds rotates the order of one active stream, 32 active streams, and 32 stalled uploads. All stalled writes must stop progressing for a full second before revocation. The readers stay paused through acknowledgment.
+
+   ```sh
+   cargo test --release --frozen -p portchime --features desktop --lib \
+     host::load_tests::revoke_under_load -- --ignored --exact --nocapture --test-threads=1
+   ```
+
+   The probe fails on a timeout, an acknowledgment after two seconds, or a host socket still present at acknowledgment. It checks the socket count after each of 100 clean closes. Note that the measurement covers the owner socket, durable write, and teardown. It excludes CLI startup and operator input.
+
+## Operation and Recovery
+
+The host has one profile lock, protected identity, SQLite connection, and policy owner. A temporary invitation listener stops accepting after a claim, so sharing that listener would interrupt other connections. A separate session listener uses the same verified key and accepts only the session protocol. Both require the restricted transport. The client pins the saved host key and supplies an approved direct route on each invocation. An invitation address is never reused as a session address.
+
+| Operation | Expected Result and Next Step |
+| --- | --- |
+| `host run --session 127.0.0.1:43773` | Accept direct sessions on the selected UDP address. An occupied port fails startup. Omit `--session` for local recovery. |
+| `list laptop --route 127.0.0.1:43773` | An empty list exits successfully. Each authorized line contains the name, service ID, and grant ID. The host rechecks each page. |
+| `grant phone code` | Check the private prompt. A blank entry cancels. A wrong key, another grant prompt, or an intervening policy change requires a fresh confirmation. |
+| `open laptop "$SERVICE_ID" "$GRANT_ID" --route 127.0.0.1:43773 --listen 127.0.0.1:13773` | Wait for `Listening.` before using the port. A port conflict fails without choosing another address. Each accepted TCP connection requires its own authorization. The application still needs its own login. |
+| `status` and `config apply` | Status shows local labels, selected direct paths, grants, and opening and active counts. Apply reads the running profile's bound file. Invalid edits leave the earlier catalog active. Use `host stop` for an immediate stop. A changed destination or recreated name requires fresh consent. |
+| `revoke phone code` | Wait for durable removal and host socket teardown across all connections. A retry reports an absent grant. The listener can remain bound until the client receives a denial or the operator stops it. |
+| `unpair phone` | Cancel any pending enrollment before removing the peer so an earlier vote cannot restore it. All grants and sessions for that key end. Pair again before issuing fresh grants. |
+| Interrupted route or owner command | Discard interrupted application streams. Check `status` before retrying an owner change because the commit may already have completed. Reconnect explicitly and use current IDs. |
+| Commit failure | Service stops for the profile. Repair storage, start with `host run` without `--session`, check `status`, repeat the failed change, and verify the result before enabling sessions. A previous grant can still be on disk. |
+
+Note that revocation cannot retract delivered bytes, reverse an application action, or invalidate an independent application credential. Keep invitations, comparison codes, keys, and private prompts out of diagnostic output.

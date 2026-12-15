@@ -53,7 +53,15 @@ impl Device {
 
     fn peers(&self) -> Vec<([u8; 32], String)> {
         let db = self.db();
+        #[cfg(not(feature = "desktop"))]
         assert!(!db.table_exists(None, "grants").unwrap());
+        #[cfg(feature = "desktop")]
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM grants", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         db.prepare("SELECT public_key, label FROM peers WHERE approved_at > 0")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -1173,3 +1181,7 @@ fn silent_guest_after_runtime_shutdown_expires_without_trust() {
     lab.stop();
     assert!(lab.host.peers().is_empty() && lab.client.peers().is_empty());
 }
+
+#[cfg(feature = "desktop")]
+#[path = "grant_tests.rs"]
+mod grants;

@@ -5,6 +5,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+#[cfg(feature = "desktop")]
+mod desktop_cli;
 #[cfg(all(feature = "host", feature = "network"))]
 mod pair_cli;
 
@@ -47,7 +49,7 @@ enum Command {
     #[command(subcommand)]
     Config(ConfigCommand),
     #[cfg(feature = "host")]
-    /// Manage a local host profile with remote access disabled
+    /// Manage a local host profile
     #[command(subcommand)]
     Host(HostCommand),
     #[cfg(feature = "host")]
@@ -57,6 +59,9 @@ enum Command {
     /// Pair two devices without granting access to any service
     #[command(subcommand)]
     Pair(pair_cli::PairCommand),
+    #[cfg(feature = "desktop")]
+    #[command(flatten)]
+    Desktop(desktop_cli::Command),
 }
 
 #[cfg(feature = "host")]
@@ -66,6 +71,10 @@ enum HostCommand {
     Setup,
     /// Verify the identity and start the host in the foreground
     Run {
+        #[cfg(feature = "desktop")]
+        /// Accept direct sessions on this fixed UDP address (disabled if omitted)
+        #[arg(long, value_parser = desktop_cli::address)]
+        session: Option<std::net::SocketAddr>,
         #[cfg(target_os = "macos")]
         /// Allow macOS to ask for access to the existing key in an unlocked Keychain
         #[arg(long)]
@@ -81,6 +90,9 @@ enum ConfigCommand {
     Check,
     /// List service names with IP addresses and TCP ports redacted
     Show,
+    #[cfg(feature = "desktop")]
+    /// Apply the running host's bound file and revoke changed destinations
+    Apply,
 }
 
 fn init(path: &Path) -> io::Result<()> {
@@ -126,6 +138,8 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         #[cfg(all(feature = "host", feature = "network"))]
         Command::Pair(command) => pair_cli::run(command, &profile(cli.profile)?)?,
+        #[cfg(feature = "desktop")]
+        Command::Desktop(command) => desktop_cli::run(command, &profile(cli.profile)?)?,
         #[cfg(feature = "host")]
         Command::Host(command) => {
             use portchime::host;
@@ -136,6 +150,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("Created local host profile. Remote access disabled.");
                 }
                 HostCommand::Run {
+                    #[cfg(feature = "desktop")]
+                    session,
                     #[cfg(target_os = "macos")]
                     allow_keychain_prompt,
                 } => {
@@ -149,6 +165,20 @@ fn run(cli: Cli) -> Result<(), String> {
                         start
                     };
                     let host = start(&directory, &cli.config)?;
+                    #[cfg(feature = "desktop")]
+                    let host = if let Some(address) = session {
+                        let mut host = host;
+                        host.enable_sessions(address)?;
+                        println!(
+                            "Host ready ({} active services). Direct sessions enabled.",
+                            host.service_count()
+                        );
+                        host
+                    } else {
+                        report_host("ready", host.service_count());
+                        host
+                    };
+                    #[cfg(not(feature = "desktop"))]
                     report_host("ready", host.service_count());
                     host.serve()?;
                 }
@@ -158,7 +188,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        #[cfg(feature = "host")]
+        #[cfg(feature = "desktop")]
+        Command::Status => print!(
+            "{}",
+            portchime::host::desktop::report(&profile(cli.profile)?)?
+        ),
+        #[cfg(all(feature = "host", not(feature = "desktop")))]
         Command::Status => {
             let status = portchime::host::status(&profile(cli.profile)?)?;
             report_host("running", status.services as usize);
@@ -177,21 +212,23 @@ fn run(cli: Cli) -> Result<(), String> {
             })?;
             println!("Created {path}");
         }
-        Command::Config(command) => {
-            let services = portchime::read_services(&cli.config)?;
-            match command {
-                ConfigCommand::Check => {
-                    let count = services.len();
-                    let suffix = if count == 1 { "" } else { "s" };
-                    println!("Valid configuration ({count} service{suffix})");
-                }
-                ConfigCommand::Show => {
-                    for name in services.keys() {
-                        println!("{name} -> [redacted]");
-                    }
+        Command::Config(command) => match command {
+            #[cfg(feature = "desktop")]
+            ConfigCommand::Apply => println!(
+                "{}",
+                portchime::host::desktop::apply(&profile(cli.profile)?)?
+            ),
+            ConfigCommand::Check => {
+                let count = portchime::read_services(&cli.config)?.len();
+                let suffix = if count == 1 { "" } else { "s" };
+                println!("Valid configuration ({count} service{suffix})");
+            }
+            ConfigCommand::Show => {
+                for name in portchime::read_services(&cli.config)?.keys() {
+                    println!("{name} -> [redacted]");
                 }
             }
-        }
+        },
     }
     Ok(())
 }
@@ -204,6 +241,16 @@ fn main() -> ExitCode {
             eprintln!(
                 "error: invalid pairing arguments. See 'portchime pair --help'. Enter invitations only at the private prompt."
             );
+            std::process::exit(2);
+        }
+        #[cfg(feature = "desktop")]
+        if error.use_stderr() && std::env::args_os().skip(1).any(|arg| {
+            matches!(
+                arg.to_str().and_then(|s| s.split('=').next()),
+                Some("grant" | "identity" | "open" | "list" | "--route" | "--session" | "--listen")
+            )
+        }) {
+            eprintln!("error: invalid desktop arguments. See 'portchime --help'.");
             std::process::exit(2);
         }
         error.exit()

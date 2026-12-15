@@ -48,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        features: [default, network, host, 'host,network']
+        features: [default, network, host, 'host,network', desktop]
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -74,7 +74,7 @@ jobs:
         run: cargo fetch --locked
 
       - name: Install native dependencies for the Linux host
-        if: contains(matrix.features, 'host') && runner.os == 'Linux'
+        if: (contains(matrix.features, 'host') || matrix.features == 'desktop') && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
@@ -91,11 +91,17 @@ jobs:
           cargo test --workspace --frozen "${flags[@]}"
 
       - name: Pair two CLI profiles with a disposable Secret Service
-        if: matrix.features == 'host,network' && runner.os == 'Linux'
+        if: (matrix.features == 'host,network' || matrix.features == 'desktop') && runner.os == 'Linux'
         run: |
           sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
-          cargo build --frozen -p portchime --features host,network
+          cargo build --frozen -p portchime --features '${{ matrix.features }}'
           python3 -B ci/pairing.py target/debug/portchime
+
+      - name: Exercise grant, forward, revoke, and unpair with two services
+        if: matrix.features == 'desktop'
+        run: |
+          cargo build --frozen -p portchime --features desktop
+          python3 -B ci/desktop.py target/debug/portchime
 
       - name: Exercise the private relay separately to isolate server features
         if: matrix.features == 'network'

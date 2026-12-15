@@ -35,6 +35,9 @@ FEATURES
     combined=$("${tree[@]}" --workspace --features host,network --format '{p} {f}' | transport_features)
     diff -u <(echo "$production") <(echo "$combined")
 
+    desktop=$("${tree[@]}" --workspace --features desktop --format '{p} {f}' | transport_features)
+    diff -u <(echo "$production") <(echo "$desktop")
+
     # RUSTSEC-2026-0543 applies to the Windows side of netwatch. Fail if that
     # dependency becomes active on a supported build or test target.
     graph=$("${tree[@]}" --workspace --all-features)
