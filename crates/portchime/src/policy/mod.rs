@@ -154,8 +154,11 @@ impl Policy {
         })
     }
 
-    pub fn apply(&self, catalog: &Catalog) -> Result<usize> {
-        self.change(|owner| owner.state.activate(catalog))
+    pub fn apply(&self, catalog: &Catalog, first: Option<&std::path::Path>) -> Result<usize> {
+        self.change(|owner| match first {
+            Some(path) => owner.state.activate_first(path, catalog),
+            None => owner.state.activate(catalog),
+        })
     }
 
     // The administration thread is independent of the session runtime. Keep

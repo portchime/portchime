@@ -280,7 +280,7 @@ impl Restricted {
 
 #[cfg(feature = "desktop")]
 pub(crate) struct Sessions {
-    socket: Restricted,
+    socket: Arc<Restricted>,
     budget: HandshakeBudget,
 }
 
@@ -293,7 +293,7 @@ impl Sessions {
             return Err(Error::Bind);
         }
         Ok(Self {
-            socket,
+            socket: Arc::new(socket),
             budget: HandshakeBudget {
                 remaining: 32,
                 refill: tokio::time::Instant::now() + Duration::from_secs(1),
@@ -315,6 +315,43 @@ impl Sessions {
 
     pub async fn close(&self) {
         let _ = timeout(Duration::from_millis(500), self.socket.close()).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client(&self) -> SessionClient {
+        SessionClient(Arc::downgrade(&self.socket))
+    }
+}
+
+// A synthetic pin exercises bidirectional use without treating a v1
+// confirmation as evidence for a new kind of client session.
+#[cfg(all(test, feature = "desktop"))]
+#[derive(Clone)]
+pub(crate) struct SessionClient(std::sync::Weak<Restricted>);
+
+#[cfg(all(test, feature = "desktop"))]
+impl SessionClient {
+    pub(crate) async fn connect(
+        &self,
+        peer: EndpointId,
+        route: SocketAddr,
+    ) -> Result<Connection, Error> {
+        if !route.ip().is_loopback() || route.port() == 0 || !valid_ip(route) {
+            return Err(Error::InvalidRoute);
+        }
+        let connection = self
+            .0
+            .upgrade()
+            .ok_or(Error::Closed)?
+            .connect(peer, TransportAddr::Ip(route), SESSION)
+            .await?;
+        verify(
+            peer,
+            connection.remote_id(),
+            negotiated_group(&connection),
+            connection.alpn(),
+        )?;
+        Ok(connection)
     }
 }
 

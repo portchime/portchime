@@ -56,36 +56,82 @@ impl Session {
     }
 
     async fn serve(&self, selector: Open, listen: SocketAddr) -> Result<()> {
+        let forward = Forward::prepare(self.connection.clone(), self.host, selector).await?;
+        let listener = fixed_listener(listen)?;
+        let mut stop = signal(SignalKind::interrupt()).map_err(|_| INTERRUPTED)?;
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "Listening.")
+            .and_then(|()| stdout.flush())
+            .map_err(|_| INTERRUPTED)?;
+        forward
+            .run(listener, stop.recv(), |error| {
+                if error == Error::Denied {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Host refused Open on the active session."
+                    );
+                } else {
+                    let _ = writeln!(std::io::stderr(), "error: {error}");
+                }
+            })
+            .await
+    }
+}
+
+pub(crate) struct Forward {
+    connection: Connection,
+    host: EndpointId,
+    selector: Open,
+}
+
+impl Forward {
+    pub(crate) async fn prepare(
+        connection: Connection,
+        host: EndpointId,
+        selector: Open,
+    ) -> Result<Self> {
         // Avoid advertising a stale listener. Each TCP connection still needs
         // its own host authorization, including connections accepted after List.
-        if !catalog(&self.connection)
+        if !catalog(&connection)
             .await?
             .iter()
             .any(|(id, _)| *id == selector)
         {
             return Err(DENIED);
         }
-        let listener = fixed_listener(listen)?;
+        Ok(Self {
+            connection,
+            host,
+            selector,
+        })
+    }
+
+    pub(crate) async fn run(
+        self,
+        listener: Listener,
+        stop: impl Future,
+        report: impl Fn(Error),
+    ) -> Result<()> {
+        let Self {
+            connection,
+            host,
+            selector,
+        } = self;
+        tokio::pin!(stop);
         let mut workers = JoinSet::new();
-        let mut stop = signal(SignalKind::interrupt()).map_err(|_| INTERRUPTED)?;
-        let mut stdout = std::io::stdout();
-        writeln!(stdout, "Listening.")
-            .and_then(|()| stdout.flush())
-            .map_err(|_| INTERRUPTED)?;
-        loop {
+        let result = loop {
             tokio::select! {
                 biased;
-                _ = stop.recv() => return Ok(()),
-                _ = self.connection.closed() => return Err(INTERRUPTED),
+                _ = &mut stop => break Ok(()),
+                _ = connection.closed() => break Err(INTERRUPTED),
                 Some(result) = workers.join_next(), if !workers.is_empty() => {
                     match result {
-                        Err(_) => return Err(INTERRUPTED),
-                        Ok(Err(Error::Denied)) => {
-                            let _ = writeln!(std::io::stderr(), "Host refused Open on the active session.");
-                            return Err(DENIED);
-                        }
+                        Err(_) => break Err(INTERRUPTED),
                         Ok(Err(error)) => {
-                            let _ = writeln!(std::io::stderr(), "error: {error}");
+                            report(error);
+                            if error == Error::Denied {
+                                break Err(DENIED);
+                            }
                         }
                         Ok(Ok(())) => {}
                     }
@@ -94,22 +140,24 @@ impl Session {
                     let socket = match incoming {
                         Ok(socket) => socket,
                         Err(error) if error.kind() == ErrorKind::ConnectionAborted => continue,
-                        Err(_) => return Err("loopback listener interrupted"),
+                        Err(_) => break Err("loopback listener interrupted"),
                     };
                     if workers.len() >= forward::SESSION_CREDIT as usize {
                         drop(socket);
                         continue;
                     }
-                    let connection = self.connection.clone();
-                    let host = self.host;
+                    let connection = connection.clone();
                     workers.spawn(async move { forward::forward(&connection, host, selector, socket).await });
                 }
             }
-        }
+        };
+        drop(listener);
+        workers.shutdown().await;
+        result
     }
 }
 
-fn fixed_listener(address: SocketAddr) -> Result<Listener> {
+pub(crate) fn fixed_listener(address: SocketAddr) -> Result<Listener> {
     if address.port() == 0 || !address.ip().is_loopback() || !crate::transport::valid_ip(address) {
         return Err("use a loopback address with a fixed port");
     }

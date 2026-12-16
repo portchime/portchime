@@ -193,7 +193,7 @@ impl ClientProfile {
 pub struct Host {
     listener: UnixListener,
     socket: PathBuf,
-    config: PathBuf,
+    config: Option<PathBuf>,
     services: Catalog,
     // Close SQLite before releasing the directory lock.
     #[cfg(feature = "network")]
@@ -226,19 +226,43 @@ impl Host {
         load: impl FnOnce(&str) -> Result<identity::Identity>,
         read: impl FnOnce(&Path) -> Result<Catalog>,
     ) -> Result<Self> {
+        Self::open_profile(directory, Some(config), load, read)
+    }
+
+    fn open_profile(
+        directory: &Path,
+        config: Option<&Path>,
+        load: impl FnOnce(&str) -> Result<identity::Identity>,
+        read: impl FnOnce(&Path) -> Result<Catalog>,
+    ) -> Result<Self> {
         let directory = paths::directory(directory, false)?;
         let lock = paths::lock(&directory)?;
         let database = paths::database(&directory, false)?;
         let socket = directory.join(paths::SOCKET);
         let stale = paths::has_socket(&directory)?;
-        let config = config.canonicalize().map_err(|_| CONFIG)?;
-        let services = read(&config)?;
+        let config = config
+            .map(Path::canonicalize)
+            .transpose()
+            .map_err(|_| CONFIG)?;
+        let (binding, services) = match config.as_deref() {
+            Some(path) => (path, read(path)?),
+            #[cfg(feature = "desktop")]
+            None => (Path::new(crate::state::UNCONFIGURED), Catalog::new()),
+            #[cfg(not(feature = "desktop"))]
+            None => return Err(CONFIG),
+        };
         let mut state = State::open(&database)?;
-        let profile = state.profile(&directory, &config)?;
+        let profile = state.profile(&directory, binding)?;
         let _identity = verify(&profile, load)?;
         #[cfg(feature = "network")]
         let key = _identity.transport_key()?;
-        let _removed = state.activate(&services)?;
+        let _removed = if config.is_some() {
+            state.activate(&services)?
+        } else {
+            #[cfg(feature = "desktop")]
+            state.prepare_unconfigured()?;
+            0
+        };
         if stale {
             fs::remove_file(&socket).map_err(|_| SOCKET_ERROR)?;
         }
@@ -271,6 +295,12 @@ impl Host {
         self.services.len()
     }
 
+    fn unapplied(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|path| catalog(path).as_ref() != Ok(&self.services))
+    }
+
     /// Serves a single bounded request per authenticated connection.
     pub fn serve(self) -> Result<()> {
         #[cfg(feature = "network")]
@@ -298,7 +328,7 @@ impl Host {
             }
             match request[0] {
                 STATUS => {
-                    let unapplied = catalog(&host.config).as_ref() != Ok(&host.services);
+                    let unapplied = host.unapplied();
                     let mut reply = [0; 5];
                     reply[0] = u8::from(unapplied);
                     reply[1..].copy_from_slice(&(host.services.len() as u32).to_be_bytes());
