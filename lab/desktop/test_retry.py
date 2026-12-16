@@ -1,5 +1,6 @@
 """Check the retained-listener retry in both loopback runners."""
 
+import select
 import socket
 import subprocess
 import sys
@@ -20,6 +21,27 @@ PROOF = b"error: forward interrupted\n" + REFUSAL
 
 
 class RetainedListenerTests(unittest.TestCase):
+    def test_stalled_prefix_times_out_while_the_writer_is_alive(self):
+        script = "import os, time\nos.write(1, b'Listen')\ntime.sleep(2)"
+        with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE) as writer:
+            try:
+                self.assertTrue(select.select([writer.stdout], [], [], 5)[0])
+                with patch.object(desktop, "LIMIT", 0.05), self.assertRaisesRegex(SystemExit, "timed out"):
+                    desktop.wait_for_listener(writer.stdout)
+                self.assertIsNone(writer.poll())
+            finally:
+                writer.kill()
+
+    def test_partial_reads_share_one_deadline(self):
+        stdout = Mock()
+        with (
+            patch.object(desktop.time, "monotonic", side_effect=[0, 1, 3]),
+            patch.object(select, "select", return_value=([stdout], [], [])) as ready,
+            patch.object(desktop.os, "read", side_effect=[b"Listen", b"ing.\n"]),
+        ):
+            desktop.wait_for_listener(stdout)
+        self.assertEqual([c.args[3] for c in ready.call_args_list], [desktop.LIMIT - 1, desktop.LIMIT - 3])
+
     def test_startup_read_cannot_hide_extra_output_from_the_ci_runner(self):
         # The startup line and unexpected output must arrive in the same write.
         script = (

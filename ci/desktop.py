@@ -97,22 +97,32 @@ def denied_open(exe, route, selector):
     run(exe, "client", *open_args(route, selector, available()), denied=b"access denied")
 
 
+def wait_for_listener(stdout):
+    # One deadline covers the whole line. Leave any extra bytes for the denial check.
+    deadline = time.monotonic() + LIMIT
+    expected = b"Listening.\n"
+    while expected:
+        remaining = deadline - time.monotonic()
+        require(
+            remaining > 0 and select.select([stdout], [], [], remaining)[0],
+            "Forward readiness timed out",
+        )
+        chunk = os.read(stdout.fileno(), len(expected))
+        require(chunk and expected.startswith(chunk), "Forward did not bind the requested port")
+        expected = expected[len(chunk):]
+
+
 @contextmanager
 def forward(exe, route, selector, target):
     listen = available()
     with subprocess.Popen(
         [exe, "--profile", "client", *open_args(route, selector, listen)],
-        # Keep readline from consuming output that communicate must check on denial.
         bufsize=0,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as child:
         try:
-            require(
-                select.select([child.stdout], [], [], LIMIT)[0]
-                and child.stdout.readline() == b"Listening.\n",
-                "Forward did not bind the requested port",
-            )
+            wait_for_listener(child.stdout)
             ip, port = listen.split(":")
             with socket.create_connection((ip, int(port)), LIMIT) as app:
                 upstream, _ = target.accept()
