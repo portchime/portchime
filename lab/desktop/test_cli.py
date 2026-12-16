@@ -5,13 +5,14 @@ from lab.desktop import cli
 
 
 class CommandTests(unittest.TestCase):
-    def test_local_denial_cannot_stand_in_for_a_host_reply(self):
-        for prefix in (b"", b"error: forward interrupted\n"):
+    def test_retry_requires_both_interruption_and_host_refusal(self):
+        interrupted = b"error: forward interrupted\n"
+        refused = b"Host refused Open on the active session.\n"
+        denied = b"error: access denied\n"
+        for prefix in (b"", interrupted, refused):
             with self.assertRaisesRegex(SystemExit, "host denial"):
-                cli.check_host_denial(1, b"", prefix + b"error: access denied\n")
-            cli.check_host_denial(
-                1, b"", prefix + b"Host refused Open on the active session.\nerror: access denied\n"
-            )
+                cli.check_host_denial(1, b"", prefix + denied)
+        cli.check_host_denial(1, b"", interrupted + refused + denied)
 
     def test_empty_and_code_only_lists(self):
         self.assertEqual(cli.listing(b""), {})

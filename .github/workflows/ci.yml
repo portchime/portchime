@@ -101,6 +101,7 @@ jobs:
           python3 -B ci/pairing.py target/debug/portchime
 
       - name: Exercise grant, forward, revoke, and unpair with two services
+        id: desktop
         if: matrix.features == 'desktop'
         run: python3 -B ci/desktop.py target/debug/portchime
 
@@ -111,7 +112,7 @@ jobs:
           python3 -B -m lab.desktop.run target/debug/portchime
 
       - name: Rehearse both physical roles on loopback
-        if: matrix.features == 'desktop'
+        if: ${{ !cancelled() && steps.desktop.outcome == 'success' }}
         run: |
           python3 -B -m unittest discover -s lab/physical
           python3 -B lab/physical/rehearse.py --exe target/debug/portchime

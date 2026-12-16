@@ -21,7 +21,9 @@ The desktop acceptance lab verifies that revoking `code` stops an active WebSock
 
 The lab transfers the entire invitation between private terminals, supplies the expected loopback address separately, compares all eight digits, and enters the other terminal's code on each side. Before each grant, the lab reads the full key from the client's terminal again, compares it with the verified key, and checks the service, destination, and revision. Only the test markers and connection numbers appear in the traffic summary.
 
-Note that a fresh command can reject a selector based on the service list alone. The retry on the running listener must also report that the host refused Open on the existing session so that a local denial cannot satisfy both checks.
+The first join supplies a different IPv4 loopback address. The client must reject the mismatch before creating its profile, and the same invitation must still work with the correct address.
+
+Note that a fresh command can reject a selector based on the service list alone. The running listener must report both the interruption of the original stream and the host's refusal of Open on the existing session so that a local denial cannot satisfy both checks.
 
 ## Test the Fixtures
 

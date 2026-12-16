@@ -145,20 +145,34 @@ def private_command(exe, profile, *args):
             os.close(slave)
 
 
+@contextmanager
+def join(exe, token, host):
+    with private_command(
+        exe, "client", "pair", "join", "--create-profile",
+        "--host", host, "--label", "laptop",
+    ) as guest:
+        guest.wait_for(b"Enter the invitation (input hidden) ")
+        guest.enter(token)
+        yield guest
+        require(token not in guest.screen, "Invitation input echoed")
+
+
 def pair(exe):
     with private_command(exe, "server", "pair", "invite") as invite:
         invite.finish(True)
         tokens = pairing.TOKEN.findall(invite.screen)
         require(len(tokens) == 1, "Expected one private invitation")
+    # The same invitation must remain usable after local address validation fails.
+    with join(exe, tokens[0], "127.0.0.2") as mismatch:
+        require(
+            mismatch.finish(False) == b"error: invalid invitation or unexpected host address\n"
+            and not Path("client").exists(),
+            "Expected address rejection before profile creation",
+        )
     with (
         private_command(exe, "server", "pair", "approve", "--label", "phone") as owner,
-        private_command(
-            exe, "client", "pair", "join", "--create-profile",
-            "--host", LOCAL[0], "--label", "laptop",
-        ) as guest,
+        join(exe, tokens[0], LOCAL[0]) as guest,
     ):
-        guest.wait_for(b"Enter the invitation (input hidden) ")
-        guest.enter(tokens[0])
         guest_code, owner_code = guest.comparison(), owner.comparison()
         require(guest_code == owner_code, "Pairing comparisons differ")
         guest.enter(owner_code)
@@ -166,7 +180,6 @@ def pair(exe):
         for terminal in (guest, owner):
             terminal.finish(True)
             require(pairing.SUCCESS in terminal.screen, "Unconfirmed pairing")
-        require(tokens[0] not in guest.screen, "Invitation input echoed")
 
 
 def identity(exe):
@@ -219,14 +232,15 @@ def listing(data):
 
 
 def check_host_denial(returncode, stdout, stderr):
-    # A fresh command can report access denied based on List alone.
-    refusal = b"Host refused Open on the active session.\n" + DENIED
-    # The revoked stream can report its reset before the listener retries.
+    # The first stream closed before retry. A fresh command can report
+    # access denied from List without either of these diagnostics.
+    expected = (
+        b"error: forward interrupted\n"
+        b"Host refused Open on the active session.\n" + DENIED
+    )
     require(
-        returncode == 1
-        and not stdout
-        and stderr in (refusal, b"error: forward interrupted\n" + refusal),
-        "Missing host denial on the original session",
+        returncode == 1 and not stdout and stderr == expected,
+        "Expected stream interruption and host denial on the original session",
     )
 
 
