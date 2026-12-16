@@ -40,8 +40,10 @@ import pairing
 import throughput
 
 LOCAL = "127.0.0.1"
-WAIT = 180
+V1_LIFETIME = 120
 IO = 25
+# A peer may list, check denials, and bind forwards before reaching the next target.
+PEER_IO = 180
 FUNCTIONAL_DOWNLOAD = 120
 CPU = resource.RUSAGE_CHILDREN
 
@@ -110,6 +112,13 @@ def cpu_seconds():
     return usage.ru_utime + usage.ru_stime
 
 
+def write_progress(message):
+    # A closed terminal must not turn a successful cleanup into a failure.
+    # Buffering can retry the failed flush at shutdown and replace the exit status.
+    with suppress(OSError):
+        os.write(sys.stdout.fileno(), message.encode("ascii"))
+
+
 class Report:
     def __init__(self, stream, args):
         self.stream = stream
@@ -117,7 +126,7 @@ class Report:
         self.cpu_start = cpu_seconds()
         release = platform.mac_ver()[0] if sys.platform == "darwin" else platform.release()
         self.data = {
-            "schema": 2,
+            "schema": 3,
             "role": args.role,
             "run_id": None,
             "topology": "loopback" if args.rehearsal else "private_ipv4",
@@ -131,8 +140,39 @@ class Report:
             "status": "running",
             "checks": [],
             "stage_seconds": {},
+            "timing_s": {},
+            "pairing_attempts": [],
+            "grant_poll_failures": {},
+            "local_save": "not_started",
+            "peer_save": "unknown",
+            "cleanup": "not_started",
         }
+        args.evidence = self
         self.stage("preflight")
+
+    def record(self, kind, seconds):
+        timing = self.data["timing_s"][self.data["stage"]]
+        timing[kind] = round(timing.get(kind, 0) + seconds, 4)
+
+    @contextmanager
+    def measure(self, kind):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.record(kind, time.monotonic() - start)
+
+    def fail(self, error):
+        # A second exception while disposing of the test stores must not
+        # replace the original stage, exit status, or system error number.
+        if "failure" in self.data:
+            return
+        stage = self.data["stage"]
+        self.data["failure"] = failure_code(error, stage)
+        self.data["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+        if self.data["failure"] == "system_error":
+            self.data["errno"] = error.errno
+        self.data["stage_seconds"][stage] = round(time.monotonic() - self.phase, 3)
 
     def save(self):
         self.data["elapsed_s"] = round(time.monotonic() - self.start, 3)
@@ -150,9 +190,10 @@ class Report:
             self.data["stage_seconds"][previous] = round(now - self.phase, 3)
             self.data["checks"].append(previous)
         self.phase = now
+        self.data["timing_s"][name] = {}
         self.data.update(stage=name, **observations)
         self.save()
-        print(f"[{self.data['role']}] {name.replace('_', ' ')}", flush=True)
+        write_progress(f"[{self.data['role']}] {name.replace('_', ' ')}\n")
 
 
 class Parser(argparse.ArgumentParser):
@@ -241,6 +282,68 @@ def preflight(args):
     return build
 
 
+def wait_for_input(argv, tty, report, limit, *, pairing_command, approving):
+    # Only the CLI reads invitations, comparisons, and keys. Sample terminal
+    # mode to estimate prompt time without intercepting input or private output.
+    fd = tty.fileno()
+    require(termios.tcgetattr(fd)[3] & termios.ECHO, "terminal_echo_required")
+    budget = limit
+    issued = previous = time.monotonic()
+    reminders = iter((60, 30, 10))
+    reminder = next(reminders)
+    with subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        try:
+            while True:
+                hidden = not termios.tcgetattr(fd)[3] & (termios.ECHO | termios.ECHONL)
+                try:
+                    stdout, stderr = child.communicate(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+                finally:
+                    now = time.monotonic()
+                    elapsed = now - previous
+                    previous = now
+                    if hidden:
+                        report.record("operator", elapsed)
+                    else:
+                        report.record("pairing_exchange" if pairing_command else "local", elapsed)
+                        budget -= elapsed
+                if budget <= 0:
+                    raise CheckFailed("pairing_timeout" if pairing_command else "command_timeout")
+                if approving and reminder and now - issued >= V1_LIFETIME - reminder:
+                    print(
+                        f"About {reminder}s left on the host invitation. Check both screens.",
+                        flush=True,
+                    )
+                    reminder = next(reminders, None)
+        except KeyboardInterrupt:
+            # The 50 ms samples are shorter than the CLI's 500 ms close
+            # allowance. Let it cancel the attempt and restore its terminal.
+            if child.poll() is None:
+                with suppress(ProcessLookupError, subprocess.TimeoutExpired):
+                    child.send_signal(signal.SIGINT)
+                    child.communicate(timeout=1)
+            raise
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def restore_terminal(tty, original):
+    # A hangup can invalidate the terminal before the interrupt unwinds.
+    # Preserve an active error but surface any standalone restoration failure.
+    unwinding = sys.exception() is not None
+    try:
+        termios.tcsetattr(tty, termios.TCSANOW, original)
+    except (OSError, termios.error):
+        if not unwinding:
+            raise
+
+
 def cli(args, *command, denied=None, limit=IO):
     profile = "server" if args.role == "host" else "client"
     interactive = command[0] in ("pair", "grant", "identity")
@@ -248,21 +351,48 @@ def cli(args, *command, denied=None, limit=IO):
         if interactive:
             # A timed-out process cannot restore echo after SIGKILL.
             tty = stack.enter_context(open("/dev/tty", "rb", buffering=0))
-            stack.callback(termios.tcsetattr, tty, termios.TCSANOW, termios.tcgetattr(tty))
-        result = subprocess.run(
-            [args.exe, "--profile", profile, *command],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=limit,
-            check=False,
-        )
+            stack.callback(restore_terminal, tty, termios.tcgetattr(tty))
+        argv = [args.exe, "--profile", profile, *command]
+        pair_input = command[:2] in (("pair", "join"), ("pair", "approve"))
+        if pair_input or command[0] == "grant":
+            result = wait_for_input(
+                argv,
+                tty,
+                args.evidence,
+                V1_LIFETIME + IO if pair_input else limit,
+                pairing_command=pair_input,
+                approving=command[:2] == ("pair", "approve"),
+            )
+        else:
+            network = command[0] in ("list", "open")
+            with args.evidence.measure("network" if network else "local"):
+                try:
+                    result = subprocess.run(
+                        argv,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=limit,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise CheckFailed("network_timeout" if network else "command_timeout") from None
     if denied is None:
         if result.returncode or result.stderr:
             for phrase, reason in (
                 (b"protected key store", "store_unavailable"),
                 (b"declined", "pairing_declined"),
                 (b"cancelled", "cancelled"),
+                (b"host save is unconfirmed", "pairing_unconfirmed"),
+                (b"host save status unknown", "pairing_unconfirmed"),
+                (b"host saved", "pairing_unconfirmed"),
+                (b"host already saved", "pairing_unconfirmed"),
                 (b"expired", "invitation_expired"),
+                (b"timed out", "network_timeout"),
+                (b"invitation not accepted", "invitation_rejected"),
+                (b"invalid invitation", "check_invitation_and_address"),
+                (b"incomplete or oversized input", "check_invitation_and_address"),
+                (b"invalid pairing input", "check_invitation_and_address"),
+                (b"connection lost", "session_interrupted"),
                 (b"could not connect", "connection_failed"),
                 (b"could not issue", "invitation_failed"),
                 (b"interrupted", "session_interrupted"),
@@ -281,8 +411,8 @@ def cli(args, *command, denied=None, limit=IO):
     return result.stdout
 
 
-def listing(args):
-    output = cli(args, "list", "laptop", "--bind", args.bind, "--route", args.route)
+def listing(args, *, limit=IO):
+    output = cli(args, "list", "laptop", "--bind", args.bind, "--route", args.route, limit=limit)
     entries = {}
     for line in output.splitlines():
         match = desktop.ENTRY.fullmatch(line)
@@ -294,17 +424,36 @@ def listing(args):
 
 
 def await_grant(args, before, added):
-    until = time.monotonic() + WAIT
-    while time.monotonic() < until:
-        current = listing(args)
+    print(f"Waiting for {added} on the host. Ctrl-C stops this run.", flush=True)
+    while True:
+        # Each unchanged List confirms that the peer is responsive. Only
+        # read-only retries share this deadline. Never replay an approval.
+        deadline = time.monotonic() + IO
+        for attempt in range(3):
+            try:
+                remaining = deadline - time.monotonic()
+                require(remaining > 0, "network_timeout")
+                current = listing(args, limit=remaining)
+                break
+            except CheckFailed as error:
+                reason = str(error)
+                if reason not in ("connection_failed", "session_interrupted", "network_timeout"):
+                    raise
+                counts = args.evidence.data["grant_poll_failures"]
+                counts[reason] = counts.get(reason, 0) + 1
+                args.evidence.save()
+                if attempt == 2 or time.monotonic() + 0.5 >= deadline:
+                    raise
+                with args.evidence.measure("peer_wait"):
+                    time.sleep(0.5)
         if current != before:
             require(
                 current.keys() == before.keys() | {added} and before.items() <= current.items(),
                 "unexpected_grant_change",
             )
             return current
-        time.sleep(1.25)
-    raise CheckFailed("grant_deadline")
+        with args.evidence.measure("peer_wait"):
+            time.sleep(1.25)
 
 
 def open_args(args, selector, address):
@@ -319,16 +468,28 @@ def refused(args, selector, reason=b"access denied", address=(LOCAL, 13773)):
     cli(args, *open_args(args, selector, address), denied=reason)
 
 
+def wait_for_listener(stdout):
+    # A partial line is not readiness. Consume just the prefix so any extra
+    # stdout in the same write remains visible to the final denial check.
+    expected = b"Listening.\n"
+    deadline = time.monotonic() + IO
+    while expected:
+        left = deadline - time.monotonic()
+        require(left > 0 and select.select([stdout], [], [], left)[0], "network_timeout")
+        data = os.read(stdout.fileno(), len(expected))
+        require(data and expected.startswith(data), "forward_not_ready")
+        expected = expected[len(data) :]
+
+
 @contextmanager
 def forward(args, selector, address):
     command = [args.exe, "--profile", "client", *open_args(args, selector, address)]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+    ) as process:
         try:
-            require(
-                select.select([process.stdout], [], [], IO)[0]
-                and process.stdout.readline() == b"Listening.\n",
-                "forward_not_ready",
-            )
+            with args.evidence.measure("network"):
+                wait_for_listener(process.stdout)
             yield process
         finally:
             if process.poll() is None:
@@ -410,33 +571,42 @@ def closed(sock):
 
 
 def accept(server, name, report):
-    server.settimeout(WAIT)
-    sock, _ = server.accept()
+    server.settimeout(PEER_IO)
+    with report.measure("peer_wait"):
+        try:
+            sock, _ = server.accept()
+        except TimeoutError:
+            raise CheckFailed("peer_timeout") from None
     sock.settimeout(IO)
     report.data["target_accepts"][name] += 1
     return sock
 
 
 def grant(args, service, target, report):
-    deadline = time.monotonic() + WAIT
     with open("/dev/tty", "w", encoding="ascii") as tty:
         for attempt in range(3):
-            remaining = deadline - time.monotonic()
-            require(remaining > 0, "grant_deadline")
             print(
                 f"Expected {service} destination {desktop.address(target)}. Check before granting.",
                 file=tty,
                 flush=True,
             )
             try:
-                answer = cli(args, "grant", "phone", service, limit=remaining)
+                answer = cli(args, "grant", "phone", service)
             except CheckFailed as error:
-                if attempt == 2 or str(error) not in ("verify_peer_key", "invalid_key_format"):
+                if attempt == 2:
+                    raise
+                if str(error) == "preview_expired":
+                    message = (
+                        "Preview changed. Check the fresh destination and revision before granting."
+                    )
+                elif str(error) in ("verify_peer_key", "invalid_key_format"):
+                    message = "Key did not match. Check the intended client's display again or enter a blank line to cancel."
+                else:
                     raise
                 report.data["grant_retries"] += 1
                 report.save()
                 print(
-                    "Key did not match. Check the intended client's display again or enter a blank line to cancel.",
+                    message,
                     file=tty,
                     flush=True,
                 )
@@ -454,14 +624,127 @@ def active(args):
     )
 
 
-def first_session(args, report, code, web):
+def ready(report):
+    with open("/dev/tty", "rb+", buffering=0) as tty:
+        fd = tty.fileno()
+        original = termios.tcgetattr(fd)
+        hidden = original.copy()
+        hidden[3] |= termios.ICANON
+        hidden[3] &= ~(termios.ECHO | termios.ECHONL)
+        try:
+            termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
+            require(not termios.tcgetattr(fd)[3] & (termios.ECHO | termios.ECHONL), "terminal_echo")
+            tty.write(
+                b"Prepare the client invitation prompt first. The invitation timer has not started.\n"
+            )
+            if sys.platform == "darwin":
+                tty.write(b"The disposable Keychain locks on sleep or after 15 idle minutes.\n")
+            with report.measure("operator"):
+                while True:
+                    tty.write(
+                        b"Type ready to issue a private v1 invitation or press Enter to cancel (input hidden) "
+                    )
+                    answer = tty.read(32)
+                    require(answer and answer.strip(), "cancelled")
+                    if answer.endswith(b"\n") and answer.strip().lower() == b"ready":
+                        break
+                    termios.tcflush(fd, termios.TCIFLUSH)
+                    tty.write(b"\nCheck the readiness prompt. No invitation was issued.\n")
+        finally:
+            restore_terminal(fd, original)
+            with suppress(OSError):
+                tty.write(b"\n")
+
+
+def local_save(role):
+    # Inspect only the disposable profile after its writer has stopped. The
+    # absence of a local record says nothing about the other computer.
+    path = Path("server" if role == "host" else "client") / "host.sqlite"
+    try:
+        if role == "client" and not path.parent.exists():
+            return "not_created"
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)) as db:
+            if db.execute("PRAGMA user_version").fetchone() != (4,):
+                return "unknown"
+            if db.execute("SELECT 1 FROM confirmed_peers").fetchone():
+                return "saved"
+            return "unknown" if db.execute("SELECT 1 FROM peers").fetchone() else "not_saved"
+    except (OSError, sqlite3.Error):
+        return "unknown"
+
+
+def pair_devices(args, report):
     report.stage("pairing")
-    print(
-        "Start the client now. Transfer the private invitation directly and compare both screens.",
-        flush=True,
-    )
-    cli(args, "pair", "invite", "--bind", args.bind)
-    cli(args, "pair", "approve", "--label", "phone", limit=WAIT)
+    while True:
+        if args.role == "host":
+            ready(report)
+        attempt = {"outcome": "pending"}
+        report.data["pairing_attempts"].append(attempt)
+        report.data["local_save"] = "unknown"
+        report.save()
+        start = time.monotonic()
+        try:
+            if args.role == "host":
+                cli(args, "pair", "invite", "--bind", args.bind)
+                cli(args, "pair", "approve", "--label", "phone")
+            else:
+                create = [] if Path("client").exists() else ["--create-profile"]
+                cli(
+                    args,
+                    "pair",
+                    "join",
+                    *create,
+                    "--label",
+                    "laptop",
+                    "--host",
+                    args.host,
+                    "--bind",
+                    args.bind,
+                )
+        except CheckFailed as error:
+            attempt["outcome"] = str(error)
+            if args.role == "client" and str(error) == "check_invitation_and_address":
+                report.data["local_save"] = local_save("client")
+                require(
+                    report.data["local_save"] in ("not_saved", "not_created"), "pairing_unconfirmed"
+                )
+                print(
+                    "Check the full invitation and the independently verified host address. "
+                    "Enter the invitation again only if the address matches. Ctrl-C stops the run.",
+                    flush=True,
+                )
+                continue
+            if str(error) != "invitation_expired":
+                raise
+            if args.role == "host":
+                require(b"phone (" not in cli(args, "status"), "pairing_unconfirmed")
+                saved = "not_saved"
+            else:
+                saved = local_save("client")
+                require(saved in ("not_saved", "not_created"), "pairing_unconfirmed")
+            report.data["local_save"] = saved
+            print(
+                "Invitation expired. Check both screens and clocks. If both are still waiting, "
+                "use a fresh host invitation on the same profiles. If either command stopped, "
+                "stop the other with Ctrl-C, compare both reports, and restart both commands "
+                "with new report names.",
+                flush=True,
+            )
+        except KeyboardInterrupt:
+            attempt["outcome"] = "cancelled"
+            raise
+        else:
+            attempt["outcome"] = "paired"
+            report.data.update(local_save="saved", peer_save="reported_saved")
+            return
+        finally:
+            attempt["elapsed_s"] = round(time.monotonic() - start, 3)
+            attempt["local_save"] = report.data["local_save"]
+            report.save()
+
+
+def first_session(args, report, code, web):
+    pair_devices(args, report)
     # The client's empty List may still have a direct session at this point.
     require(
         re.search(rb"phone \((?:Direct|Disconnected)\), 0 grants", cli(args, "status")),
@@ -555,7 +838,10 @@ def second_session(args, report, code, web):
         require(web.accepts == 7, "wrong_probe_count")
         if args.benchmark:
             report.stage("benchmark")
-            with throughput.direct(args.bind, args.client, args.control_port):
+            with (
+                report.measure("network"),
+                throughput.direct(args.bind, args.client, args.control_port),
+            ):
                 reply(original, b"benchmark")
                 summary = peer_medians(receive(original, MEDIANS.size))
             report.data["client_medians"] = summary
@@ -615,6 +901,35 @@ def dial(address):
     return socket.create_connection(address, timeout=IO)
 
 
+def retained_denial(process, address):
+    # Linux may deliver the host's rejection while connect is still returning.
+    # Neither a reset nor the generic CLI denial proves which session was used.
+    try:
+        retry = dial(address)
+    except ConnectionResetError:
+        outcome = "reset_at_connect"
+    else:
+        with retry:
+            closed(retry)
+        outcome = "connected"
+    try:
+        stdout, stderr = process.communicate(timeout=IO)
+    except subprocess.TimeoutExpired:
+        raise CheckFailed("network_timeout") from None
+    require(
+        process.returncode == 1
+        and not stdout
+        and stderr.splitlines()
+        == [
+            b"error: forward interrupted",
+            b"Host refused Open on the active session.",
+            b"error: access denied",
+        ],
+        "retained_session_not_denied",
+    )
+    return outcome
+
+
 def client_revoke(args, report, current, code_addr, web_addr):
     with (
         forward(args, current["code"], code_addr) as code,
@@ -637,13 +952,7 @@ def client_revoke(args, report, current, code_addr, web_addr):
         closed(ws)
         # A listener already running on the old QUIC connection bypasses
         # the CLI's initial List. Require the actual host denial on this path.
-        with dial(code_addr) as retry:
-            closed(retry)
-        require(
-            code.wait(timeout=IO) == 1
-            and b"Host refused Open on the active session." in code.stderr.read(),
-            "retained_session_not_denied",
-        )
+        report.data["retained_retry"] = retained_denial(code, code_addr)
         refused(args, current["code"])
         require(listing(args) == {"web": current["web"]}, "wrong_surviving_grant")
         original.sendall(b"attempted")
@@ -658,7 +967,10 @@ def client_revoke(args, report, current, code_addr, web_addr):
             retained_session_denied=True,
         )
         closed(original)
-        require(web.wait(timeout=IO) == 1, "old_session_survived_restart")
+        try:
+            require(web.wait(timeout=IO) == 1, "old_session_survived_restart")
+        except subprocess.TimeoutExpired:
+            raise CheckFailed("network_timeout") from None
 
 
 def client_recovery(args, report, old, code_addr, web_addr):
@@ -690,16 +1002,18 @@ def client_recovery(args, report, old, code_addr, web_addr):
     )
     with forward(args, fresh["web"], web_addr), dial(web_addr) as original:
         http(original, b"exercise")
-        require(
-            fixture.exercise(web_addr, download_timeout=FUNCTIONAL_DOWNLOAD) == 7,
-            "wrong_probe_count",
-        )
+        with report.measure("network"):
+            require(
+                fixture.exercise(web_addr, download_timeout=FUNCTIONAL_DOWNLOAD) == 7,
+                "wrong_probe_count",
+            )
         report.data.update(both_half_closes=True, concurrent_paused_download_bytes=fixture.SIZE)
         original.sendall(b"verified")
         if args.benchmark:
             report.stage("benchmark")
             http(original, b"benchmark")
-            data = throughput.measure((args.host, args.control_port), web_addr)
+            with report.measure("network"):
+                data = throughput.measure((args.host, args.control_port), web_addr)
             report.data["benchmark"] = data
             original.sendall(pack_medians(data))
         http(original, b"finished")
@@ -724,20 +1038,7 @@ def client_recovery(args, report, old, code_addr, web_addr):
 
 
 def run_client(args, report):
-    report.stage("pairing")
-    cli(
-        args,
-        "pair",
-        "join",
-        "--create-profile",
-        "--label",
-        "laptop",
-        "--host",
-        args.host,
-        "--bind",
-        args.bind,
-        limit=WAIT,
-    )
+    pair_devices(args, report)
     require(not listing(args), "expected_zero_grants")
     report.stage("grant_code", initial_grants=0)
     print(
@@ -769,21 +1070,76 @@ def run_client(args, report):
     client_recovery(args, report, current, code_addr, web_addr)
 
 
+def failure_code(error, stage):
+    # Diagnostic text can contain private values. Only fixed harness reasons
+    # and selected fixture failures have stable report names.
+    if isinstance(error, CheckFailed):
+        return str(error)
+    if isinstance(error, KeyboardInterrupt):
+        return "cancelled"
+    if isinstance(error, SystemExit):
+        if str(error) == "Host startup failed":
+            return "host_start_failed"
+        if str(error) == "Host shutdown failed":
+            return "host_stop_failed"
+    if stage == "disposable_store":
+        return "store_setup_failed"
+    if stage == "cleanup":
+        return "store_cleanup_failed"
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "command_timeout"
+    if isinstance(error, TimeoutError):
+        return "network_timeout"
+    if isinstance(error, OSError):
+        return "system_error"
+    return "fixture_error"
+
+
 def operate(args, report):
     report.data.update(preflight(args))
     report.stage("disposable_store")
+    report.data["cleanup"] = "pending"
     with tempfile.TemporaryDirectory(dir="/tmp") as root, chdir(root):
         store = desktop.mac_store if sys.platform == "darwin" else pairing.private_store
         with store():
-            report.stage("setup")
-            if args.role == "host":
-                run_host(args, report)
-            else:
-                run_client(args, report)
-            report.stage("cleanup", unpair_verified=True)
+            try:
+                report.stage("setup")
+                if args.role == "host":
+                    run_host(args, report)
+                else:
+                    run_client(args, report)
+                protect_cleanup()
+                report.stage("cleanup", unpair_verified=True)
+            except (Exception, KeyboardInterrupt, SystemExit) as error:  # noqa: BLE001
+                protect_cleanup()
+                report.fail(error)
+                if report.data["stage"] == "pairing":
+                    report.data["local_save"] = local_save(args.role)
+                    if report.data["pairing_attempts"]:
+                        attempt = report.data["pairing_attempts"][-1]
+                        if attempt["outcome"] == "pending":
+                            attempt["outcome"] = report.data["failure"]
+                        attempt["local_save"] = report.data["local_save"]
+                report.save()
+    report.data["cleanup"] = "complete"
+    if "failure" in report.data:
+        return report.data["status"]
     result = report.data.get("benchmark", report.data.get("client_medians"))
     report.stage("complete")
     return "below_threshold" if result and not result["passed"] else "passed"
+
+
+def protect_cleanup():
+    # A first hangup can arrive after success or a different failure. Protect
+    # both the store and its directory, leaving Ctrl-C available if disposal stalls.
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def interrupt_once(signum, frame):
+    # The terminal and the shell can both signal the same foreground job.
+    protect_cleanup()
+    raise KeyboardInterrupt
 
 
 def main():
@@ -810,41 +1166,23 @@ def main():
     with stream:
         report = Report(stream, args)
         for sig in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, signal.default_int_handler)
+            signal.signal(sig, interrupt_once)
         try:
             result = operate(args, report)
-        except KeyboardInterrupt:
-            result = "interrupted"
-        except (Exception, SystemExit) as error:  # noqa: BLE001
-            # Command arguments, private terminals, paths, and socket exceptions
-            # can contain identifying information. Report only known categories.
-            result = "failed"
-            if isinstance(error, CheckFailed):
-                report.data["failure"] = str(error)
-            elif isinstance(error, SystemExit) and str(error) in (
-                "Host startup failed",
-                "Host shutdown failed",
-            ):
-                report.data["failure"] = (
-                    "host_start_failed"
-                    if str(error) == "Host startup failed"
-                    else "host_stop_failed"
-                )
-            elif report.data["stage"] == "disposable_store":
-                report.data["failure"] = "store_setup_failed"
-            elif report.data["stage"] == "cleanup":
-                report.data["failure"] = "store_cleanup_failed"
-            elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
-                report.data["failure"] = "deadline"
-            elif isinstance(error, OSError):
-                report.data["failure"] = "system_error"
-                report.data["errno"] = error.errno
-            else:
-                report.data["failure"] = "fixture_error"
+        except (Exception, KeyboardInterrupt, SystemExit) as error:  # noqa: BLE001
+            report.fail(error)
+            result = report.data["status"]
+            if report.data["cleanup"] == "pending":
+                report.data["cleanup"] = "unconfirmed"
         report.data["status"] = result
         report.save()
         detail = report.data.get("failure", report.data["stage"])
-        print(f"{result} ({detail}). Share the JSON report only.")
+        message = f"{result} ({detail}). Share the JSON report only.\n"
+        if report.data["stage"] == "pairing":
+            message = (
+                "Check both reports for local saves. Never repeat a pending approval.\n" + message
+            )
+        write_progress(message)
         return {"passed": 0, "below_threshold": 2, "interrupted": 130}.get(result, 1)
 
 
