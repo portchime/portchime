@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6](https://github.com/portchime/portchime/compare/v0.1.0-alpha.5...v0.1.0-alpha.6) - 2026-12-16
+
+### Added
+
+- *(forward)* forward one named TCP service in the internal lab ([#16](https://github.com/portchime/portchime/pull/16))
+- *(pairing)* [**breaking**] pair devices without granting service access ([#11](https://github.com/portchime/portchime/pull/11))
+
 ### Breaking Changes
 
 - The first successful profile activation after upgrading migrates the local database to schema version 3, including in a host-only build. A version 1 profile created by setup gains the service catalog and peer table. A version 2 profile retains its catalog and gains the peer table. Both retain the profile ID, protected identity, and configuration binding. Unchanged services keep their IDs and revisions. The peer table starts empty and pairing grants no service access.
