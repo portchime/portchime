@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from pairing import LIMIT, ceremony, command_terminal, host, private_store, require
@@ -116,10 +116,26 @@ def forward(exe, route, selector, target):
                 upstream, _ = target.accept()
                 with upstream:
                     upstream.settimeout(LIMIT)
-                    yield app, upstream
+                    yield (app, upstream), child
         finally:
             if child.poll() is None:
                 child.kill()
+
+
+def denied_retry(listener, process):
+    # The host can refuse Open before the retrying application returns from connect.
+    with suppress(ConnectionResetError), socket.create_connection(listener, LIMIT) as retry:
+        closed(retry)
+    stdout, stderr = process.communicate(timeout=LIMIT)
+    expected = [
+        b"error: forward interrupted",
+        b"Host refused Open on the active session.",
+        b"error: access denied",
+    ]
+    require(
+        process.returncode == 1 and not stdout and stderr.splitlines() == expected,
+        "Expected interruption and a host denial on the retained session",
+    )
 
 
 def no_accepts(*listeners):
@@ -233,8 +249,8 @@ def exercise(exe, code, web):
             "Grant changed another service",
         )
         with (
-            forward(exe, route, original, code) as ws,
-            forward(exe, route, http_ids, web) as connection,
+            forward(exe, route, original, code) as (ws, process),
+            forward(exe, route, http_ids, web) as (connection, _),
         ):
             websocket(*ws)
             echo(*ws)
@@ -261,8 +277,7 @@ def exercise(exe, code, web):
             print(f"Desktop CLI - revoked code in {elapsed * 1000:.1f} ms", flush=True)
             # This active listener submits an Open over the original session.
             # A fresh CLI would check its list and decline the stale selector locally.
-            with socket.create_connection(original_listener, LIMIT) as retry:
-                closed(retry)
+            denied_retry(original_listener, process)
             # Both sockets are the original objects, including the accepted
             # target socket. Reconnecting either end cannot satisfy this test.
             http(*connection)
@@ -283,8 +298,8 @@ def exercise(exe, code, web):
         denied_open(exe, route, original)
         no_accepts(code, web)
         with (
-            forward(exe, route, replacement, code) as ws,
-            forward(exe, route, http_ids, web) as connection,
+            forward(exe, route, replacement, code) as (ws, _),
+            forward(exe, route, http_ids, web) as (connection, _),
         ):
             websocket(*ws)
             echo(*ws)

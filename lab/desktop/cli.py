@@ -12,7 +12,7 @@ import sys
 import tempfile
 import termios
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 
 from ci import pairing
@@ -231,7 +231,11 @@ def listing(data):
     return entries
 
 
-def check_host_denial(returncode, stdout, stderr):
+def denied_retry(listener, process):
+    # Linux can report the denied socket's reset during connect instead of recv.
+    with suppress(ConnectionResetError), socket.create_connection(listener, LIMIT) as retry:
+        expect_closed(retry)
+    stdout, stderr = process.communicate(timeout=LIMIT)
     # The first stream closed before retry. A fresh command can report
     # access denied from List without either of these diagnostics.
     expected = (
@@ -239,16 +243,9 @@ def check_host_denial(returncode, stdout, stderr):
         b"Host refused Open on the active session.\n" + DENIED
     )
     require(
-        returncode == 1 and not stdout and stderr == expected,
+        process.returncode == 1 and not stdout and stderr == expected,
         "Expected stream interruption and host denial on the original session",
     )
-
-
-def denied_retry(listener, process):
-    with socket.create_connection(listener, LIMIT) as retry:
-        expect_closed(retry)
-    stdout, stderr = process.communicate(timeout=LIMIT)
-    check_host_denial(process.returncode, stdout, stderr)
 
 
 class Desktop:

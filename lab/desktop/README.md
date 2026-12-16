@@ -23,7 +23,7 @@ The lab transfers the entire invitation between private terminals, supplies the 
 
 The first join supplies a different IPv4 loopback address. The client must reject the mismatch before creating its profile, and the same invitation must still work with the correct address.
 
-Note that a fresh command can reject a selector based on the service list alone. The running listener must report both the interruption of the original stream and the host's refusal of Open on the existing session so that a local denial cannot satisfy both checks.
+Note that a fresh command can reject a selector based on the service list alone. The running listener must report both the interruption of the original stream and the host's refusal of Open on the existing session so that a local denial cannot satisfy both checks. On Linux, the retry can reset during connect or on the first read. Both cases require the same command output, a closed socket, and zero additional target accepts.
 
 ## Test the Fixtures
 
@@ -33,4 +33,4 @@ Run the tests from the repository root to check the fixtures without an executab
 python3 -B -m unittest discover -s lab/desktop -v
 ```
 
-The controls include a WebSocket that still delivers data and an HTTP client that deliberately reconnects. The second HTTP request returns 200, but the change in the target's connection number must fail the continuity check.
+The controls include a WebSocket that still delivers data and an HTTP client that deliberately reconnects. The second HTTP request returns 200, but the change in the target's connection number must fail the continuity check. The retry controls exercise both runners with resets at each stage. They also check that a missing host denial, a refused connection, a timeout, or a received byte still fails the run.

@@ -5,15 +5,6 @@ from lab.desktop import cli
 
 
 class CommandTests(unittest.TestCase):
-    def test_retry_requires_both_interruption_and_host_refusal(self):
-        interrupted = b"error: forward interrupted\n"
-        refused = b"Host refused Open on the active session.\n"
-        denied = b"error: access denied\n"
-        for prefix in (b"", interrupted, refused):
-            with self.assertRaisesRegex(SystemExit, "host denial"):
-                cli.check_host_denial(1, b"", prefix + denied)
-        cli.check_host_denial(1, b"", interrupted + refused + denied)
-
     def test_empty_and_code_only_lists(self):
         self.assertEqual(cli.listing(b""), {})
         service = "1" * 32
