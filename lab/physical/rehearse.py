@@ -86,6 +86,14 @@ class Console(Screen):
         result = json.loads(raw)
         require(result["topology"] == "loopback", "Wrong topology")
         require(result["role"] == self.report.stem, "Wrong role")
+        require(
+            result["cleanup"] == "complete"
+            and result["local_save"] == "saved"
+            and result["peer_save"] == "reported_saved"
+            and result["initial_grants"] == 0
+            and result["unpair_verified"],
+            "Missing pairing or cleanup evidence",
+        )
         status = result["status"]
         require(
             (code == 0 and status == "passed")
@@ -110,15 +118,22 @@ def role(name, root, options):
             start_new_session=True,
             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),  # noqa: PLW1509
         ) as child:
+            display = Console(child, master, report)
             try:
-                yield Console(child, master, report)
+                yield display
             finally:
                 # Give the role a chance to remove its disposable store before
                 # terminating any surviving processes in this test session.
                 if child.poll() is None:
-                    with suppress(ProcessLookupError, subprocess.TimeoutExpired):
-                        os.killpg(child.pid, signal.SIGINT)
-                        child.wait(timeout=8)
+                    # macOS can hold the exiting session leader until the
+                    # last private terminal output has been drained.
+                    with suppress(ProcessLookupError, subprocess.TimeoutExpired, TimeoutError):
+                        if not child.stdout.closed:
+                            os.killpg(child.pid, signal.SIGINT)
+                            deadline = time.monotonic() + 8
+                            while not child.stdout.closed:
+                                display.pump(deadline)
+                        child.wait(timeout=1)
                 with suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
     finally:
@@ -148,14 +163,17 @@ def exercise(args, root):
             args.reports.mkdir(mode=0o700, parents=True, exist_ok=True)
             for name in ("host.json", "client.json"):
                 require(not os.path.lexists(args.reports / name), "Existing report")
+            root = args.reports
         stage = "host invitation"
         with ExitStack() as stack:
             host_options = options + (["--client", LOCAL] if args.benchmark else [])
             host = stack.enter_context(role("host", root, host_options))
-            token = host.capture(TOKEN)
+            host.wait_for(b"Type ready to issue")
             stage = "client invitation"
             client = stack.enter_context(role("client", root, [*options, "--host", LOCAL]))
             client.wait_for(b"Enter the invitation (input hidden) ")
+            host.enter(b"ready")
+            token = host.capture(TOKEN)
             client.enter(token)
             stage = "pairing comparison"
             first, second = host.comparison(), client.comparison()
@@ -203,15 +221,10 @@ def exercise(args, root):
                 token not in client.screen and key not in host.screen and wrong not in host.screen,
                 "Input echoed",
             )
-            if args.reports:
-                stage = "saving reports"
-                for name, data in (("host", a), ("client", b)):
-                    with (args.reports / f"{name}.json").open("xb") as output:
-                        output.write(data)
             return "below_threshold" in (server["status"], guest["status"])
     except (Exception, KeyboardInterrupt, SystemExit):  # noqa: BLE001
         # Exceptions and child command lines can include private values.
-        detail = failure_stages(root)
+        detail = "" if stage == "report setup" else failure_stages(root)
         suffix = f" ({detail})" if detail else ""
         raise SystemExit(f"Loopback rehearsal failed during {stage}{suffix}") from None
 
