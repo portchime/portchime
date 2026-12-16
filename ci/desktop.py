@@ -102,6 +102,8 @@ def forward(exe, route, selector, target):
     listen = available()
     with subprocess.Popen(
         [exe, "--profile", "client", *open_args(route, selector, listen)],
+        # Keep readline from consuming output that communicate must check on denial.
+        bufsize=0,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as child:

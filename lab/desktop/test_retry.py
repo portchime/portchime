@@ -1,6 +1,7 @@
 """Check the retained-listener retry in both loopback runners."""
 
 import socket
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -19,6 +20,29 @@ PROOF = b"error: forward interrupted\n" + REFUSAL
 
 
 class RetainedListenerTests(unittest.TestCase):
+    def test_startup_read_cannot_hide_extra_output_from_the_ci_runner(self):
+        # The startup line and unexpected output must arrive in the same write.
+        script = (
+            "import os\n"
+            "os.write(1, b'Listening.\\nunexpected\\n')\n"
+            f"os.write(2, {PROOF!r})\n"
+            "raise SystemExit(1)"
+        )
+        launch = subprocess.Popen
+
+        def forward_process(args, **options):
+            return launch([sys.executable, "-c", script], **options)
+
+        target = Mock()
+        target.accept.return_value = MagicMock(), LISTENER
+        with (
+            patch.object(subprocess, "Popen", side_effect=forward_process),
+            patch.object(socket, "create_connection", side_effect=[MagicMock(), ConnectionResetError]),
+            desktop.forward("cli", "route", ("service", "grant"), target) as (_, process),
+            self.assertRaisesRegex(SystemExit, "Expected interruption"),
+        ):
+            desktop.denied_retry(LISTENER, process)
+
     def test_reset_during_connect_or_read_with_host_denial(self):
         for runner in (cli, desktop):
             for phase in ("connect", "read"):
@@ -54,13 +78,25 @@ class RetainedListenerTests(unittest.TestCase):
                 ):
                     runner.denied_retry(LISTENER, process)
 
-    def test_unavailable_listener_and_late_bytes_still_fail(self):
+    def test_unavailable_listener_and_silent_socket_still_fail(self):
         for runner in (cli, desktop):
             process = Mock(returncode=1)
             process.communicate.return_value = b"", PROOF
             for error in (ConnectionRefusedError, socket.timeout):
                 with patch.object(socket, "create_connection", side_effect=error), self.assertRaises(error):
                     runner.denied_retry(LISTENER, process)
+            retry = MagicMock()
+            retry.__enter__.return_value.recv.side_effect = socket.timeout
+            with (
+                patch.object(socket, "create_connection", return_value=retry),
+                self.assertRaises(socket.timeout),
+            ):
+                runner.denied_retry(LISTENER, process)
+
+    def test_late_bytes_still_fail(self):
+        for runner in (cli, desktop):
+            process = Mock(returncode=1)
+            process.communicate.return_value = b"", PROOF
             retry = MagicMock()
             retry.__enter__.return_value.recv.return_value = b"x"
             with (
