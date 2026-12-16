@@ -497,3 +497,392 @@ async fn another_paired_key_cannot_use_or_revoke_the_first_devices_grant() {
     .await
     .unwrap();
 }
+
+mod profile {
+    use super::*;
+    use crate::state::{UNCONFIGURED, WRONG_BINDING};
+
+    fn root() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    fn write_config(path: &Path, target: SocketAddr) {
+        fs::write(path, format!("services:\n  web: '{target}'\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn open(device: &Device, path: Option<&Path>) -> Result<Host> {
+        Host::open_profile(&device.dir, path, |id| device.identity(id), catalog)
+    }
+
+    fn unconfigured(root: &Path, name: &str) -> Device {
+        Device::new(root, name, Path::new(UNCONFIGURED))
+    }
+
+    // Keep the single-threaded session runtime from processing cancellation
+    // until the test has observed the independent owner's response.
+    fn hold_runtime(host: &Host) -> std::sync::mpsc::Sender<()> {
+        let (ready, held) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        host.sessions.as_ref().unwrap().runtime.spawn(async move {
+            ready.send(()).unwrap();
+            let _ = wait.recv_timeout(LIMIT);
+        });
+        held.recv_timeout(LIMIT).unwrap();
+        resume
+    }
+
+    #[test]
+    fn only_the_unconfigured_owner_can_open_before_first_activation() {
+        let root = root();
+        let path = root.path().join("web.yml");
+        write_config(&path, SocketAddr::new(IP, 1234));
+        let device = unconfigured(root.path(), "device");
+        let dir = &device.dir;
+        let unexpected = |_: &str| panic!("binding or lock failure must precede key lookup");
+        assert!(ClientProfile::load(dir, unexpected).is_err());
+        assert_eq!(
+            Host::open(dir, &path, unexpected, catalog).err(),
+            Some(WRONG_BINDING)
+        );
+        for other in ["", "unknown"] {
+            let profile = Device::new(root.path(), &format!("other{other}"), Path::new(other));
+            assert_eq!(open(&profile, None).err(), Some(WRONG_BINDING));
+        }
+        let locked = Host::open_profile(dir, None, |_| Err("locked"), catalog);
+        assert_eq!(locked.err(), Some("locked"));
+        assert!(!paths::has_socket(dir).unwrap());
+        assert!(!device.db().table_exists(None, "services").unwrap());
+
+        for _ in 0..2 {
+            let host = open(&device, None).unwrap();
+            assert_eq!(host.service_count(), 0);
+            assert!(Host::open_profile(dir, None, unexpected, catalog).is_err());
+            let db = device.db();
+            db.busy_timeout(Duration::ZERO).unwrap();
+            let err = db.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            drop(db);
+
+            let worker = thread::spawn(move || host.serve());
+            let current = status(dir).unwrap();
+            assert_eq!(current.services, 0);
+            assert!(!current.unapplied);
+            assert!(desktop::report(dir).unwrap().contains("0 services"));
+            assert_eq!(desktop::apply(dir), Err(desktop::UNAPPLIED));
+            stop(dir).unwrap();
+            worker.join().unwrap().unwrap();
+            assert!(!paths::has_socket(dir).unwrap());
+            assert!(ClientProfile::load(dir, unexpected).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_apply_reports_stopped_before_joining_the_session_runtime() {
+        let root = root();
+        let path = root.path().canonicalize().unwrap().join("web.yml");
+        write_config(&path, SocketAddr::new(IP, 1234));
+        let device = Device::new(root.path(), "host", &path);
+        let peer = unconfigured(root.path(), "peer");
+        let mut host = open(&device, Some(&path)).unwrap();
+        confirm(&host, &peer, "peer");
+        grant(&host, &peer, "peer");
+        sessions(&mut host);
+        host.pairing.state.fail_revoke_commit();
+        let policy = std::sync::Arc::downgrade(&host.pairing.state);
+        let resume = hold_runtime(&host);
+        let worker = thread::spawn(move || host.serve());
+
+        // Changing the target removes its grant in the apply transaction.
+        write_config(&path, SocketAddr::new(IP, 1235));
+        assert_eq!(desktop::apply(&device.dir), Err(STOPPED));
+        assert_eq!(policy.upgrade().unwrap().lock().err(), Some(STOPPED));
+        assert!(!worker.is_finished());
+        resume.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Err(STOPPED));
+        write_config(&path, SocketAddr::new(IP, 1234));
+        let recovered = open(&device, Some(&path)).unwrap();
+        assert!(
+            recovered
+                .pairing
+                .state
+                .status()
+                .unwrap()
+                .contains("1 grants")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_first_commit_preserves_the_binding_and_catalog_for_retry() {
+        timeout(LIMIT, async {
+            let root = root();
+            let device = unconfigured(root.path(), "device");
+            let path = root.path().join("web.yml");
+            let service = Target::bind(LOCAL).await.unwrap();
+            write_config(&path, service.local_addr().unwrap());
+            drop(open(&device, None).unwrap());
+            // The insert succeeds. The deferred constraint fails only at COMMIT,
+            // after the same transaction has also written the canonical binding.
+            device
+                .db()
+                .execute_batch(
+                    "CREATE TABLE missing (id INTEGER PRIMARY KEY);
+                     CREATE TABLE fault (id INTEGER REFERENCES missing(id) DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TRIGGER fail_first AFTER INSERT ON services
+                     BEGIN INSERT INTO fault VALUES (1); END;",
+                )
+                .unwrap();
+            let mut host = open(&device, None).unwrap();
+            let peer = unconfigured(root.path(), "peer");
+            let mut remote = open(&peer, None).unwrap();
+            confirm(&host, &peer, "peer");
+            confirm(&remote, &device, "device");
+            let here = sessions(&mut host);
+            let there = sessions(&mut remote);
+            remote.activate_first(&path).unwrap();
+            let web = grant(&remote, &device, "device");
+            let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            host.start_forward(peer.key.public(), there, web, listen).await.unwrap();
+            let mut app = TcpStream::connect(listen).await.unwrap();
+            let mut server = service.accept().await.unwrap().0;
+            exchange(&mut app, &mut server, 11).await;
+            assert_eq!(host.activate_first(&path), Err(STOPPED));
+            assert_eq!(host.enable_sessions(here), Err(STOPPED));
+            closed(&mut app).await;
+            drop(Target::bind(listen).await.unwrap());
+            drop(UdpSocket::bind(here).unwrap());
+            assert_eq!(host.service_count(), 0);
+            assert!(host.config.is_none());
+            drop(host);
+            assert_eq!(open(&device, Some(&path)).err(), Some(WRONG_BINDING));
+            let db = device.db();
+            let count: i64 = db
+                .query_row("SELECT count(*) FROM services", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+            db.execute_batch("DROP TRIGGER fail_first").unwrap();
+            drop(db);
+
+            let mut host = open(&device, None).unwrap();
+            let alias = root.path().join("alias");
+            fs::write(&path, "invalid").unwrap();
+            assert_eq!(host.activate_first(&path), Err(CONFIG));
+            write_config(&path, service.local_addr().unwrap());
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            host.activate_first(&alias).unwrap();
+            assert_eq!(host.service_count(), 1);
+            assert_eq!(host.activate_first(&path), Err(WRONG_BINDING));
+            drop(host);
+            fs::remove_file(alias).unwrap();
+            assert_eq!(open(&device, None).err(), Some(WRONG_BINDING));
+            let other = root.path().join("other.yml");
+            fs::copy(&path, &other).unwrap();
+            assert_eq!(open(&device, Some(&other)).err(), Some(WRONG_BINDING));
+            assert_eq!(open(&device, Some(&path)).unwrap().service_count(), 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    fn sessions(host: &mut Host) -> SocketAddr {
+        let route = UdpSocket::bind(LOCAL).unwrap().local_addr().unwrap();
+        host.enable_sessions(route).unwrap();
+        assert!(host.enable_sessions(route).is_err());
+        route
+    }
+
+    fn confirm(host: &Host, peer: &Device, label: &str) {
+        host.pairing
+            .state
+            .lock()
+            .unwrap()
+            .save_peer(peer.key.public().as_bytes(), label)
+            .unwrap();
+    }
+
+    fn grant(host: &Host, peer: &Device, label: &str) -> Open {
+        let policy = &host.pairing.state;
+        let (token, _, _) = policy.preview(label, "web").unwrap();
+        policy
+            .grant(label, "web", token, *peer.key.public().as_bytes())
+            .unwrap()
+    }
+
+    async fn exchange(local: &mut TcpStream, remote: &mut TcpStream, marker: u8) {
+        local.write_all(&[marker]).await.unwrap();
+        assert_eq!(remote.read_u8().await.unwrap(), marker);
+        remote.write_all(&[marker + 1]).await.unwrap();
+        assert_eq!(local.read_u8().await.unwrap(), marker + 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_preparation_and_stop_keep_address_ownership_consistent() {
+        timeout(LIMIT, async {
+            let root = root();
+            let a = unconfigured(root.path(), "a");
+            let b = unconfigured(root.path(), "b");
+            let mut first = open(&a, None).unwrap();
+            let mut second = open(&b, None).unwrap();
+            confirm(&first, &b, "office");
+            confirm(&second, &a, "home");
+            sessions(&mut first);
+            let route = sessions(&mut second);
+            let target = Target::bind(LOCAL).await.unwrap();
+            let path = root.path().join("web.yml");
+            write_config(&path, target.local_addr().unwrap());
+            second.activate_first(&path).unwrap();
+            let web = grant(&second, &a, "home");
+            let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            let peer = b.key.public();
+            let resume = hold_runtime(&first);
+            tokio::select! {
+                biased;
+                _ = first.start_forward(peer, route, web, listen) => panic!("runtime was held"),
+                _ = std::future::ready(()) => (),
+            }
+            assert_eq!(first.stop_forward(listen).await, Ok(false));
+            drop(Target::bind(listen).await.unwrap());
+            resume.send(()).unwrap();
+            first.start_forward(peer, route, web, listen).await.unwrap();
+            // An invalid route would fail if a duplicate ever reached connect.
+            assert_eq!(
+                first.start_forward(peer, LOCAL, web, listen).await,
+                Err(desktop::CONFLICT)
+            );
+            let resume = hold_runtime(&first);
+            tokio::select! {
+                biased;
+                _ = first.stop_forward(listen) => panic!("runtime was held"),
+                _ = std::future::ready(()) => (),
+            }
+            assert_eq!(
+                first.start_forward(peer, LOCAL, web, listen).await,
+                Err(desktop::CONFLICT)
+            );
+            write_config(&path, listen);
+            assert_eq!(first.activate_first(&path), Err(desktop::CONFLICT));
+            resume.send(()).unwrap();
+            assert_eq!(first.stop_forward(listen).await, Ok(true));
+            drop(Target::bind(listen).await.unwrap());
+            first.activate_first(&path).unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn serving_and_consuming_share_one_owner_and_preserve_unrelated_work() {
+        timeout(Duration::from_secs(20), async {
+            let root = root();
+            let a = unconfigured(root.path(), "a");
+            let b = unconfigured(root.path(), "b");
+            let mut first = open(&a, None).unwrap();
+            let mut second = open(&b, None).unwrap();
+            confirm(&first, &b, "office");
+            confirm(&second, &a, "home");
+            let here = sessions(&mut first);
+            let there = sessions(&mut second);
+            let incoming = second.connect(a.key.public(), here).await.unwrap();
+            assert!(list(&incoming, None).await.is_empty());
+
+            let target = Target::bind(LOCAL).await.unwrap();
+            let remote = root.path().join("remote.yml");
+            write_config(&remote, target.local_addr().unwrap());
+            second.activate_first(&remote).unwrap();
+            let remote_web = grant(&second, &a, "home");
+            let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            first
+                .start_forward(b.key.public(), there, remote_web, listen)
+                .await
+                .unwrap();
+            let mut app = TcpStream::connect(listen).await.unwrap();
+            let mut server = target.accept().await.unwrap().0;
+            exchange(&mut app, &mut server, 1).await;
+
+            let path = root.path().join("local.yml");
+            write_config(&path, listen);
+            assert_eq!(first.activate_first(&path), Err(desktop::CONFLICT));
+            assert_eq!(first.service_count(), 0);
+            assert!(list(&incoming, None).await.is_empty());
+            exchange(&mut app, &mut server, 3).await;
+
+            // No application has bound this target. The owner must still reject
+            // a forward here before the OS could grant the requested address.
+            let local = Target::bind(LOCAL).await.unwrap();
+            let unused = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            write_config(&path, unused);
+            first.activate_first(&path).unwrap();
+            assert_eq!(
+                first
+                    .start_forward(b.key.public(), there, remote_web, unused)
+                    .await,
+                Err(desktop::CONFLICT)
+            );
+            write_config(&path, local.local_addr().unwrap());
+            first.apply_catalog(None).unwrap();
+            let web = grant(&first, &b, "office");
+            assert_eq!(first.pairing.state.preview("office", "web").unwrap().2, 2);
+            let mut active = Active::open(&incoming, web, &local).await;
+            active.exchange(b"before", b"ok").await;
+
+            let other = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            first
+                .start_forward(b.key.public(), there, remote_web, other)
+                .await
+                .unwrap();
+            let mut extra = TcpStream::connect(other).await.unwrap();
+            let mut extra_server = target.accept().await.unwrap().0;
+            exchange(&mut extra, &mut extra_server, 5).await;
+            write_config(&path, other);
+            assert_eq!(first.apply_catalog(None), Err(desktop::CONFLICT));
+            assert!(first.unapplied());
+            active.exchange(b"during", b"ok").await;
+            write_config(&path, local.local_addr().unwrap());
+
+            assert_eq!(first.stop_forward(other).await, Ok(true));
+            assert_eq!(first.stop_forward(other).await, Ok(false));
+            closed(&mut extra).await;
+            closed(&mut extra_server).await;
+            drop(Target::bind(other).await.unwrap());
+            exchange(&mut app, &mut server, 7).await;
+            active.exchange(b"after", b"ok").await;
+            assert_eq!(first.pairing.state.preview("office", "web").unwrap().2, 2);
+            assert!(list(&incoming, None).await == [(web, "web".to_owned())]);
+
+            let worker = thread::spawn(move || first.serve());
+            assert_eq!(status(&a.dir).unwrap().services, 1);
+            let invitation = Invitation::parse(&invite(&a.dir, IP).unwrap(), IP).unwrap();
+            assert_ne!(invitation.address, here);
+            cancel(&a.dir).unwrap();
+            write_config(&path, listen);
+            assert_eq!(desktop::apply(&a.dir), Err(desktop::UNAPPLIED));
+            write_config(&path, local.local_addr().unwrap());
+            exchange(&mut app, &mut server, 9).await;
+            active.exchange(b"admin", b"ok").await;
+            stop(&a.dir).unwrap();
+            worker.join().unwrap().unwrap();
+            closed(&mut app).await;
+            drop(Target::bind(listen).await.unwrap());
+            let mut restarted = open(&a, Some(&path)).unwrap();
+            restarted.enable_sessions(here).unwrap();
+            let fresh = second.connect(a.key.public(), here).await.unwrap();
+            assert!(list(&fresh, None).await == [(web, "web".to_owned())]);
+            assert_eq!(
+                restarted.pairing.state.preview("office", "web").unwrap().2,
+                2
+            );
+            Active::open(&fresh, web, &local)
+                .await
+                .exchange(b"restart", b"ok")
+                .await;
+        })
+        .await
+        .unwrap();
+    }
+}

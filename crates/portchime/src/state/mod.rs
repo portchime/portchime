@@ -17,6 +17,10 @@ const SCHEMA_VERSION: u32 = if cfg!(feature = "desktop") { 4 } else { 3 };
 pub(crate) const STORAGE: &str = "could not read or commit profile state. Check storage and retry";
 const SCHEMA: &str = "unsupported or incomplete profile schema. Keep the directory intact. For a new identity, choose a new --profile directory";
 pub(crate) const WRONG_BINDING: &str = "profile or configuration path does not match setup";
+// A host path is canonical (absolute) and the v1 client binding is empty.
+// This relative marker is compared as bytes and never opened as a file.
+#[cfg(feature = "desktop")]
+pub(crate) const UNCONFIGURED: &str = "unconfigured";
 #[cfg(feature = "network")]
 pub(crate) const PEER_CONFLICT: &str =
     "pairing declined. A different key or name is already paired";
@@ -138,6 +142,48 @@ impl State {
         #[cfg(feature = "desktop")]
         grants::confirm(&tx, key)?;
         tx.commit().map_err(|_| STORAGE)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn prepare_unconfigured(&mut self) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE)?;
+        migrate(&tx)?;
+        // Never reconcile an empty catalog over a previously configured profile.
+        if tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM services)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(|_| STORAGE)?
+        {
+            return Err(WRONG_BINDING);
+        }
+        tx.commit().map_err(|_| STORAGE)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn activate_first(&mut self, path: &Path, services: &Catalog) -> Result<usize> {
+        if !path.is_absolute() || services.is_empty() {
+            return Err(WRONG_BINDING);
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE)?;
+        let changed = tx
+            .execute(
+                "UPDATE profile SET config = ?1 WHERE singleton = 1 AND config = ?2",
+                params![path.as_os_str().as_bytes(), UNCONFIGURED.as_bytes()],
+            )
+            .map_err(|_| STORAGE)?;
+        if changed != 1 {
+            return Err(WRONG_BINDING);
+        }
+        reconcile(&tx, services)?;
+        tx.commit().map_err(|_| STORAGE)?;
+        Ok(0)
     }
 
     /// Reports only grants removed by the committed catalog change.
