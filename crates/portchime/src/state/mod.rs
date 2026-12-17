@@ -293,6 +293,12 @@ fn reconcile(tx: &Transaction<'_>, services: &Catalog) -> Result<()> {
     Ok(())
 }
 
+// Every process spawned by a library test must take the write guard. A
+// child can keep a dropped directory lock alive until exec closes the
+// inherited descriptor. Wait for exit because spawn alone is not a fence.
+#[cfg(test)]
+pub(crate) static MIGRATION_CHILD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,7 +519,12 @@ mod tests {
             if committed {
                 child.env("PORTCHIME_AFTER_COMMIT", "yes");
             }
-            assert_eq!(child.output().unwrap().status.code(), Some(75));
+            let output = {
+                let _exclusive = MIGRATION_CHILD.write().unwrap();
+                child.output()
+            }
+            .unwrap();
+            assert_eq!(output.status.code(), Some(75), "{output:?}");
             let mut state = State::open(&path).unwrap();
             assert!(state.profile(&path, &path).is_ok());
             if committed {
