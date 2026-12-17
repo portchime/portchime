@@ -1,0 +1,13 @@
+{
+  "ready": ["ready", "Local network only. Internet assistance is off."],
+  "prepare": ["available", "Ten digits, including any leading zeros."],
+  "issue": ["available", "Show a new code"],
+  "incomplete": ["available", "Check the digits on the other screen."],
+  "checksum": ["available", "Check the digits on the other screen."],
+  "tab": ["available", "Check the digits on the other screen."],
+  "other": ["available", "Can't find the other device. Check its code and network."],
+  "cancel": ["ready", "Pairing cancelled"],
+  "expire": ["ready", "Code expired"],
+  "reissue": ["available", "Show a new code"],
+  "grouped": ["consumed", "Compare all three words in order"]
+}
