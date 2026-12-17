@@ -15,12 +15,62 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{sleep, timeout};
 
 use super::*;
-use crate::forward::Open;
+use crate::forward::{Open, test_hooks};
 use crate::protocol::session::{self, ListReply, Status};
 use crate::transport::{Endpoint, Route};
 
 const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 const BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+fn proc_tcp_endpoint(addr: SocketAddr) -> String {
+    let SocketAddr::V4(v4) = addr else {
+        panic!("expected IPv4 loopback address");
+    };
+    let octets = v4.ip().octets();
+    let ip = u32::from_ne_bytes(octets);
+    format!("{ip:08X}:{:04X}", v4.port())
+}
+
+#[cfg(target_os = "linux")]
+fn proc_tcp_state_and_rx(
+    local: SocketAddr,
+    remote: SocketAddr,
+) -> std::io::Result<Option<(u8, usize)>> {
+    let expected_local = proc_tcp_endpoint(local);
+    let expected_remote = proc_tcp_endpoint(remote);
+    let text = fs::read_to_string("/proc/net/tcp")?;
+    for line in text.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let Some(_slot) = fields.next() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing /proc/net/tcp slot",
+            ));
+        };
+        let (Some(local_hex), Some(remote_hex), Some(state_hex), Some(queues_hex)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated /proc/net/tcp row",
+            ));
+        };
+        if local_hex == expected_local && remote_hex == expected_remote {
+            let state = u8::from_str_radix(state_hex, 16).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid TCP state")
+            })?;
+            let rx_hex = queues_hex.split(':').nth(1).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "missing rx_queue")
+            })?;
+            let rx = usize::from_str_radix(rx_hex, 16).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid rx_queue")
+            })?;
+            return Ok(Some((state, rx)));
+        }
+    }
+    Ok(None)
+}
 
 // Only the test process is inspected. The administration socket is AF_UNIX
 // and may still be closing when the owner receives an acknowledgment.
@@ -170,15 +220,17 @@ impl Lab {
         assert!(desktop::revoke(&self.directory, "phone", "code").unwrap());
     }
 
-    async fn measure(&self, connection: &Connection, count: usize, stall: bool) -> Duration {
+    async fn measure(&self, connection: &Connection, count: usize, stall: Stall) -> Duration {
         let selector = self.grant(connection).await;
         let baseline = ip_sockets();
         let mut streams = Vec::with_capacity(count);
         for marker in 0..count {
             streams.push(self.open(connection, selector, marker as u8).await);
         }
-        if stall {
-            stall_uploads(&mut streams).await;
+        match stall {
+            Stall::None => {}
+            Stall::Uploads => stall_uploads(&mut streams).await,
+            Stall::Downloads => stall_downloads(&mut streams).await,
         }
         timeout(BUDGET, async {
             assert!(advertised(connection).await == Some(selector));
@@ -245,6 +297,38 @@ struct Active {
     uploaded: usize,
 }
 
+/// The host blocks on TCP while an upload is stalled and on QUIC while a
+/// download is. A revocation must interrupt either write.
+#[derive(Clone, Copy, Debug)]
+enum Stall {
+    None,
+    Uploads,
+    Downloads,
+}
+
+async fn stall_downloads(streams: &mut [Active]) {
+    const CHUNK: &[u8] = &[0xAA; 64 * 1024];
+    let mut written = vec![0; streams.len()];
+    let mut last_write = Instant::now();
+    while last_write.elapsed() < Duration::from_secs(1) {
+        for (stream, written) in streams.iter().zip(&mut written) {
+            loop {
+                match stream.target.try_write(CHUNK) {
+                    Ok(count) => {
+                        assert_ne!(count, 0);
+                        *written += count;
+                        last_write = Instant::now();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("the download ended instead of stalling: {error}"),
+                }
+            }
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(written.iter().all(|written| *written > 0));
+}
+
 async fn stall_uploads(streams: &mut [Active]) {
     // A paused reader alone does not establish backpressure. Keep every
     // sender trying until no stream can write a byte for a full second.
@@ -280,8 +364,13 @@ async fn stall_uploads(streams: &mut [Active]) {
 #[ignore = "run alone in release mode on an idle machine to count process sockets"]
 async fn revoke_under_load() {
     let mut lab = Lab::start().await;
-    let cases = [(1, false), (32, false), (32, true)];
-    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    let cases = [
+        (1, Stall::None),
+        (32, Stall::None),
+        (32, Stall::Uploads),
+        (32, Stall::Downloads),
+    ];
+    let mut samples = cases.map(|_| Vec::new());
     for round in 0..30 {
         let connection = lab
             .endpoint
@@ -310,11 +399,176 @@ async fn revoke_under_load() {
         times.sort();
         let median = (times[14] + times[15]) / 2;
         println!(
-            "{count} active, stalled {stall}, 30 revokes, median {median:?}, slowest {:?}",
+            "{count} active, stalled {stall:?}, 30 revokes, median {median:?}, slowest {:?}",
             times[29]
         );
     }
     lab.endpoint.close().await;
     stop(&lab.directory).unwrap();
     lab.worker.take().unwrap().join().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn revocation_interrupts_a_stalled_download() {
+    timeout(Duration::from_secs(30), async {
+        let mut lab = Lab::start().await;
+        let connection = lab
+            .endpoint
+            .connect(TransportAddr::Ip(lab.route))
+            .await
+            .unwrap();
+        let selector = lab.grant(&connection).await;
+        let stream = lab.open(&connection, selector, 1).await;
+        let target_addr = stream.target.local_addr().unwrap();
+        let host_addr = stream.target.peer_addr().unwrap();
+        let watch = test_hooks::LegWatch::bind(host_addr, target_addr);
+
+        let mut streams = [stream];
+        stall_downloads(&mut streams).await;
+        let mut stream = streams.into_iter().next().unwrap();
+        timeout(BUDGET, watch.wait_write_blocked())
+            .await
+            .expect("host never blocked on QUIC write");
+        assert!(watch.is_open());
+        assert!(!watch.was_cancelled());
+
+        let start = Instant::now();
+        let revoked = desktop::revoke(&lab.directory, "phone", "code");
+        let elapsed = start.elapsed();
+        assert_eq!(revoked, Ok(true));
+        assert!(elapsed <= BUDGET, "revoke took {elapsed:?}");
+        assert!(
+            watch.was_cancelled(),
+            "revocation did not interrupt this host leg"
+        );
+        assert!(!watch.is_open(), "host socket survived acknowledgment");
+        assert!(
+            timeout(BUDGET, stream.recv.received_reset())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        assert!(advertised(&connection).await.is_none());
+
+        drop(stream);
+        drop(watch);
+        connection.close(0_u32.into(), b"");
+        lab.endpoint.close().await;
+        stop(&lab.directory).unwrap();
+        lab.worker.take().unwrap().join().unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn revocation_interrupts_a_blocked_download_after_linux_epipe() {
+    // Fill the pinned transport's 1_250_000-byte stream window (minus the
+    // 5-byte Status::Ok and 1-byte probe marker already read by Lab::open) so
+    // the host blocks in write_all with an unread tail and FIN in CLOSE_WAIT.
+    const STREAM_WINDOW: usize = 1_250_000;
+    const PREFIX: usize = 6;
+    const TAIL: usize = 48 * 1024;
+    const PAYLOAD: usize = STREAM_WINDOW + TAIL;
+    const TCP_CLOSE_WAIT: u8 = 0x08;
+
+    timeout(Duration::from_secs(30), async {
+        let mut lab = Lab::start().await;
+        let connection = lab
+            .endpoint
+            .connect(TransportAddr::Ip(lab.route))
+            .await
+            .unwrap();
+        let selector = lab.grant(&connection).await;
+        let mut stream = lab.open(&connection, selector, 1).await;
+        let target_addr = stream.target.local_addr().unwrap();
+        let host_addr = stream.target.peer_addr().unwrap();
+        let watch = test_hooks::LegWatch::bind(host_addr, target_addr);
+
+        let payload: Vec<u8> = (0..PAYLOAD).map(|i| (i / 251) as u8).collect();
+        stream.target.write_all(&payload).await.unwrap();
+        stream.target.shutdown().await.unwrap();
+
+        // Wait until the host's TCP socket is in CLOSE_WAIT with unread bytes
+        // behind the saturated QUIC stream window, and the host's upload loop
+        // is blocked on write_all.
+        timeout(Duration::from_secs(10), async {
+            watch.wait_write_blocked().await;
+            loop {
+                if let Some((state, rx)) = proc_tcp_state_and_rx(host_addr, target_addr).unwrap()
+                    && state == TCP_CLOSE_WAIT
+                {
+                    // Linux counts the unread FIN as one byte in rx_queue.
+                    assert!(rx > 1, "host drained the whole payload");
+                    if rx <= TAIL + PREFIX {
+                        sleep(Duration::from_millis(50)).await;
+                        if proc_tcp_state_and_rx(host_addr, target_addr).unwrap()
+                            == Some((TCP_CLOSE_WAIT, rx))
+                        {
+                            break;
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("host did not block in CLOSE_WAIT behind a saturated stream");
+
+        // Reset the target after FIN and require positive proof that the host
+        // consumed EPIPE while blocked in write_all and kept the stream alive.
+        stream.target.set_zero_linger().unwrap();
+        let Active {
+            mut recv,
+            send: _send,
+            target,
+            ..
+        } = stream;
+        drop(target);
+        timeout(Duration::from_secs(5), watch.wait_epipe_consumed())
+            .await
+            .expect("host did not consume EPIPE while blocked");
+        assert!(
+            timeout(Duration::from_millis(200), recv.received_reset())
+                .await
+                .is_err(),
+            "EPIPE withdrew the finished download"
+        );
+        assert!(advertised(&connection).await == Some(selector));
+        // Confirm the leg is still live immediately before revocation so an
+        // independent exit cannot satisfy the assertions below.
+        assert!(watch.is_open(), "EPIPE dropped the host socket");
+        assert!(!watch.was_cancelled());
+
+        // Revoke live before the client drains a single byte.
+        let start = Instant::now();
+        let revoked = desktop::revoke(&lab.directory, "phone", "code");
+        let elapsed = start.elapsed();
+        assert_eq!(revoked, Ok(true));
+        assert!(elapsed <= BUDGET, "revoke took {elapsed:?}");
+        assert!(
+            watch.was_cancelled(),
+            "revocation did not interrupt the post-EPIPE host leg"
+        );
+        assert!(!watch.is_open(), "host socket survived acknowledgment");
+        assert!(
+            timeout(BUDGET, recv.received_reset())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        assert!(advertised(&connection).await.is_none());
+
+        drop(recv);
+        drop(watch);
+        connection.close(0_u32.into(), b"");
+        lab.endpoint.close().await;
+        stop(&lab.directory).unwrap();
+        lab.worker.take().unwrap().join().unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }

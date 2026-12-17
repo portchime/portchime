@@ -79,21 +79,46 @@ async fn handle(mut stream: Stream, session: Arc<Session>) -> Result<(), Error> 
     // The inner future owns both sockets. Even if the entire connection
     // disappears, it must drop before the registration wakes the owner.
     let registration = &opening;
+    #[cfg(test)]
+    let dialed = Arc::new(std::sync::Mutex::new(None));
+    #[cfg(test)]
+    let dialed_ref = dialed.clone();
+    #[cfg(test)]
+    let leg_record: Arc<std::sync::Mutex<Option<Arc<test_hooks::LegRecord>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    #[cfg(test)]
+    let leg_record_ref = leg_record.clone();
     let transfer = async move {
         let target = registration.target;
         let connect = async {
             let socket = dial(target).await?;
             #[cfg(test)]
+            {
+                *dialed_ref.lock().unwrap() = socket.local_addr().ok().zip(socket.peer_addr().ok());
+            }
+            #[cfg(test)]
             registration.after_connect().await;
             Ok(socket)
         };
         stream
-            .connect_checked(target, connect, || registration.promote())
+            .connect_checked(target, connect, || {
+                #[cfg(test)]
+                if let Some(pair) = *dialed_ref.lock().unwrap() {
+                    *leg_record_ref.lock().unwrap() = test_hooks::active_record(pair);
+                }
+                registration.promote()
+            })
             .await
     };
     tokio::select! {
         biased;
-        _ = cancelled => Err(Error::Interrupted),
+        _ = cancelled => {
+            #[cfg(test)]
+            if let Some(record) = leg_record.lock().unwrap().as_ref() {
+                record.on_cancelled();
+            }
+            Err(Error::Interrupted)
+        }
         result = transfer => result,
     }
 }

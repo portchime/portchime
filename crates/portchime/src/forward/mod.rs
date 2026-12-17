@@ -156,6 +156,9 @@ async fn dial(target: SocketAddr) -> std::io::Result<TcpStream> {
 // the peer has finished its payload and all of it has been written to TCP.
 struct TcpLeg {
     socket: TcpStream,
+    // Dropped after `socket` so test observation sees the closed descriptor.
+    #[cfg(all(test, feature = "desktop"))]
+    _guard: test_hooks::LegGuard,
 }
 
 impl TcpLeg {
@@ -178,7 +181,11 @@ impl TcpLeg {
         SockRef::from(&socket)
             .set_tcp_keepalive(&keepalive)
             .map_err(|_| Error::Interrupted)?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            #[cfg(all(test, feature = "desktop"))]
+            _guard: test_hooks::LegGuard::open(local, remote),
+        })
     }
 
     fn restore_close(socket: &TcpStream) -> std::io::Result<()> {
@@ -331,33 +338,168 @@ async fn poll_now<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
-// After the local FIN no read is pending, so a later reset would have no
-// consumer while the reverse half waits on QUIC. Read readiness stays set
-// after EOF and would spin, so wait for the error condition alone. A peer
-// that still waits for its reply never raises one, however long it stays
-// silent. An ordinary close raises one only when its kernel resets a late
-// write or stops tracking the closed socket. Linux reports the latter in
-// reply to a keepalive probe from this leg.
-async fn reset_after_eof(socket: &TcpStream) {
-    loop {
-        // The wait fails only when the runtime is shutting down.
-        let Ok(ready) = socket.ready(Interest::ERROR).await else {
-            return;
-        };
-        // Tokio may return without the requested readiness.
-        if !ready.is_error() {
-            continue;
+// Wait for the error that ends a local socket while nothing is reading it.
+// That is the case after the local FIN, when the reverse half can wait on QUIC
+// for as long as it likes, and while the upload is blocked by a remote reader
+// that has paused. A reset would otherwise have no consumer and would hold the
+// slot. Read readiness stays set in both cases and would spin, so wait for the
+// error condition alone. A healthy peer never raises one, however long it
+// stays silent. A peer that closes normally raises one only when its kernel
+// resets a late write or stops tracking the closed socket. Linux reports the
+// latter in reply to a keepalive probe from this leg.
+//
+// Reading the pending error clears it, so the caller must act on the result.
+async fn socket_error(socket: &TcpStream) -> std::io::Error {
+    // A caller's socket can also raise error readiness for its error queue, so
+    // only a pending socket error ends the wait. Check for it inside async_io,
+    // which clears the readiness that led to this check and nothing newer. A
+    // reset that arrives in between still wakes the next wait.
+    let error = socket.async_io(Interest::ERROR, || {
+        SockRef::from(socket)
+            .take_error()?
+            .ok_or_else(|| std::io::ErrorKind::WouldBlock.into())
+    });
+    // The wait itself fails only when the runtime is shutting down.
+    error.await.unwrap_or_else(|error| error)
+}
+
+// Linux reports a reset as EPIPE once it has the peer's FIN and this leg has
+// not sent its own. It still returns the unread payload and that FIN after the
+// error has been read. Every other error may follow a partial payload, which
+// would end in a clean EOF if the socket were read further. That includes a
+// Linux reset after both sides have sent a FIN, and every reset on macOS.
+fn follows_fin(error: &std::io::Error) -> bool {
+    cfg!(target_os = "linux") && error.kind() == std::io::ErrorKind::BrokenPipe
+}
+
+#[cfg(all(test, feature = "desktop"))]
+pub(crate) mod test_hooks {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::Notify;
+
+    pub(crate) type LegKey = (SocketAddr, SocketAddr);
+
+    pub(crate) struct LegRecord {
+        open: AtomicBool,
+        blocked: AtomicBool,
+        epipe: AtomicBool,
+        cancelled: AtomicBool,
+    }
+
+    impl LegRecord {
+        fn new() -> Self {
+            Self {
+                open: AtomicBool::new(true),
+                blocked: AtomicBool::new(false),
+                epipe: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+            }
         }
-        // Only a pending socket error is terminal. A caller's socket can also
-        // raise error readiness for its error queue. Reading the pending error
-        // clears it, so act on it at once.
-        if !matches!(socket.take_error(), Ok(None)) {
-            return;
+
+        pub(crate) fn on_write_blocked(&self) {
+            if !self.blocked.swap(true, Ordering::SeqCst) {
+                NOTIFY.notify_waiters();
+            }
         }
-        // Clear the cached readiness so that the next wait needs a new event.
-        let _ = socket.try_io(Interest::ERROR, || {
-            Err::<(), _>(std::io::ErrorKind::WouldBlock.into())
-        });
+
+        pub(crate) fn on_epipe_consumed(&self) {
+            if !self.epipe.swap(true, Ordering::SeqCst) {
+                NOTIFY.notify_waiters();
+            }
+        }
+
+        pub(crate) fn on_cancelled(&self) {
+            if !self.cancelled.swap(true, Ordering::SeqCst) {
+                NOTIFY.notify_waiters();
+            }
+        }
+    }
+
+    static ACTIVE: LazyLock<Mutex<HashMap<LegKey, Arc<LegRecord>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static NOTIFY: Notify = Notify::const_new();
+
+    pub(crate) struct LegGuard {
+        key: LegKey,
+        record: Arc<LegRecord>,
+    }
+
+    impl LegGuard {
+        pub(crate) fn open(local: SocketAddr, peer: SocketAddr) -> Self {
+            let key = (local, peer);
+            let record = Arc::new(LegRecord::new());
+            ACTIVE.lock().unwrap().insert(key, Arc::clone(&record));
+            NOTIFY.notify_waiters();
+            Self { key, record }
+        }
+
+        pub(crate) fn record(&self) -> Arc<LegRecord> {
+            Arc::clone(&self.record)
+        }
+    }
+
+    impl Drop for LegGuard {
+        fn drop(&mut self) {
+            self.record.open.store(false, Ordering::SeqCst);
+            let mut active = ACTIVE.lock().unwrap();
+            if active
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.record))
+            {
+                active.remove(&self.key);
+            }
+            drop(active);
+            NOTIFY.notify_waiters();
+        }
+    }
+
+    pub(crate) fn active_record(key: LegKey) -> Option<Arc<LegRecord>> {
+        ACTIVE.lock().unwrap().get(&key).cloned()
+    }
+
+    /// Observer bound directly to one leg's record via shared ownership.
+    pub(crate) struct LegWatch {
+        record: Arc<LegRecord>,
+    }
+
+    impl LegWatch {
+        pub(crate) fn bind(local: SocketAddr, peer: SocketAddr) -> Self {
+            let record =
+                active_record((local, peer)).expect("leg must be active before binding watch");
+            Self { record }
+        }
+
+        pub(crate) fn is_open(&self) -> bool {
+            self.record.open.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn was_cancelled(&self) -> bool {
+            self.record.cancelled.load(Ordering::SeqCst)
+        }
+
+        pub(crate) async fn wait_write_blocked(&self) {
+            loop {
+                let notified = NOTIFY.notified();
+                if self.record.blocked.load(Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) async fn wait_epipe_consumed(&self) {
+            loop {
+                let notified = NOTIFY.notified();
+                if self.record.epipe.load(Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
     }
 }
 
@@ -462,6 +604,8 @@ impl Stream {
     }
 
     async fn copy(&mut self, mut leg: TcpLeg) -> Result<(), Error> {
+        #[cfg(all(test, feature = "desktop"))]
+        let leg_record = leg._guard.record();
         let (mut reader, mut writer) = leg.socket.split();
         // This one registration serves the stop check and the later wait for
         // the acknowledgement. noq removes a registration only when the peer
@@ -472,13 +616,37 @@ impl Stream {
         let mut acknowledged = false;
         let upload = async {
             let mut bytes = vec![0; BUFFER];
+            let mut gone = false;
             loop {
                 let count = reader.read(&mut bytes).await?;
                 if count == 0 {
                     self.send.finish()?;
-                    return Ok::<_, std::io::Error>(reader);
+                    return Ok::<_, std::io::Error>((reader, gone));
                 }
-                self.send.write_all(&bytes[..count]).await?;
+                // A blocked QUIC writer must still notice a local reset. The
+                // remote reader may never drain what is already in flight.
+                let mut write = pin!(self.send.write_all(&bytes[..count]));
+                tokio::select! {
+                    biased;
+                    result = &mut write => result?,
+                    error = async {
+                        #[cfg(all(test, feature = "desktop"))]
+                        leg_record.on_write_blocked();
+                        socket_error(reader.as_ref()).await
+                    }, if !gone => {
+                        if !follows_fin(&error) {
+                            return Err(error);
+                        }
+                        // The payload is complete and only its delivery is
+                        // left. An ordinary close ends up here as well, about
+                        // a minute later, so let the remote reader set the
+                        // pace. The error was cleared, so remember it.
+                        gone = true;
+                        #[cfg(all(test, feature = "desktop"))]
+                        leg_record.on_epipe_consumed();
+                        write.await?;
+                    }
+                }
             }
         };
         let download = async {
@@ -503,12 +671,17 @@ impl Stream {
             let mut upload = pin!(upload);
             let mut download = pin!(download);
             tokio::select! {
-                reader = &mut upload => {
-                    let reader = reader?;
+                result = &mut upload => {
+                    let (reader, gone) = result?;
+                    let left = async {
+                        if !gone {
+                            socket_error(reader.as_ref()).await;
+                        }
+                    };
                     tokio::select! {
                         biased;
                         result = &mut download => result.map(|()| true),
-                        () = reset_after_eof(reader.as_ref()) => Ok(false),
+                        () = left => Ok(false),
                     }
                 }
                 result = &mut download => {

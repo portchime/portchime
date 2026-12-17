@@ -2,7 +2,7 @@
 
 The Portchime half-close checks verify that a TCP peer which finishes sending and then resets frees its forwarding slot without any action from the silent peer at the other end, and that a healthy half-closed stream keeps its slot and still receives its complete reply.
 
-**The fix passed on macOS and Linux in both directions, and an independent review asked for the corrections recorded here.** Five items remain open and are [reported separately](#separate-observations). The transport keeps a stop notification for every stream that ends in a local reset, a sender that resets while its upload is stalled still occupies its slot, an ordinary close after FIN holds its slot for about a minute unless the surviving peer writes first, the wait that protects a finished upload is best effort, and both loopback routes remain below the unchanged 50% throughput requirement. See the [redacted observations](halfclose.txt) and [build inputs](halfclose-inputs.sha256). The earlier [session recovery results](recovery.md) describe the build before this change.
+**The fix passed on macOS and Linux in both directions, and an independent review asked for the corrections recorded here.** Five items were open at the time of this half-close record and are [reported separately](#separate-observations). The stalled-upload item was later addressed in the [stalled-upload verification record](stalled.md). The remaining items stay open - the transport keeps a stop notification for every stream that ends in a local reset, an ordinary close after FIN holds its slot for about a minute unless the surviving peer writes first (and behind an 80-second paused reader can still end short in a reset), the wait that protects a finished upload is best effort, and both loopback routes remain below the unchanged 50% throughput requirement. See the [redacted observations](halfclose.txt) and [build inputs](halfclose-inputs.sha256). The earlier [session recovery results](recovery.md) describe the build before this change.
 
 ## Cause and Change
 
@@ -114,7 +114,7 @@ Portchime cannot remove these entries, because noq offers no way to cancel a reg
 
 The [stalled upload check](stalled.py) fills 32 slots this way and resets every sender. On both systems, in both directions, and on both the checkpoint and the candidate, all 32 slots stayed occupied for 15 seconds while every request in that time received `Busy`. Once the paused readers drained, every reader saw a reset, none saw a clean EOF, and 32 fresh controls were then verified on the same session. The check exits unsuccessfully in order to retain this result. Note that the "Reset without FIN" control in the earlier diagnostic covered only uploads that were not stalled.
 
-A possible remedy is to watch the same error condition while a QUIC write is blocked, which would mirror the existing check for a blocked TCP writer. It is not part of this change because it would abort a stalled transfer earlier than today, and that needs its own review against the paused reader results. The review agreed that this belongs in a separate change, and that it is required before the D6 requirement is closed.
+A possible remedy is to watch the same error condition while a QUIC write is blocked, which would mirror the existing check for a blocked TCP writer. It was not part of the half-close change and was implemented and verified separately in [stalled.md](stalled.md).
 
 ### Ordinary Close
 
