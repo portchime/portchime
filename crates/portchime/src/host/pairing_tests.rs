@@ -132,10 +132,11 @@ impl Lab {
     }
 
     async fn codes(&self) -> (Confirmation, Confirmation) {
+        let profile = self.client.client();
         let token = self.issue();
         let (host, client) = tokio::try_join!(
             approve(&self.host.dir, "phone"),
-            start(self.client.client(), LOCAL, "laptop", token)
+            start(profile, LOCAL, "laptop", token)
         )
         .unwrap();
         assert!(host.code() == client.code());
@@ -935,12 +936,12 @@ async fn client_deadline_after_confirm_reports_expiry_without_guessing_the_host_
                     }
                 }
             });
-            // End the local wait well before either the host deadline or
-            // the three-second post-commit report timeout.
-            token.deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let profile = lab.client.client();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            token.deadline = deadline;
             let (mut owner, guest) = tokio::try_join!(
                 approve(&lab.host.dir, "phone"),
-                start(lab.client.client(), LOCAL, "laptop", token)
+                start(profile, LOCAL, "laptop", token)
             )
             .unwrap();
             assert!(owner.code() == guest.code());
