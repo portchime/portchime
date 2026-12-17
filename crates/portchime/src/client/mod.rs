@@ -20,6 +20,7 @@ use crate::transport::{Endpoint, Route};
 const DENIED: &str = "access denied";
 const INVALID: &str = "invalid service list";
 const INTERRUPTED: &str = "session interrupted. Check the route and start a new session";
+const SESSION_LIMIT: &str = "session limit reached";
 const UNAVAILABLE: &str = "requested loopback port unavailable";
 
 struct Session {
@@ -70,6 +71,11 @@ impl Session {
                         std::io::stderr(),
                         "Host refused Open on the active session."
                     );
+                } else if error == Error::SessionLimit {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Session limit reached. Existing transfers can finish. Start a new session for new connections once a session slot is free."
+                    );
                 } else {
                     let _ = writeln!(std::io::stderr(), "error: {error}");
                 }
@@ -118,25 +124,55 @@ impl Forward {
             selector,
         } = self;
         tokio::pin!(stop);
+        // None once this session has retired.
+        let mut listener = Some(listener);
+        let mut conn_closed = false;
         let mut workers = JoinSet::new();
         let result = loop {
-            tokio::select! {
+            if listener.is_none() && workers.is_empty() {
+                if !conn_closed {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop => break Ok(()),
+                        _ = connection.closed() => {}
+                        () = forward::wait_pending_acks(&connection) => {
+                            connection.close(forward::SESSION_BUDGET_CODE.into(), b"budget");
+                        }
+                    }
+                }
+                break Err(SESSION_LIMIT);
+            }
+            let retired = tokio::select! {
                 biased;
                 _ = &mut stop => break Ok(()),
-                _ = connection.closed() => break Err(INTERRUPTED),
+                _ = connection.closed(), if !conn_closed => {
+                    conn_closed = true;
+                    if listener.is_some() && !forward::is_session_limit_close(&connection) {
+                        break Err(INTERRUPTED);
+                    }
+                    #[cfg(all(test, feature = "desktop"))]
+                    forward::test_hooks::on_client_budget_close_observed(connection.stable_id());
+                    // Keep polling existing workers so any transfer whose
+                    // final bytes and FIN are already buffered in QUIC can
+                    // finish writing to a paused local TCP application.
+                    true
+                }
                 Some(result) = workers.join_next(), if !workers.is_empty() => {
                     match result {
                         Err(_) => break Err(INTERRUPTED),
-                        Ok(Err(error)) => {
-                            report(error);
-                            if error == Error::Denied {
-                                break Err(DENIED);
+                        Ok(Err(Error::SessionLimit)) => true,
+                        Ok(result) => {
+                            if let Err(error) = result {
+                                report(error);
+                                if error == Error::Denied {
+                                    break Err(DENIED);
+                                }
                             }
+                            forward::is_client_retired(&connection)
                         }
-                        Ok(Ok(())) => {}
                     }
                 }
-                incoming = listener.accept() => {
+                incoming = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
                     let socket = match incoming {
                         Ok(socket) => socket,
                         Err(error) if error.kind() == ErrorKind::ConnectionAborted => continue,
@@ -148,7 +184,13 @@ impl Forward {
                     }
                     let connection = connection.clone();
                     workers.spawn(async move { forward::forward(&connection, host, selector, socket).await });
+                    false
                 }
+            };
+            // Say so as soon as the port closes, even when only
+            // acknowledgements remain and the exit may still be far off.
+            if retired && listener.take().is_some() {
+                report(Error::SessionLimit);
             }
         };
         drop(listener);

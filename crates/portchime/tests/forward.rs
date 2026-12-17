@@ -1441,3 +1441,147 @@ async fn client_resets_without_a_stop_reset_every_target() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn ten_thousand_local_resets_in_either_direction_retire_at_the_stop_budget() {
+    use portchime::forward::STOP_RETIRE;
+
+    timeout(Duration::from_secs(120), async {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let service = pair.service(listener.local_addr().unwrap());
+
+        for app_resets in [true, false] {
+            let conn = pair.serve(service.clone()).await;
+            let mut count = 0usize;
+            let mut retired = false;
+            for _ in 0..10_000 {
+                let (mut app, sock) = sockets(LOCAL).await;
+                let fwd = tokio::spawn({
+                    let conn = conn.clone();
+                    let host_id = pair.host_id;
+                    async move { forward(&conn, host_id, OPEN, sock).await }
+                });
+                // Whichever comes first decides. A slow dial is not a refusal.
+                let mut fwd = fwd;
+                let (mut target, _) = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap(),
+                    refused = &mut fwd => {
+                        assert_eq!(refused.unwrap(), Err(Error::SessionLimit));
+                        retired = true;
+                        break;
+                    }
+                };
+                app.write_all(b"r").await.unwrap();
+                assert_eq!(target.read_u8().await.unwrap(), b'r');
+                let (reset, kept) = if app_resets {
+                    (app, target)
+                } else {
+                    (target, app)
+                };
+                reset.set_zero_linger().unwrap();
+                drop(reset);
+                assert_eq!(fwd.await.unwrap(), Err(Error::Interrupted));
+                drop(kept);
+                count += 1;
+            }
+            assert!(
+                retired,
+                "app_resets={app_resets} did not retire within 10,000 resets"
+            );
+            assert_eq!(count, STOP_RETIRE, "app_resets={app_resets}");
+            if !app_resets {
+                let closed = timeout(Duration::from_secs(5), conn.closed())
+                    .await
+                    .expect("host did not close retiring session after target resets");
+                assert!(matches!(
+                    closed,
+                    iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                        if c.error_code == 2u32.into() && c.reason.as_ref() == b"budget"
+                ));
+            } else {
+                conn.close(0u32.into(), b"");
+            }
+
+            // Explicit new session recovers cleanly.
+            let fresh = pair.serve(service.clone()).await;
+            let (mut app, sock) = sockets(LOCAL).await;
+            let fwd = tokio::spawn({
+                let fresh = fresh.clone();
+                let host_id = pair.host_id;
+                async move { forward(&fresh, host_id, OPEN, sock).await }
+            });
+            let (mut target, _) = listener.accept().await.unwrap();
+            app.write_all(b"ok").await.unwrap();
+            app.shutdown().await.unwrap();
+            let mut body = Vec::new();
+            target.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"ok");
+            target.write_all(b"hi").await.unwrap();
+            target.shutdown().await.unwrap();
+            body.clear();
+            app.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"hi");
+            assert_eq!(fwd.await.unwrap(), Ok(()));
+            fresh.close(0u32.into(), b"");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn client_without_stop_retires_host_session_at_the_stop_budget() {
+    use portchime::forward::STOP_RETIRE;
+
+    timeout(Duration::from_secs(120), async {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let service = pair.service(listener.local_addr().unwrap());
+        let conn = pair.serve(service.clone()).await;
+
+        let mut receivers = Vec::new();
+        let mut completed = 0usize;
+        for _ in 0..10_000 {
+            let Ok((mut tx, mut rx)) = conn.open_bi().await else {
+                break;
+            };
+            if tx.write_all(&request()).await.is_err() {
+                break;
+            }
+            let mut status = [0; 5];
+            if rx.read_exact(&mut status).await.is_err() || status != [0; 5] {
+                break;
+            }
+            let (mut target, _) = listener.accept().await.unwrap();
+            tx.reset(1u32.into()).unwrap();
+            expect_reset(&mut target).await;
+            receivers.push(rx);
+            completed += 1;
+        }
+        assert_eq!(completed, STOP_RETIRE);
+        let closed = timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("host did not close retiring connection");
+        assert!(matches!(
+            closed,
+            iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                if c.error_code == 2u32.into() && c.reason.as_ref() == b"budget"
+        ));
+        drop(receivers);
+
+        // Explicit new session works cleanly after retirement.
+        let fresh = pair.serve(service).await;
+        let (mut tx, mut rx, mut target) = open(&fresh, &listener).await;
+        tx.write_all(b"z").await.unwrap();
+        tx.finish().unwrap();
+        assert_eq!(target.read_u8().await.unwrap(), b'z');
+        assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+        target.write_all(b"y").await.unwrap();
+        target.shutdown().await.unwrap();
+        assert_eq!(rx.read_to_end(16).await.unwrap(), b"y");
+        fresh.close(0u32.into(), b"");
+    })
+    .await
+    .unwrap();
+}

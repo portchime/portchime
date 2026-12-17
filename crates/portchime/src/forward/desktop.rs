@@ -1,7 +1,7 @@
 //! The policy slot covers the whole dial, status reply, and both copy directions.
 
 use super::*;
-use crate::policy::{Policy, Session};
+use crate::policy::{OpenError, Policy, Session};
 use crate::protocol::session::Request;
 use crate::transport::Sessions;
 use tokio::sync::oneshot;
@@ -10,6 +10,7 @@ pub(crate) async fn run(
     mut listener: Sessions,
     policy: Arc<Policy>,
     mut stop: oneshot::Receiver<()>,
+    limits: StopLimits,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -28,14 +29,25 @@ pub(crate) async fn run(
                     continue;
                 };
                 let session = Arc::new(session);
-                connections.spawn(serve_connection(connection, move |stream| {
-                    handle(stream, session.clone())
-                }));
+                connections.spawn(serve_connection_with_limits(
+                    connection,
+                    move |stream| handle(stream, session.clone()),
+                    limits,
+                ));
             }
         }
     }
     connections.shutdown().await;
     listener.close().await;
+}
+
+impl From<Refused> for OpenError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Retired => Self::Retired,
+            Refused::Busy => Self::Status(Status::Busy),
+        }
+    }
 }
 
 async fn handle(mut stream: Stream, session: Arc<Session>) -> Result<(), Error> {
@@ -65,9 +77,11 @@ async fn handle(mut stream: Stream, session: Arc<Session>) -> Result<(), Error> 
         }
         Request::Open(selector) => selector,
     };
-    let (opening, cancelled) = match session.open(selector) {
+    let admit = || stream.budget.try_admit().map_err(OpenError::from);
+    let (opening, cancelled, admission) = match session.open_checked(selector, admit) {
         Ok(work) => work,
-        Err(status) => {
+        Err(OpenError::Retired) => return Err(stream.reject_budget()),
+        Err(OpenError::Status(status)) => {
             stream.reject(status).await;
             return Err(if status == Status::Busy {
                 Error::Busy
@@ -101,7 +115,7 @@ async fn handle(mut stream: Stream, session: Arc<Session>) -> Result<(), Error> 
             Ok(socket)
         };
         stream
-            .connect_checked(target, connect, || {
+            .connect_admitted(target, connect, admission, || {
                 #[cfg(test)]
                 if let Some(pair) = *dialed_ref.lock().unwrap() {
                     *leg_record_ref.lock().unwrap() = test_hooks::active_record(pair);

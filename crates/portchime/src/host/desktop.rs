@@ -1,6 +1,7 @@
 //! Owner-only requests on the profile's authenticated Unix socket.
 
 use super::*;
+use crate::forward::StopLimits;
 use crate::policy::{STOPPED, WRONG_KEY};
 use crate::state::{STALE, UNCONFIGURED, UNCONFIRMED, WRONG_BINDING};
 use crate::transport::Sessions;
@@ -131,6 +132,19 @@ impl Host {
     /// Session and invitation endpoints share the verified identity. The
     /// invitation can exhaust its own budget and close without stopping TCP.
     pub fn enable_sessions(&mut self, address: SocketAddr) -> Result<()> {
+        self.enable_sessions_inner(address, StopLimits::PRODUCTION)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_sessions_with_limits(
+        &mut self,
+        address: SocketAddr,
+        limits: StopLimits,
+    ) -> Result<()> {
+        self.enable_sessions_inner(address, limits)
+    }
+
+    fn enable_sessions_inner(&mut self, address: SocketAddr, limits: StopLimits) -> Result<()> {
         drop(self.pairing.state.lock()?);
         if self.sessions.is_some() || address.port() == 0 {
             return Err("specify one fixed UDP session port");
@@ -156,7 +170,7 @@ impl Host {
                     #[cfg(not(test))]
                     let client = ();
                     if ready.send(client).is_ok() {
-                        crate::forward::desktop::run(listener, policy, stop).await;
+                        crate::forward::desktop::run(listener, policy, stop, limits).await;
                     }
                 });
             })

@@ -265,6 +265,11 @@ impl Drop for Session {
     }
 }
 
+pub(crate) enum OpenError {
+    Status(Status),
+    Retired,
+}
+
 impl Session {
     fn owner(&self) -> std::result::Result<MutexGuard<'_, Owner>, Status> {
         let owner = self.policy.lock().map_err(|_| Status::Denied)?;
@@ -283,19 +288,29 @@ impl Session {
         Ok(page(&entries))
     }
 
-    pub fn open(
+    /// Authorize an Open, then claim the connection's stop-notification entry
+    /// and the forwarding slot under one policy lock. The first refusal that
+    /// applies wins: Denied, Busy on a control-only session, then Retired or
+    /// Busy from `reserve`, and Busy when no slot is free. A retired connection
+    /// must refuse as retired even when every slot is taken, because waiting
+    /// for a slot there cannot help.
+    pub fn open_checked<P>(
         &self,
         selector: Open,
-    ) -> std::result::Result<(Opening, oneshot::Receiver<()>), Status> {
-        let mut owner = self.owner()?;
+        reserve: impl FnOnce() -> std::result::Result<P, OpenError>,
+    ) -> std::result::Result<(Opening, oneshot::Receiver<()>, P), OpenError> {
+        let mut owner = self.owner().map_err(OpenError::Status)?;
         let target = owner
             .state
             .authorize(&self.peer, selector)
             .ok()
             .flatten()
-            .ok_or(Status::Denied)?;
-        if self.control_only
-            || owner.streams.len() >= HOST_LIMIT
+            .ok_or(OpenError::Status(Status::Denied))?;
+        if self.control_only {
+            return Err(OpenError::Status(Status::Busy));
+        }
+        let permit = reserve()?;
+        if owner.streams.len() >= HOST_LIMIT
             || owner
                 .streams
                 .values()
@@ -303,7 +318,8 @@ impl Session {
                 .count()
                 >= PEER_LIMIT
         {
-            return Err(Status::Busy);
+            drop(permit);
+            return Err(OpenError::Status(Status::Busy));
         }
         let id = owner.next;
         owner.next += 1;
@@ -324,6 +340,7 @@ impl Session {
                 target,
             },
             cancelled,
+            permit,
         ))
     }
 }

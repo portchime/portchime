@@ -2,7 +2,7 @@
 
 The Portchime stalled-upload checks verify that a TCP peer which resets while its upload is blocked behind QUIC flow control frees its forwarding slot without waiting for the paused reader at the other end, while preserving healthy stalled transfers, sibling replies, and live desktop revocation.
 
-**Stalled-upload slot recovery and cancellation passed on macOS and Ubuntu in both directions, including live desktop revocation after a Linux `EPIPE` event.** Four separate items remain open and are recorded explicitly below - ordinary-close short resets behind an 80-second paused reader, retained stop notifications in noq 1.7.0, default-keepalive external reader timeouts on macOS, and loopback throughput below the 50% threshold. See the [build inputs](stalled-inputs.sha256) and the preceding [half-close record](halfclose.md).
+**Stalled-upload slot recovery and cancellation passed on macOS and Ubuntu in both directions, including live desktop revocation after a Linux `EPIPE` event.** Three separate items remain open and are recorded explicitly below - ordinary-close short resets behind an 80-second paused reader, default-keepalive external reader timeouts on macOS, and loopback throughput below the 50% threshold. Retained stop notifications in noq 1.7.0 are addressed in the separate follow-up change recorded in [registrations.md](registrations.md). See the [build inputs](stalled-inputs.sha256) and the preceding [half-close record](halfclose.md).
 
 ## Cause and Change
 
@@ -81,7 +81,7 @@ Six alternating-order release benchmarks ran in each system's quiet window (`bas
 | Ubuntu Round 3 | Base | 801.20 (22.5%) / 679.33 (20.5%) | 714.48 (20.0%) / 656.74 (20.5%) |
 
 - **External reader keepalive on macOS** - On Ubuntu, `reader.py` exited 0. On macOS, `reader.py` passed the 45-second idle check, both 16-second paused 8 MiB transfers, and all 60 forwarded reads with external keepalive enabled, and exited 1 on 7 upload and 10 download timeouts without external keepalive (matching the historical macOS limitation documented in [halfclose.md](halfclose.md#paused-readers-and-throughput)).
-- **Retained stop notifications** - `registrations.py` remains open for the separate retained-notification change.
+- **Retained stop notifications** - Addressed in the separate follow-up change recorded in [registrations.md](registrations.md) (provisional per-connection limits, verified on Ubuntu, with one unexplained macOS test failure).
 - **Repeated suites** - Python harness tests (11 of 11), desktop Clippy with warnings denied, `network` tests (64 passed, 1 ignored on both systems), `desktop` tests (149 passed, 5 ignored on macOS and 147 passed, 5 ignored on Ubuntu), `capacity.py`, and `crash.py` passed on both platforms. On Ubuntu, `halfclose.py` passed with both its default intervals (15 s / 90 s) and `--wait 75 --long 0`. On macOS, `halfclose.py` ran with `--wait 3 --long 0` (covering reset recovery, ordinary-close late-byte recovery, and the 3-second healthy check while skipping the 90-second mixed ordinary-close phase).
 - **Scope limits** - All runs used synthetic loopback targets on a single Apple M2 Pro (macOS 27.0.1 ARM64) and an offline Ubuntu 24.04.5 ARM64 QEMU guest on that Mac. Hosted CI and two-physical-computer verification remain open.
 
