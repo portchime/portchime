@@ -80,6 +80,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
 
       - name: Check formatting, lints, and tests
+        id: tests
         shell: bash
         run: |
           flags=()
@@ -161,3 +162,20 @@ jobs:
           fi
           cargo build --frozen --release -p portchime
           python3 ci/benchmark.py "${baseline[@]}" target/release/portchime
+
+      # Run last so a failed comparison cannot skip the lab or package checks.
+      - name: Compare stalled uploads on the same Mac test build
+        if: >-
+          !cancelled() && github.event_name == 'pull_request' && runner.os == 'macOS' &&
+          (contains(matrix.features, 'network') || matrix.features == 'desktop') &&
+          (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure')
+        shell: bash
+        run: |
+          sysctl -n hw.logicalcpu
+          focused=(cargo test --workspace --frozen --features '${{ matrix.features }}' --test forward -- stalled_upload --nocapture)
+          parallel=0
+          serial=0
+          "${focused[@]}" || parallel=$?
+          "${focused[@]}" --test-threads=1 || serial=$?
+          echo "Stalled uploads parallel=$parallel serial=$serial"
+          (( parallel == 0 && serial == 0 ))

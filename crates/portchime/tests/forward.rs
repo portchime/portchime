@@ -1,6 +1,6 @@
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -136,72 +136,126 @@ async fn no_accept(listener: &TcpListener) {
 
 type Control = (SendStream, RecvStream, TcpStream);
 
-/// Returns `None` when the host answers `Busy` without dialing.
-async fn try_open(connection: &Connection, listener: &TcpListener) -> Option<Control> {
-    let (mut tx, mut rx) = connection.open_bi().await.unwrap();
-    tx.write_all(&request()).await.unwrap();
-    let mut status = [9; 5];
-    rx.read_exact(&mut status).await.unwrap();
-    if status == [4, 0, 0, 0, 0] {
-        return None;
+// Transport credit, host admission, and the local accept can each delay a
+// control. Include the unfinished wait when the overall deadline interrupts it.
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Open,
+    Write,
+    Status,
+    Accept,
+    Retry,
+}
+
+struct RecoveryTrace {
+    phase: Phase,
+    since: Instant,
+    elapsed: [Duration; 5],
+}
+
+impl RecoveryTrace {
+    fn enter(&mut self, phase: Phase) {
+        let now = Instant::now();
+        self.elapsed[self.phase as usize] += now - self.since;
+        self.phase = phase;
+        self.since = now;
     }
-    assert_eq!(status, OK);
-    let (target, _) = listener.accept().await.unwrap();
-    Some((tx, rx, target))
 }
 
-/// How a session's slots came back after their peers left.
-struct Recovery {
-    controls: Vec<Control>,
-    /// `Busy` replies before the first slot returned.
-    refusals: usize,
-    first: Duration,
-    all: Duration,
+fn test_case(sender: &str) -> String {
+    let thread = std::thread::current();
+    format!(
+        "test={} sender={sender}",
+        thread.name().unwrap_or("forward")
+    )
 }
 
-/// Holds `count` fresh controls on one session. A retained forwarding slot
-/// answers `Busy`. The limit covers the whole operation, including an open
-/// that hangs instead of being refused.
+// Connection errors can include peer-supplied reasons. Keep only the error
+// kind and counters from the loopback connection.
+fn transport(connection: &Connection) -> String {
+    let closed = connection
+        .close_reason()
+        .map(|e| std::io::Error::from(e).kind());
+    let stats = connection.stats();
+    format!(
+        "closed={closed:?} lost={}/{} resets_sent={} resets_received={}",
+        stats.lost_packets,
+        stats.sent_packets,
+        stats.frame_tx.reset_stream,
+        stats.frame_rx.reset_stream
+    )
+}
+
+/// Hold every control until the caller has verified simultaneous capacity.
+/// The same deadline covers all opens, including retries after `Busy`.
 async fn recover(
     connection: &Connection,
     listener: &TcpListener,
     count: usize,
-    limit: Duration,
-) -> Recovery {
+    sender: &str,
+) -> Vec<Control> {
     let start = Instant::now();
-    let mut found = Recovery {
-        controls: Vec::new(),
-        refusals: 0,
-        first: Duration::ZERO,
-        all: Duration::ZERO,
+    let mut trace = RecoveryTrace {
+        phase: Phase::Open,
+        since: start,
+        elapsed: [Duration::ZERO; 5],
     };
-    let opened = timeout(limit, async {
-        while found.controls.len() < count {
-            if let Some(control) = try_open(connection, listener).await {
-                if found.controls.is_empty() {
-                    found.first = start.elapsed();
-                }
-                found.controls.push(control);
+    let mut controls = Vec::new();
+    let mut first = None;
+    let mut busy = 0;
+    let mut consecutive_busy = 0;
+    let opened = timeout(Duration::from_secs(5), async {
+        while controls.len() < count {
+            trace.enter(Phase::Open);
+            let (mut tx, mut rx) = connection.open_bi().await.map_err(|_| "open failed")?;
+            trace.enter(Phase::Write);
+            tx.write_all(&request()).await.map_err(|_| "write failed")?;
+            trace.enter(Phase::Status);
+            let mut status = [9; 5];
+            rx.read_exact(&mut status)
+                .await
+                .map_err(|_| "status failed")?;
+            if status == [4, 0, 0, 0, 0] {
+                busy += 1;
+                consecutive_busy += 1;
+                drop((tx, rx));
+                trace.enter(Phase::Retry);
+                sleep(Duration::from_millis(20)).await;
                 continue;
             }
-            if found.controls.is_empty() {
-                found.refusals += 1;
+            if status != OK {
+                return Err("unexpected status");
             }
-            sleep(Duration::from_millis(20)).await;
+            trace.enter(Phase::Accept);
+            let (target, _) = listener.accept().await.map_err(|_| "accept failed")?;
+            first.get_or_insert((start.elapsed(), busy));
+            consecutive_busy = 0;
+            controls.push((tx, rx, target));
         }
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap_or(Err("timeout"));
+    let pending = opened
+        .err()
+        .map(|reason| (trace.phase, trace.since.elapsed(), reason));
+    trace.enter(Phase::Open);
+    let [open, write, status, accept, retry] = trace.elapsed;
+    eprintln!(
+        "{} held={}/{count} elapsed={:?} first_and_refusals={first:?} busy={busy} \
+         consecutive_busy={consecutive_busy} pending={pending:?} open={open:?} write={write:?} \
+         status={status:?} accept={accept:?} retry={retry:?} {}",
+        test_case(sender),
+        controls.len(),
+        start.elapsed(),
+        transport(connection)
+    );
     assert!(
         opened.is_ok(),
         "only {} of {count} slots recovered",
-        found.controls.len()
+        controls.len()
     );
-    found.all = start.elapsed();
-    println!(
-        "{count} slots recovered: first after {:?} and {} refusals, all after {:?}",
-        found.first, found.refusals, found.all
-    );
-    found
+    controls
 }
 
 /// The 33rd request on the full session and a request on a second connection
@@ -286,8 +340,8 @@ impl HalfClosed {
         expect_full(&self.session, &self.second_connection, &self.listener).await;
     }
 
-    async fn recover(&self, count: usize) -> Recovery {
-        recover(&self.session, &self.listener, count, Duration::from_secs(5)).await
+    async fn recover(&self, count: usize) -> Vec<Control> {
+        recover(&self.session, &self.listener, count, "half-closed").await
     }
 
     /// Joins the next `count` client forwards on their own, within a bound,
@@ -313,11 +367,21 @@ impl HalfClosed {
 /// Writes on every socket until none has accepted a byte for a full second,
 /// and returns the bytes that each one accepted. A paused reader alone does
 /// not establish backpressure.
-async fn stall(senders: &mut [&mut TcpStream]) -> Vec<usize> {
+async fn stall(
+    senders: &mut [&mut TcpStream],
+    direction: &str,
+    stats: impl Fn() -> String,
+) -> Vec<usize> {
+    let start = Instant::now();
+    let mut last = start;
+    let mut longest_gap = Duration::ZERO;
     let mut sent = vec![0; senders.len()];
     let mut progress = Instant::now();
     while progress.elapsed() < Duration::from_secs(1) {
-        for (sender, sent) in senders.iter_mut().zip(&mut sent) {
+        let now = Instant::now();
+        longest_gap = longest_gap.max(now - last);
+        last = now;
+        for (index, (sender, sent)) in senders.iter_mut().zip(&mut sent).enumerate() {
             loop {
                 match sender.try_write(&[42; 64 * 1024]) {
                     Ok(count) => {
@@ -327,18 +391,34 @@ async fn stall(senders: &mut [&mut TcpStream]) -> Vec<usize> {
                         progress = Instant::now();
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                    Err(error) => panic!("the upload ended instead of stalling: {error}"),
+                    Err(error) => panic!(
+                        "{} index={index} bytes={sent} stall_elapsed={:?} longest_gap={longest_gap:?} \
+                         socket={:?} os_error={:?} {}",
+                        test_case(direction),
+                        start.elapsed(),
+                        error.kind(),
+                        error.raw_os_error(),
+                        stats()
+                    ),
                 }
             }
         }
         sleep(Duration::from_millis(5)).await;
     }
+    eprintln!(
+        "{} stall_elapsed={:?} longest_gap={:?} bytes_by_index={sent:?} {}",
+        test_case(direction),
+        start.elapsed(),
+        longest_gap.max(last.elapsed()),
+        stats()
+    );
     sent
 }
 
 /// A full session in which every upload from one side is blocked behind a
 /// reader that has never read.
 struct Stalled {
+    direction: &'static str,
     // Dropping the endpoints would close the connection.
     _pair: Pair,
     session: Connection,
@@ -353,17 +433,49 @@ struct Stalled {
 
 impl Stalled {
     async fn fill(client_sends: bool) -> Self {
+        let direction = if client_sends { "app" } else { "target" };
+        let start = Instant::now();
+        // Only setup exits are unexpected. After fill, cancellation and
+        // resets deliberately end the same workers.
+        let first_exit = Arc::new(Once::new());
         let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
         let pair = Pair::new().await;
         let service = pair.service(listener.local_addr().unwrap());
-        let session = pair.serve(service.clone()).await;
+        let (session, host) = pair.connect().await;
+        let observer = host.weak_handle();
+        let primary = service.clone();
+        let setup = Arc::downgrade(&first_exit);
+        tokio::spawn(async move {
+            let result = primary.serve(host).await;
+            if setup.upgrade().is_some() {
+                eprintln!(
+                    "{} setup_elapsed={:?} host_session={result:?}",
+                    test_case(direction),
+                    start.elapsed()
+                );
+            }
+        });
         let second_connection = pair.serve(service).await;
         let (mut senders, mut readers) = (Vec::new(), Vec::new());
         let mut forwards = JoinSet::new();
-        for _ in 0..32 {
+        for index in 0..32 {
             let (app, socket) = sockets(LOCAL).await;
             let (client, host) = (session.clone(), pair.host_id);
-            forwards.spawn(async move { forward(&client, host, OPEN, socket).await });
+            let setup = Arc::downgrade(&first_exit);
+            forwards.spawn(async move {
+                let result = forward(&client, host, OPEN, socket).await;
+                if let Some(first) = setup.upgrade() {
+                    first.call_once(|| {
+                        eprintln!(
+                            "{} index={index} setup_elapsed={:?} first_client_exit={result:?} {}",
+                            test_case(direction),
+                            start.elapsed(),
+                            transport(&client)
+                        )
+                    });
+                }
+                result
+            });
             let (target, _) = listener.accept().await.unwrap();
             let (sender, reader) = if client_sends {
                 (app, target)
@@ -376,13 +488,22 @@ impl Stalled {
             senders.push(sender);
             readers.push(reader);
         }
-        let sent = stall(&mut senders.iter_mut().collect::<Vec<_>>()).await;
+        let sent = stall(
+            &mut senders.iter_mut().collect::<Vec<_>>(),
+            direction,
+            || {
+                let host = observer.upgrade().as_ref().map(transport);
+                format!("client=({}) host={host:?}", transport(&session))
+            },
+        )
+        .await;
         assert!(sent.iter().all(|sent| *sent > 0));
         let held = Self {
             _pair: pair,
             session,
             second_connection,
             listener,
+            direction,
             senders,
             readers,
             sent,
@@ -396,8 +517,8 @@ impl Stalled {
         expect_full(&self.session, &self.second_connection, &self.listener).await;
     }
 
-    async fn recover(&self, count: usize) -> Recovery {
-        recover(&self.session, &self.listener, count, Duration::from_secs(5)).await
+    async fn recover(&self, count: usize) -> Vec<Control> {
+        recover(&self.session, &self.listener, count, self.direction).await
     }
 
     /// Only now do the paused readers drain what was queued for them. An
@@ -906,7 +1027,7 @@ async fn reset_releases_a_stream_blocked_on_a_slow_quic_reader() {
         let (_send, mut recv, mut target) = open(&conn, &listener).await;
         // Never read the reply. Flow control then blocks the host's QUIC
         // writer, and the host stops reading the socket that will be reset.
-        assert!(stall(&mut [&mut target]).await[0] > 0);
+        assert!(stall(&mut [&mut target], "target", || transport(&conn)).await[0] > 0);
         let early = timeout(Duration::from_millis(50), recv.received_reset()).await;
         assert!(early.is_err(), "the upload ended before its sender reset");
         target.set_zero_linger().unwrap();
@@ -1213,7 +1334,7 @@ async fn reset_after_half_close_frees_every_slot_while_the_other_peer_stays_sile
             }
             // The silent peers stay open. Closing or writing to them would
             // free the very slots under test.
-            let mut controls = held.recover(31).await.controls;
+            let mut controls = held.recover(31).await;
             held.expect_full().await;
             // Every client forward must end on its own. A later write from a
             // survivor could otherwise wake a worker that was still stuck.
@@ -1226,7 +1347,7 @@ async fn reset_after_half_close_frees_every_slot_while_the_other_peer_stays_sile
             waiting.read_to_end(&mut body).await.unwrap();
             assert_eq!(body, b"late");
             assert_eq!(held.join(1).await, 0);
-            controls.extend(held.recover(1).await.controls);
+            controls.extend(held.recover(1).await);
             held.expect_full().await;
             exchange_markers(controls).await;
 
@@ -1251,7 +1372,7 @@ async fn reset_frees_every_stalled_upload_while_the_readers_stay_paused() {
             }
             // Hold all 32 fresh controls at once before any reader drains. A
             // single returned slot could otherwise be reused for each of them.
-            let controls = held.recover(32).await.controls;
+            let controls = held.recover(32).await;
             held.expect_full().await;
             while let Some(result) = held.forwards.join_next().await {
                 assert_eq!(result.unwrap(), Err(Error::Interrupted));
@@ -1277,7 +1398,7 @@ async fn a_healthy_stalled_upload_outlives_the_resets_around_it() {
                 sender.set_zero_linger().unwrap();
                 drop(sender);
             }
-            let controls = held.recover(31).await.controls;
+            let controls = held.recover(31).await;
             held.expect_full().await;
             held.expect_resets().await;
 
@@ -1310,7 +1431,7 @@ async fn cancellation_resets_every_stalled_upload() {
             assert!(start.elapsed() < Duration::from_secs(1));
             // The senders are still open and the readers are still paused, so
             // only the cancellation can return these slots.
-            let controls = held.recover(32).await.controls;
+            let controls = held.recover(32).await;
             held.expect_full().await;
             for sender in &mut held.senders {
                 expect_reset(sender).await;
@@ -1370,7 +1491,7 @@ async fn ordinary_close_after_half_close_holds_its_slot_until_a_late_write_is_re
             for socket in &mut held.second {
                 socket.write_all(b"r").await.unwrap();
             }
-            let controls = held.recover(32).await.controls;
+            let controls = held.recover(32).await;
             held.expect_full().await;
             assert_eq!(held.join(32).await, 32);
             exchange_markers(controls).await;
