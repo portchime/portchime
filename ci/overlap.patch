@@ -1,0 +1,172 @@
+--- a/crates/portchime/src/forward/mod.rs
++++ b/crates/portchime/src/forward/mod.rs
+@@ -197,6 +197,7 @@
+ // the peer has finished its payload and all of it has been written to TCP.
+ struct TcpLeg {
+     socket: TcpStream,
++    host_leg: bool,
+     // Dropped after `socket` so test observation sees the closed descriptor.
+     #[cfg(all(test, feature = "desktop"))]
+     _guard: test_hooks::LegGuard,
+@@ -226,6 +227,7 @@
+         test_hooks::configure_buffer(&socket, remote).map_err(|_| Error::Interrupted)?;
+         Ok(Self {
+             socket,
++            host_leg: expected.is_some(),
+             #[cfg(all(test, feature = "desktop"))]
+             _guard: test_hooks::LegGuard::open(local, remote),
+         })
+@@ -1429,13 +1431,27 @@
+     ) -> Result<(), Error> {
+         #[cfg(all(test, feature = "desktop"))]
+         let leg_record = leg._guard.record();
++        let role = if leg.host_leg { "host" } else { "client" };
++        let index = self.send.id().index();
++        let start = std::time::Instant::now();
++        let report = |op: &str, error: &std::io::Error| {
++            if index < 32 {
++                eprintln!(
++                    "test={} role={role} stream={index} op={op} elapsed={:?} kind={:?} os={:?}",
++                    std::thread::current().name().unwrap_or("forward"),
++                    start.elapsed(),
++                    error.kind(),
++                    error.raw_os_error()
++                );
++            }
++        };
+         let (mut reader, mut writer) = leg.socket.split();
+         let upload_done = AtomicBool::new(false);
+         let upload = async {
+             let mut bytes = vec![0; BUFFER];
+             let mut gone = false;
+             loop {
+-                let count = reader.read(&mut bytes).await?;
++                let count = reader.read(&mut bytes).await.inspect_err(|e| report("read", e))?;
+                 if count == 0 {
+                     self.send.finish()?;
+                     upload_done.store(true, Ordering::SeqCst);
+@@ -1452,6 +1468,7 @@
+                         leg_record.on_write_blocked();
+                         socket_error(reader.as_ref()).await
+                     }, if !gone => {
++                        report("socket_error", &error);
+                         if !follows_fin(&error) {
+                             return Err(error);
+                         }
+@@ -1480,7 +1497,7 @@
+                     tokio::select! {
+                         biased;
+                         result = &mut write => {
+-                            result?;
++                            result.inspect_err(|e| report("write", e))?;
+                             #[cfg(all(test, feature = "desktop"))]
+                             leg_record.on_tcp_bytes_written(count);
+                             break;
+--- a/crates/portchime/tests/forward.rs
++++ b/crates/portchime/tests/forward.rs
+@@ -220,7 +220,10 @@
+     let mut first = None;
+     let mut busy = 0;
+     let mut consecutive_busy = 0;
+-    let opened = timeout(Duration::from_secs(5), async {
++    let held = std::cell::Cell::new(0);
++    let mut arrivals = Vec::new();
++    let mut expired = None;
++    let open = async {
+         while controls.len() < count {
+             trace.enter(Phase::Open);
+             let (mut tx, mut rx) = connection.open_bi().await.map_err(|_| "open failed")?;
+@@ -247,11 +250,26 @@
+             first.get_or_insert((start.elapsed(), busy));
+             consecutive_busy = 0;
+             controls.push((tx, rx, target));
++            arrivals.push(start.elapsed().as_millis());
++            held.set(controls.len());
+         }
+         Ok(())
+-    })
+-    .await
+-    .unwrap_or(Err("timeout"));
++    };
++    let opened = {
++        tokio::pin!(open);
++        match timeout(Duration::from_secs(5), &mut open).await {
++            Ok(result) => result,
++            Err(_) => {
++                expired = Some(held.get());
++                eprintln!("{} deadline_held={}/{count}", test_case(sender), held.get());
++                // This experiment must still fail even if every control opens late.
++                let later = timeout(Duration::from_secs(12), open).await;
++                eprintln!("{} after_deadline={later:?}", test_case(sender));
++                Err("timeout")
++            }
++        }
++    };
++    eprintln!("{} arrival_ms={arrivals:?}", test_case(sender));
+     let pending = opened
+         .err()
+         .map(|reason| (trace.phase, trace.since.elapsed(), reason));
+@@ -273,8 +291,8 @@
+     );
+     assert!(
+         opened.is_ok(),
+-        "only {} of {count} slots recovered",
+-        controls.len()
++        "only {} of {count} slots recovered on time",
++        expired.unwrap_or(controls.len())
+     );
+     controls
+ }
+@@ -446,12 +464,6 @@
+     sent
+ }
+
+-// Each fixture saturates 32 TCP senders and leaves 32 readers paused.
+-// Sharing the guard limits peak network buffer use on macOS without
+-// reducing the number of simultaneous transfers in any one fixture.
+-#[cfg(target_os = "macos")]
+-static STALLED_UPLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+-
+ /// A full session in which every upload from one side is blocked behind a
+ /// reader that has never read.
+ struct Stalled {
+@@ -521,12 +533,6 @@
+             } else {
+                 (target, app)
+             };
+-            // Bound queued data at the synthetic sender. The reader and the
+-            // forwarding sockets must retain their normal flow control.
+-            #[cfg(target_os = "macos")]
+-            SockRef::from(&sender)
+-                .set_send_buffer_size(32 * 1024)
+-                .unwrap();
+             // macOS can lose a reset behind a closed receive window. Probe
+             // from the reader so that this separate limitation stays out.
+             probe(&reader);
+@@ -1443,8 +1449,6 @@
+
+ #[tokio::test]
+ async fn reset_frees_every_stalled_upload_while_the_readers_stay_paused() {
+-    #[cfg(target_os = "macos")]
+-    let _guard = STALLED_UPLOADS.lock().await;
+     timeout(Duration::from_secs(60), async {
+         for client_sends in [true, false] {
+             let mut held = Stalled::fill(client_sends).await;
+@@ -1469,8 +1473,6 @@
+
+ #[tokio::test]
+ async fn a_healthy_stalled_upload_outlives_the_resets_around_it() {
+-    #[cfg(target_os = "macos")]
+-    let _guard = STALLED_UPLOADS.lock().await;
+     timeout(Duration::from_secs(60), async {
+         for client_sends in [true, false] {
+             let mut held = Stalled::fill(client_sends).await;
+@@ -1515,8 +1517,6 @@
+
+ #[tokio::test]
+ async fn cancellation_resets_every_stalled_upload() {
+-    #[cfg(target_os = "macos")]
+-    let _guard = STALLED_UPLOADS.lock().await;
+     timeout(Duration::from_secs(60), async {
+         for client_sends in [true, false] {
+             let mut held = Stalled::fill(client_sends).await;

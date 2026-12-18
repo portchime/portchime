@@ -161,3 +161,25 @@ jobs:
           fi
           cargo build --frozen --release -p portchime
           python3 ci/benchmark.py "${baseline[@]}" target/release/portchime
+
+      # Replay the original concurrent fixtures in an isolated export. Keep
+      # this last so it cannot replace the workspace result or skip the labs.
+      - name: Trace overlapping Mac uploads on PR 31
+        if: >-
+          !cancelled() && github.event.pull_request.number == 31 && runner.os == 'macOS' &&
+          (matrix.features == 'desktop' || contains(matrix.features, 'network'))
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          scratch=$(mktemp -d)
+          git archive HEAD | tar -x -C "$scratch"
+          export CARGO_TARGET_DIR="$PWD/target"
+          cd "$scratch"
+          git apply ci/overlap.patch
+          flags=(--workspace --frozen --features '${{ matrix.features }}' --test forward)
+          cargo test "${flags[@]}" --no-run
+          netstat -m | grep -E 'KB allocated to network|requests for memory denied'
+          result=0
+          cargo test "${flags[@]}" -- stalled_upload --nocapture || result=$?
+          netstat -m | grep -E 'KB allocated to network|requests for memory denied'
+          exit "$result"
