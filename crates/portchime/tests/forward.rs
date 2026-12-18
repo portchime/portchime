@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, WeakConnectionHandle};
 use iroh::{EndpointId, SecretKey};
 use portchime::forward::{Error, Open, Service, forward};
 use portchime::transport::{Endpoint, Route};
@@ -151,12 +151,17 @@ struct RecoveryTrace {
     phase: Phase,
     since: Instant,
     elapsed: [Duration; 5],
+    longest: (Phase, Duration),
 }
 
 impl RecoveryTrace {
     fn enter(&mut self, phase: Phase) {
         let now = Instant::now();
-        self.elapsed[self.phase as usize] += now - self.since;
+        let wait = now - self.since;
+        self.elapsed[self.phase as usize] += wait;
+        if wait > self.longest.1 {
+            self.longest = (self.phase, wait);
+        }
         self.phase = phase;
         self.since = now;
     }
@@ -173,9 +178,18 @@ fn test_case(sender: &str) -> String {
 // Connection errors can include peer-supplied reasons. Keep only the error
 // kind and counters from the loopback connection.
 fn transport(connection: &Connection) -> String {
-    let closed = connection
-        .close_reason()
-        .map(|e| std::io::Error::from(e).kind());
+    let closed = connection.close_reason().map(|error| match error {
+        ConnectionError::ApplicationClosed(close) => format!("application/{}", close.error_code),
+        ConnectionError::ConnectionClosed(close) => {
+            format!("peer_transport/{}", u64::from(close.error_code))
+        }
+        ConnectionError::TransportError(error) => format!("transport/{}", u64::from(error.code)),
+        ConnectionError::TimedOut => "timeout".into(),
+        ConnectionError::Reset => "reset".into(),
+        ConnectionError::LocallyClosed => "local".into(),
+        ConnectionError::VersionMismatch => "version".into(),
+        ConnectionError::CidsExhausted => "connection_ids".into(),
+    });
     let stats = connection.stats();
     format!(
         "closed={closed:?} lost={}/{} resets_sent={} resets_received={}",
@@ -193,12 +207,14 @@ async fn recover(
     listener: &TcpListener,
     count: usize,
     sender: &str,
+    host: Option<&WeakConnectionHandle>,
 ) -> Vec<Control> {
     let start = Instant::now();
     let mut trace = RecoveryTrace {
         phase: Phase::Open,
         since: start,
         elapsed: [Duration::ZERO; 5],
+        longest: (Phase::Open, Duration::ZERO),
     };
     let mut controls = Vec::new();
     let mut first = None;
@@ -241,13 +257,18 @@ async fn recover(
         .map(|reason| (trace.phase, trace.since.elapsed(), reason));
     trace.enter(Phase::Open);
     let [open, write, status, accept, retry] = trace.elapsed;
+    let host = host
+        .and_then(WeakConnectionHandle::upgrade)
+        .as_ref()
+        .map(transport);
     eprintln!(
         "{} held={}/{count} elapsed={:?} first_and_refusals={first:?} busy={busy} \
          consecutive_busy={consecutive_busy} pending={pending:?} open={open:?} write={write:?} \
-         status={status:?} accept={accept:?} retry={retry:?} {}",
+         status={status:?} accept={accept:?} retry={retry:?} longest={:?} client=({}) host={host:?}",
         test_case(sender),
         controls.len(),
         start.elapsed(),
+        trace.longest,
         transport(connection)
     );
     assert!(
@@ -341,7 +362,7 @@ impl HalfClosed {
     }
 
     async fn recover(&self, count: usize) -> Vec<Control> {
-        recover(&self.session, &self.listener, count, "half-closed").await
+        recover(&self.session, &self.listener, count, "half-closed", None).await
     }
 
     /// Joins the next `count` client forwards on their own, within a bound,
@@ -391,15 +412,25 @@ async fn stall(
                         progress = Instant::now();
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                    Err(error) => panic!(
-                        "{} index={index} bytes={sent} stall_elapsed={:?} longest_gap={longest_gap:?} \
-                         socket={:?} os_error={:?} {}",
-                        test_case(direction),
-                        start.elapsed(),
-                        error.kind(),
-                        error.raw_os_error(),
-                        stats()
-                    ),
+                    Err(error) => {
+                        eprintln!(
+                            "{} index={index} bytes={sent} stall_elapsed={:?} longest_gap={longest_gap:?} \
+                             socket={:?} os_error={:?} {}",
+                            test_case(direction),
+                            start.elapsed(),
+                            error.kind(),
+                            error.raw_os_error(),
+                            stats()
+                        );
+                        // A target can see the abort before the client task runs.
+                        // Preserve the failure and let the runtime deliver that exit.
+                        sleep(Duration::from_millis(250)).await;
+                        panic!(
+                            "{} index={index} upload ended instead of stalling, after 250 ms {}",
+                            test_case(direction),
+                            stats()
+                        );
+                    }
                 }
             }
         }
@@ -418,6 +449,7 @@ async fn stall(
 /// A full session in which every upload from one side is blocked behind a
 /// reader that has never read.
 struct Stalled {
+    observer: WeakConnectionHandle,
     direction: &'static str,
     // Dropping the endpoints would close the connection.
     _pair: Pair,
@@ -503,6 +535,7 @@ impl Stalled {
             session,
             second_connection,
             listener,
+            observer,
             direction,
             senders,
             readers,
@@ -518,7 +551,14 @@ impl Stalled {
     }
 
     async fn recover(&self, count: usize) -> Vec<Control> {
-        recover(&self.session, &self.listener, count, self.direction).await
+        recover(
+            &self.session,
+            &self.listener,
+            count,
+            self.direction,
+            Some(&self.observer),
+        )
+        .await
     }
 
     /// Only now do the paused readers drain what was queued for them. An
