@@ -210,6 +210,7 @@ async fn recover(
     host: Option<&WeakConnectionHandle>,
 ) -> Vec<Control> {
     let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
     let mut trace = RecoveryTrace {
         phase: Phase::Open,
         since: start,
@@ -220,7 +221,7 @@ async fn recover(
     let mut first = None;
     let mut busy = 0;
     let mut consecutive_busy = 0;
-    let opened = timeout(Duration::from_secs(5), async {
+    let opened = tokio::time::timeout_at(deadline, async {
         while controls.len() < count {
             trace.enter(Phase::Open);
             let (mut tx, mut rx) = connection.open_bi().await.map_err(|_| "open failed")?;
@@ -244,7 +245,12 @@ async fn recover(
             }
             trace.enter(Phase::Accept);
             let (target, _) = listener.accept().await.map_err(|_| "accept failed")?;
-            first.get_or_insert((start.elapsed(), busy));
+            // Tokio can poll a ready accept before checking an expired timer.
+            let arrived = Instant::now();
+            if arrived > deadline {
+                return Err("late accept");
+            }
+            first.get_or_insert((arrived - start, busy));
             consecutive_busy = 0;
             controls.push((tx, rx, target));
         }
@@ -256,6 +262,7 @@ async fn recover(
         .err()
         .map(|reason| (trace.phase, trace.since.elapsed(), reason));
     trace.enter(Phase::Open);
+    let elapsed = trace.since - start;
     let [open, write, status, accept, retry] = trace.elapsed;
     let host = host
         .and_then(WeakConnectionHandle::upgrade)
@@ -267,7 +274,7 @@ async fn recover(
          status={status:?} accept={accept:?} retry={retry:?} longest={:?} client=({}) host={host:?}",
         test_case(sender),
         controls.len(),
-        start.elapsed(),
+        elapsed,
         trace.longest,
         transport(connection)
     );
