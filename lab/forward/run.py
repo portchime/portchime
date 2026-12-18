@@ -69,8 +69,9 @@ def process(command):
 
 
 @contextmanager
-def local_pair():
+def local_pair(*, allow_exit=None):
     """Start private runners with a test-owned listener for observing target sockets."""
+    require(allow_exit in (None, "client", "host"), "invalid allow_exit role")
     with (
         socket.socket() as listener,
         process([RUNNER]) as host,
@@ -87,12 +88,14 @@ def local_pair():
         require(route == DIRECT, "client session")
         host.expect(DIRECT)
         yield host, client, int(port), listener
-        for peer in (client, host):
-            if peer.process.poll() is None:
-                peer.send("stop")
-                if peer is host:
-                    require(host.read().startswith("Rejected "), "missing host count")
-                peer.finish()
+        for name, peer in (("client", client), ("host", host)):
+            if allow_exit == name and peer.process.poll() is not None:
+                continue
+            require(peer.process.poll() is None, f"{name} process exited early")
+            peer.send("stop")
+            if peer is host:
+                require(host.read().startswith("Rejected "), "missing host count")
+            peer.finish()
 
 
 def child_cpu():

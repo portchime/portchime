@@ -100,7 +100,7 @@ def half_closed(stack, port, listener, incomplete):
 
 
 def probe(victim, sig):
-    with local_pair() as (host, client, port, listener):
+    with local_pair(allow_exit=victim) as (host, client, port, listener):
         killed, survivor = (client, host) if victim == "client" else (host, client)
 
         with ExitStack() as stack:

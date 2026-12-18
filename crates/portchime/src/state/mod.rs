@@ -6,11 +6,21 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 
+#[cfg(feature = "desktop")]
+mod grants;
+#[cfg(feature = "desktop")]
+pub(crate) use grants::{Preview, STALE, UNCONFIRMED};
+
 pub(crate) type Catalog = BTreeMap<String, SocketAddr>;
 pub(crate) type Result<T> = std::result::Result<T, &'static str>;
-const STORAGE: &str = "could not read or commit profile state. Check storage and retry";
+const SCHEMA_VERSION: u32 = if cfg!(feature = "desktop") { 4 } else { 3 };
+pub(crate) const STORAGE: &str = "could not read or commit profile state. Check storage and retry";
 const SCHEMA: &str = "unsupported or incomplete profile schema. Keep the directory intact. For a new identity, choose a new --profile directory";
 pub(crate) const WRONG_BINDING: &str = "profile or configuration path does not match setup";
+// A host path is canonical (absolute) and the v1 client binding is empty.
+// This relative marker is compared as bytes and never opened as a file.
+#[cfg(feature = "desktop")]
+pub(crate) const UNCONFIGURED: &str = "unconfigured";
 #[cfg(feature = "network")]
 pub(crate) const PEER_CONFLICT: &str =
     "pairing declined. A different key or name is already paired";
@@ -123,29 +133,79 @@ impl State {
         self.check_peer(key, label)?;
         // The profile holds an exclusive writer lock. Retrying a lost reply with
         // the same key and label leaves the original approval time unchanged.
-        self.0
-            .execute(
-                "INSERT INTO peers VALUES (?1, ?2, unixepoch()) ON CONFLICT(public_key) DO NOTHING",
-                params![key, label],
-            )
-            .map_err(|_| STORAGE)?;
-        Ok(())
+        let tx = self.0.transaction().map_err(|_| STORAGE)?;
+        tx.execute(
+            "INSERT INTO peers VALUES (?1, ?2, unixepoch()) ON CONFLICT(public_key) DO NOTHING",
+            params![key, label],
+        )
+        .map_err(|_| STORAGE)?;
+        #[cfg(feature = "desktop")]
+        grants::confirm(&tx, key)?;
+        tx.commit().map_err(|_| STORAGE)
     }
 
-    pub fn activate(&mut self, services: &Catalog) -> Result<()> {
+    #[cfg(feature = "desktop")]
+    pub fn prepare_unconfigured(&mut self) -> Result<()> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE)?;
+        migrate(&tx)?;
+        // Never reconcile an empty catalog over a previously configured profile.
+        if tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM services)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .map_err(|_| STORAGE)?
+        {
+            return Err(WRONG_BINDING);
+        }
+        tx.commit().map_err(|_| STORAGE)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn activate_first(&mut self, path: &Path, services: &Catalog) -> Result<usize> {
+        if !path.is_absolute() || services.is_empty() {
+            return Err(WRONG_BINDING);
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE)?;
+        let changed = tx
+            .execute(
+                "UPDATE profile SET config = ?1 WHERE singleton = 1 AND config = ?2",
+                params![path.as_os_str().as_bytes(), UNCONFIGURED.as_bytes()],
+            )
+            .map_err(|_| STORAGE)?;
+        if changed != 1 {
+            return Err(WRONG_BINDING);
+        }
+        reconcile(&tx, services)?;
+        tx.commit().map_err(|_| STORAGE)?;
+        Ok(0)
+    }
+
+    /// Reports only grants removed by the committed catalog change.
+    pub fn activate(&mut self, services: &Catalog) -> Result<usize> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| STORAGE)?;
         migrate(&tx)?;
         reconcile(&tx, services)?;
-        tx.commit().map_err(|_| STORAGE)
+        #[cfg(feature = "desktop")]
+        let removed = grants::invalidate(&tx)?;
+        #[cfg(not(feature = "desktop"))]
+        let removed = 0;
+        tx.commit().map_err(|_| STORAGE)?;
+        Ok(removed)
     }
 }
 
 fn version(db: &Connection) -> Result<u32> {
     match db.query_row("PRAGMA user_version", [], |row| row.get(0)) {
-        Ok(v @ 1..=3) => Ok(v),
+        Ok(v @ 1..=SCHEMA_VERSION) => Ok(v),
         Ok(_) => Err(SCHEMA),
         Err(_) => Err(STORAGE),
     }
@@ -179,6 +239,10 @@ fn migrate(tx: &Transaction<'_>) -> Result<()> {
              PRAGMA user_version = 3;",
         )
         .map_err(|_| MIGRATION)?;
+    }
+    #[cfg(feature = "desktop")]
+    if version(tx)? == 3 {
+        grants::migrate(tx)?;
     }
     Ok(())
 }
@@ -229,12 +293,18 @@ fn reconcile(tx: &Transaction<'_>, services: &Catalog) -> Result<()> {
     Ok(())
 }
 
+// Every process spawned by a library test must take the write guard. A
+// child can keep a dropped directory lock alive until exec closes the
+// inherited descriptor. Wait for exit because spawn alone is not a fence.
+#[cfg(test)]
+pub(crate) static MIGRATION_CHILD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
 
-    fn setup(path: &Path) -> State {
+    pub(super) fn setup(path: &Path) -> State {
         std::fs::File::create_new(path).unwrap();
         let mut state = State::open(path).unwrap();
         let profile = Profile {
@@ -245,7 +315,7 @@ mod tests {
         state
     }
 
-    fn record(state: &State, name: &str) -> ([u8; 16], i64) {
+    pub(super) fn record(state: &State, name: &str) -> ([u8; 16], i64) {
         state
             .0
             .query_row(
@@ -312,7 +382,7 @@ mod tests {
         drop(state);
 
         let state = State::open(&path).unwrap();
-        assert_eq!(version(&state.0), Ok(3));
+        assert_eq!(version(&state.0), Ok(SCHEMA_VERSION));
         let profile = state.profile(&path, &path).unwrap();
         assert_eq!(profile.id, original.id);
         assert_eq!(profile.public_key, original.public_key);
@@ -324,7 +394,10 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(!state.0.table_exists(None, "grants").unwrap());
+        assert_eq!(
+            state.0.table_exists(None, "grants").unwrap(),
+            cfg!(feature = "desktop")
+        );
     }
 
     #[test]
@@ -337,7 +410,12 @@ mod tests {
         state
             .0
             .execute_batch(
-                "DROP TABLE peers; PRAGMA user_version = 2; UPDATE services SET revision = 7;",
+                "DROP VIEW IF EXISTS current_grants;
+                 DROP TABLE IF EXISTS grants;
+                 DROP TABLE IF EXISTS confirmed_peers;
+                 DROP TABLE peers;
+                 PRAGMA user_version = 2;
+                 UPDATE services SET revision = 7;",
             )
             .unwrap();
         let original = record(&state, "web");
@@ -347,7 +425,7 @@ mod tests {
         assert_eq!(version(&state.0), Ok(2));
         assert_eq!(state.profile(&path, &path).unwrap().public_key, [1; 32]);
         state.activate(&catalog).unwrap();
-        assert_eq!(version(&state.0), Ok(3));
+        assert_eq!(version(&state.0), Ok(SCHEMA_VERSION));
         assert_eq!(record(&state, "web"), original);
         assert_eq!(state.profile(&path, &path).unwrap().id, "a".repeat(32));
         assert_eq!(state.profile(&path, &path).unwrap().public_key, [1; 32]);
@@ -358,7 +436,10 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(!state.0.table_exists(None, "grants").unwrap());
+        assert_eq!(
+            state.0.table_exists(None, "grants").unwrap(),
+            cfg!(feature = "desktop")
+        );
     }
 
     #[test]
@@ -394,7 +475,10 @@ mod tests {
             .unwrap();
         assert_eq!(state.activate(&Catalog::new()), Err(MIGRATION));
         assert_eq!(version(&state.0), Ok(1));
-        state.0.execute_batch("PRAGMA user_version = 99").unwrap();
+        state
+            .0
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
         assert_eq!(state.activate(&Catalog::new()), Err(SCHEMA));
     }
 
@@ -435,11 +519,16 @@ mod tests {
             if committed {
                 child.env("PORTCHIME_AFTER_COMMIT", "yes");
             }
-            assert_eq!(child.output().unwrap().status.code(), Some(75));
+            let output = {
+                let _exclusive = MIGRATION_CHILD.write().unwrap();
+                child.output()
+            }
+            .unwrap();
+            assert_eq!(output.status.code(), Some(75), "{output:?}");
             let mut state = State::open(&path).unwrap();
             assert!(state.profile(&path, &path).is_ok());
             if committed {
-                assert_eq!(version(&state.0), Ok(3));
+                assert_eq!(version(&state.0), Ok(SCHEMA_VERSION));
                 let count: i64 = state
                     .0
                     .query_row("SELECT count(*) FROM services", [], |row| row.get(0))

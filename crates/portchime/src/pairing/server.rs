@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 
 use iroh::{EndpointId, SecretKey};
@@ -9,6 +9,11 @@ use tokio::task::JoinSet;
 use super::*;
 use crate::state::State;
 use crate::transport::{Error, pairing::Listener};
+
+#[cfg(not(feature = "desktop"))]
+type Store = std::sync::Mutex<State>;
+#[cfg(feature = "desktop")]
+type Store = crate::policy::Policy;
 
 type Approval = (UnixStream, String);
 type Prompt = (Admin, String);
@@ -42,12 +47,14 @@ impl Outcome {
 }
 
 pub(crate) struct Server {
-    key: SecretKey,
-    state: Arc<Mutex<State>>,
+    pub(crate) key: SecretKey,
+    pub(crate) state: Arc<Store>,
     pending: Option<Pending>,
     last: Option<Outcome>,
     #[cfg(test)]
     pub(crate) lifetime: Duration,
+    #[cfg(test)]
+    pub(crate) deadline_probe: Option<deadline::Probe>,
 }
 
 // Keep the single owner socket responsive to status, stop, and cancel while
@@ -62,11 +69,13 @@ impl Server {
     pub fn new(key: SecretKey, state: State) -> Self {
         Self {
             key,
-            state: Arc::new(Mutex::new(state)),
+            state: Arc::new(Store::new(state)),
             pending: None,
             last: None,
             #[cfg(test)]
             lifetime: LIFETIME,
+            #[cfg(test)]
+            deadline_probe: None,
         }
     }
 
@@ -130,6 +139,8 @@ impl Server {
         let (approval, rx) = mpsc::channel(1);
         #[cfg(test)]
         let lifetime = self.lifetime;
+        #[cfg(test)]
+        let probe = self.deadline_probe.take();
         let (cancel, cancelled) = oneshot::channel();
         let state = self.state.clone();
         let key = self.key.clone();
@@ -157,7 +168,10 @@ impl Server {
                     invitation.deadline = Instant::now() + lifetime;
                     invitation
                 };
-                let outcome = serve(&mut listener, invitation, stream, rx, cancelled, &state).await;
+                let serving = serve(&mut listener, invitation, stream, rx, cancelled, &state);
+                #[cfg(test)]
+                let serving = deadline::observe_host(probe, serving);
+                let outcome = serving.await;
                 // Drain the close packet while the runtime can still drive the socket.
                 listener.close().await;
                 outcome
@@ -172,7 +186,7 @@ impl Server {
         }
     }
 
-    fn stop(&mut self) -> u8 {
+    pub(crate) fn stop(&mut self) -> u8 {
         let Some(pending) = self.pending.take() else {
             return self.last.map_or(NOT_ISSUED, Outcome::status);
         };
@@ -199,7 +213,7 @@ async fn serve(
     mut stream: UnixStream,
     mut approvals: mpsc::Receiver<Approval>,
     mut cancelled: oneshot::Receiver<()>,
-    state: &Mutex<State>,
+    state: &Store,
 ) -> Outcome {
     if stream
         .write_all(&[OK])
@@ -269,9 +283,17 @@ async fn serve(
             Outcome::Ended(reason)
         };
     }
+    #[cfg(test)]
+    deadline::record(deadline::Event::Committed);
     // Neither cancellation nor the invitation deadline can undo this write.
     // Report it before waiting on the peer, even if delivery will fail.
-    let _ = owner.write_u8(SAVED).await;
+    let _notified = owner.write_u8(SAVED).await.is_ok();
+    #[cfg(test)]
+    if _notified {
+        deadline::record(deadline::Event::OwnerNotified);
+    }
+    #[cfg(test)]
+    deadline::before_complete().await;
     let status = request.finish(cancelled).await;
     let _ = owner.write_u8(status).await;
     Outcome::Saved(status)
@@ -414,7 +436,11 @@ async fn ceremony(
             .await
             .map_err(|_| Reason::Disconnected)?;
         match stream.read_u8().await {
-            Ok(1) => Ok(stream),
+            Ok(1) => {
+                #[cfg(test)]
+                deadline::record(deadline::Event::Approved);
+                Ok(stream)
+            }
             Ok(0) => Err(Reason::Declined),
             Ok(code) => Err(Reason::from_code(code.into()).unwrap_or(Reason::Disconnected)),
             Err(_) => Err(Reason::Disconnected),
@@ -424,6 +450,8 @@ async fn ceremony(
         if !matches!(recv.read_to_end(1).await.as_deref(), Ok([CONFIRM])) {
             return Err(close_reason(connection).unwrap_or(Reason::Disconnected));
         }
+        #[cfg(test)]
+        deadline::record(deadline::Event::Confirm);
         Ok(())
     };
     let confirmations = async {
@@ -459,6 +487,8 @@ impl Request {
         // a chance to reach the client. Leave time for endpoint shutdown within
         // the owner socket's two-second deadline if the peer stops reading.
         let complete = async {
+            #[cfg(test)]
+            deadline::record(deadline::Event::Writing);
             self.send.write_all(&[COMPLETE]).await.ok()?;
             self.send.finish().ok()
         };

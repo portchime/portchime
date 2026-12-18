@@ -83,6 +83,7 @@ class _Handler(socketserver.StreamRequestHandler):
         elif request == UPGRADE:
             _websocket(sock, reader)
         elif request == b"download\n":
+            sock.settimeout(self.server.download_timeout)
             sock.sendall(payload())
         elif request == b"upload\n":
             body = reader.read(SIZE)
@@ -128,7 +129,8 @@ class _Handler(socketserver.StreamRequestHandler):
 class Target(socketserver.ThreadingTCPServer):
     """Count accepts before reading anything, including an empty or aborted request."""
 
-    def __init__(self, ip="127.0.0.1"):
+    def __init__(self, ip="127.0.0.1", *, download_timeout=TIMEOUT):
+        self.download_timeout = download_timeout
         address = ipaddress.ip_address(ip)
         if address.is_unspecified or address.is_multicast:
             raise ValueError("expected a single fixture interface")
@@ -253,13 +255,13 @@ def upload(address):
     return elapsed
 
 
-def transfer(address, *, slow=False):
+def transfer(address, *, slow=False, deadline=TIMEOUT):
     """Return seconds through EOF for exactly 64 MiB, excluding generation and comparison."""
     expected = payload()
     received = bytearray(SIZE)
     remaining = memoryview(received)
     start = time.perf_counter()
-    with socket.create_connection(address, TIMEOUT) as sock:
+    with socket.create_connection(address, deadline) as sock:
         sock.sendall(b"download\n")
         if slow:
             if sock.recv_into(remaining, 1) != 1:
@@ -272,7 +274,7 @@ def transfer(address, *, slow=False):
                 live.sendall(b"still connected")
                 _expect(reader, b"still connected")
         while remaining:
-            if time.perf_counter() - start >= TIMEOUT:
+            if time.perf_counter() - start >= deadline:
                 raise TimeoutError("download exceeded the transfer deadline")
             count = sock.recv_into(remaining)
             if not count:
@@ -281,14 +283,14 @@ def transfer(address, *, slow=False):
         if sock.recv(1):
             raise RuntimeError("excess download bytes")
         elapsed = time.perf_counter() - start
-    if elapsed >= TIMEOUT:
+    if elapsed >= deadline:
         raise TimeoutError("download exceeded the transfer deadline")
     if received != expected:
         raise RuntimeError("download bytes differ")
     return elapsed
 
 
-def exercise(address):
+def exercise(address, *, download_timeout=TIMEOUT):
     """Return the expected number of TCP accepts for a complete live run."""
     http(address)
     with _client(address) as (sock, reader):
@@ -311,5 +313,5 @@ def exercise(address):
         _eof(reader)
         sock.sendall(b"after target EOF")
         sock.shutdown(socket.SHUT_WR)
-    transfer(address, slow=True)
+    transfer(address, slow=True, deadline=download_timeout)
     return 7

@@ -2,7 +2,7 @@
 
 The Portchime half-close checks verify that a TCP peer which finishes sending and then resets frees its forwarding slot without any action from the silent peer at the other end, and that a healthy half-closed stream keeps its slot and still receives its complete reply.
 
-**The fix passed on macOS and Linux in both directions, and an independent review asked for the corrections recorded here.** Five items remain open and are [reported separately](#separate-observations). The transport keeps a stop notification for every stream that ends in a local reset, a sender that resets while its upload is stalled still occupies its slot, an ordinary close after FIN holds its slot for about a minute unless the surviving peer writes first, the wait that protects a finished upload is best effort, and both loopback routes remain below the unchanged 50% throughput requirement. See the [redacted observations](halfclose.txt) and [build inputs](halfclose-inputs.sha256). The earlier [session recovery results](recovery.md) describe the build before this change.
+**The fix passed on macOS and Linux in both directions, and an independent review asked for the corrections recorded here.** Five items were open at the time of this half-close record and are [reported separately](#separate-observations). The stalled-upload item was later addressed in the [stalled-upload verification record](stalled.md), and the retained stop-notification item was addressed in [registrations.md](registrations.md) (provisional per-connection limits, verified on Ubuntu, with one unexplained macOS test failure). The remaining items stay open - an ordinary close after FIN holds its slot for about a minute unless the surviving peer writes first (and behind an 80-second paused reader can still end short in a reset), the wait that protects a finished upload is best effort, and both loopback routes remain below the unchanged 50% throughput requirement. See the [redacted observations](halfclose.txt) and [build inputs](halfclose-inputs.sha256). The earlier [session recovery results](recovery.md) describe the build before this change.
 
 ## Cause and Change
 
@@ -93,7 +93,9 @@ These results are outside the half-close fix. They are recorded here so that pas
 
 **The transport keeps one stop notification for every stream that ends in a local reset, until the connection closes.** This predates the fix and applies to every abort path, including an ordinary application reset. noq 1.7.0 removes a stream's notification only when the peer stops the stream or acknowledges a clean finish. Acknowledging a reset frees the stream without either event, and dropping the stream does not remove the entry.
 
-The [registration check](registrations.py) builds the forwarding tests in a scratch copy against an instrumented copy of the pinned noq source and counts the entries. It exits unsuccessfully in order to retain this result.
+At the time of this half-close record, the [registration check](registrations.py) built the forwarding tests in a scratch copy against an instrumented copy of the pinned noq source, counted the entries, and exited unsuccessfully to retain the unbounded result. It now asserts the limits described in [registrations.md](registrations.md).
+
+These are the historical measurements of the half-close build, before the limit existed:
 
 | Test on One Session | Registrations | Most Kept at Once |
 | --- | ---: | ---: |
@@ -104,9 +106,9 @@ The [registration check](registrations.py) builds the forwarding tests in a scra
 
 Each cell shows macOS, then Ubuntu. No registration was made on a stream that had already closed, which is the defect that the review found in the earlier form of this fix.
 
-The recovered half-close streams leave nothing behind, because each ends in a stop or an acknowledged finish. The last two tests end 100 streams per direction by reset on one session, and the map grows by one entry per stream. A peer can cause this at will by resetting its own sender and never stopping the host's. Each entry is small, but the count is bounded only by the life of the session.
+The recovered half-close streams left nothing behind, because each ended in a stop or an acknowledged finish. The last two tests ended 100 streams per direction by reset on one session, and the map grew by one entry per stream. In that build, a peer could cause this at will by resetting its own sender and never stopping the host's. Each entry was small, but the count was bounded only by the life of the session.
 
-Portchime cannot remove these entries, because noq offers no way to cancel a registration and no way to observe a stop without one. The remedies are a change in noq (remove the entry when the stream is freed) or a limit that Portchime can enforce, such as a budget of streams per session after which the session must be replaced. **This needs a decision before the D6 resource bound can be called met.**
+Portchime cannot remove these entries directly, because noq offers no way to cancel a registration and no way to observe a stop without one. The per-connection registration budget and drain-on-retirement design that bounds these entries was implemented and verified separately in [registrations.md](registrations.md). With that change, a connection retired at 984 permanent charges in both reset directions on macOS and Ubuntu, under a provisional cap of 1,024 entries for each connection at each endpoint.
 
 ### Stalled Uploads
 
@@ -114,7 +116,7 @@ Portchime cannot remove these entries, because noq offers no way to cancel a reg
 
 The [stalled upload check](stalled.py) fills 32 slots this way and resets every sender. On both systems, in both directions, and on both the checkpoint and the candidate, all 32 slots stayed occupied for 15 seconds while every request in that time received `Busy`. Once the paused readers drained, every reader saw a reset, none saw a clean EOF, and 32 fresh controls were then verified on the same session. The check exits unsuccessfully in order to retain this result. Note that the "Reset without FIN" control in the earlier diagnostic covered only uploads that were not stalled.
 
-A possible remedy is to watch the same error condition while a QUIC write is blocked, which would mirror the existing check for a blocked TCP writer. It is not part of this change because it would abort a stalled transfer earlier than today, and that needs its own review against the paused reader results. The review agreed that this belongs in a separate change, and that it is required before the D6 requirement is closed.
+A possible remedy is to watch the same error condition while a QUIC write is blocked, which would mirror the existing check for a blocked TCP writer. It was not part of the half-close change and was implemented and verified separately in [stalled.md](stalled.md).
 
 ### Ordinary Close
 

@@ -15,6 +15,7 @@ use noq::crypto::rustls::HandshakeData;
 use rustls::NamedGroup;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::CertificateDer;
+use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -90,6 +91,14 @@ enum Purpose {
 }
 
 struct Restricted {
+    // Iroh cancels its tasks when an endpoint is dropped without being closed.
+    // Depending on their order, that can leave a connection open with nothing
+    // driving it. These tasks end with the endpoint and close what is left.
+    tracked: Arc<std::sync::Mutex<JoinSet<()>>>,
+    // Runs every handshake, and with it the connection that results. A caller
+    // can poll from another runtime and then leave that one parked, where a
+    // cancelled handshake would keep this endpoint alive.
+    runtime: Handle,
     inner: iroh::Endpoint,
     address: TransportAddr,
     pending: Mutex<JoinSet<Result<Connection, Error>>>,
@@ -116,6 +125,17 @@ impl HandshakeBudget {
             self.remaining = 1;
             self.refill = tokio::time::Instant::now() + Duration::from_secs(1);
         }
+    }
+}
+
+// Call this on the runtime that ran the handshake, because iroh drives the
+// connection there.
+fn track(tracked: &std::sync::Mutex<JoinSet<()>>, connection: &Connection) {
+    if connection.alpn() == SESSION {
+        let tracking = crate::forward::track(connection, Handle::current());
+        let mut tracked = tracked.lock().unwrap();
+        while tracked.try_join_next().is_some() {}
+        tracked.spawn(tracking);
     }
 }
 
@@ -206,6 +226,8 @@ impl Restricted {
             _ => return Err(Error::InvalidRoute),
         };
         Ok(Self {
+            tracked: Arc::default(),
+            runtime: Handle::current(),
             inner,
             address,
             pending: Mutex::new(JoinSet::new()),
@@ -219,10 +241,24 @@ impl Restricted {
         protocol: &[u8],
     ) -> Result<Connection, Error> {
         let remote = EndpointAddr::from_parts(peer, [address]);
-        timeout(HANDSHAKE_LIMIT, self.inner.connect(remote, protocol))
+        let (inner, protocol) = (self.inner.clone(), protocol.to_vec());
+        let tracked = Arc::clone(&self.tracked);
+        // Dropping the set cancels the task. The limit stays with the caller,
+        // because the endpoint's runtime might not be running.
+        let mut handshake = JoinSet::new();
+        let connect = async move {
+            let connection = inner.connect(remote, &protocol).await;
+            let connection = connection.map_err(|_| Error::Handshake)?;
+            track(&tracked, &connection);
+            Ok(connection)
+        };
+        handshake.spawn_on(connect, &self.runtime);
+        let result = timeout(HANDSHAKE_LIMIT, handshake.join_next())
             .await
-            .map_err(|_| Error::TimedOut)?
-            .map_err(|_| Error::Handshake)
+            .map_err(|_| Error::TimedOut)?;
+        result
+            .expect("one handshake")
+            .map_err(|_| Error::Handshake)?
     }
 
     async fn next_handshake(
@@ -263,10 +299,16 @@ impl Restricted {
                     // Once the initial burst is spent, five seconds at one
                     // refill per second cannot sustain eight stalled handshakes.
                     let limit = if budget.is_some() { Duration::from_secs(5) } else { HANDSHAKE_LIMIT };
-                    let handshake = timeout(limit, incoming);
-                    pending.spawn(async move {
-                        handshake.await.map_err(|_| Error::TimedOut)?.map_err(|_| Error::Handshake)
-                    });
+                    let tracked = Arc::clone(&self.tracked);
+                    let admit = async move {
+                        let connection = timeout(limit, incoming)
+                            .await
+                            .map_err(|_| Error::TimedOut)?
+                            .map_err(|_| Error::Handshake)?;
+                        track(&tracked, &connection);
+                        Ok(connection)
+                    };
+                    pending.spawn_on(admit, &self.runtime);
                 }
             }
         }
@@ -275,6 +317,83 @@ impl Restricted {
     async fn close(&self) {
         self.inner.close().await;
         self.pending.lock().await.shutdown().await;
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) struct Sessions {
+    socket: Arc<Restricted>,
+    budget: HandshakeBudget,
+}
+
+#[cfg(feature = "desktop")]
+impl Sessions {
+    pub async fn bind(key: SecretKey, address: SocketAddr) -> Result<Self, Error> {
+        let socket = Restricted::bind(key, Route::Direct(address), Purpose::Session).await?;
+        if socket.address != TransportAddr::Ip(address) {
+            socket.close().await;
+            return Err(Error::Bind);
+        }
+        Ok(Self {
+            socket: Arc::new(socket),
+            budget: HandshakeBudget {
+                remaining: 32,
+                refill: tokio::time::Instant::now() + Duration::from_secs(1),
+            },
+        })
+    }
+
+    // Stream credit stays at zero until the policy owner admits this key.
+    pub async fn accept(&mut self) -> Result<Connection, Error> {
+        let connection = self.socket.next_handshake(Some(&mut self.budget)).await?;
+        if let Err(error) =
+            verify_protocol(negotiated_group(&connection), connection.alpn(), SESSION)
+        {
+            connection.close(1u32.into(), b"denied");
+            return Err(error);
+        }
+        Ok(connection)
+    }
+
+    pub async fn close(&self) {
+        let _ = timeout(Duration::from_millis(500), self.socket.close()).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client(&self) -> SessionClient {
+        SessionClient(Arc::downgrade(&self.socket))
+    }
+}
+
+// A synthetic pin exercises bidirectional use without treating a v1
+// confirmation as evidence for a new kind of client session.
+#[cfg(all(test, feature = "desktop"))]
+#[derive(Clone)]
+pub(crate) struct SessionClient(std::sync::Weak<Restricted>);
+
+#[cfg(all(test, feature = "desktop"))]
+impl SessionClient {
+    pub(crate) async fn connect(
+        &self,
+        peer: EndpointId,
+        route: SocketAddr,
+    ) -> Result<Connection, Error> {
+        if !route.ip().is_loopback() || route.port() == 0 || !valid_ip(route) {
+            return Err(Error::InvalidRoute);
+        }
+        let connection = self
+            .0
+            .upgrade()
+            .ok_or(Error::Closed)?
+            .connect(peer, TransportAddr::Ip(route), SESSION)
+            .await?;
+        verify(
+            peer,
+            connection.remote_id(),
+            negotiated_group(&connection),
+            connection.alpn(),
+        )?;
+        Ok(connection)
     }
 }
 
