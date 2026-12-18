@@ -223,11 +223,7 @@ impl TcpLeg {
             .set_tcp_keepalive(&keepalive)
             .map_err(|_| Error::Interrupted)?;
         #[cfg(all(test, feature = "desktop"))]
-        if let Some(size) = test_hooks::send_buffer_for_peer(remote) {
-            SockRef::from(&socket)
-                .set_send_buffer_size(size)
-                .map_err(|_| Error::Interrupted)?;
-        }
+        test_hooks::configure_buffer(&socket, remote).map_err(|_| Error::Interrupted)?;
         Ok(Self {
             socket,
             #[cfg(all(test, feature = "desktop"))]
@@ -594,7 +590,7 @@ pub(crate) mod test_hooks {
 
     static ACTIVE: LazyLock<Mutex<HashMap<LegKey, Arc<LegRecord>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
-    static SEND_BUFFERS: LazyLock<Mutex<HashMap<SocketAddr, usize>>> =
+    static BUFFERS: LazyLock<Mutex<HashMap<SocketAddr, Buffer>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     static HOST_PEER_RETIRED: LazyLock<Mutex<HashMap<EndpointId, usize>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -602,21 +598,44 @@ pub(crate) mod test_hooks {
         LazyLock::new(|| Mutex::new(HashMap::new()));
     static NOTIFY: Notify = Notify::const_new();
 
-    pub(crate) struct SendBufGuard(SocketAddr);
+    #[derive(Clone, Copy)]
+    enum Buffer {
+        Send(usize),
+        #[cfg(target_os = "linux")]
+        Receive(usize),
+    }
 
-    impl Drop for SendBufGuard {
+    pub(crate) struct BufferGuard(SocketAddr);
+
+    impl Drop for BufferGuard {
         fn drop(&mut self) {
-            SEND_BUFFERS.lock().unwrap().remove(&self.0);
+            BUFFERS.lock().unwrap().remove(&self.0);
         }
     }
 
-    pub(crate) fn constrain_send_buffer(peer: SocketAddr, size: usize) -> SendBufGuard {
-        SEND_BUFFERS.lock().unwrap().insert(peer, size);
-        SendBufGuard(peer)
+    pub(crate) fn constrain_send_buffer(peer: SocketAddr, size: usize) -> BufferGuard {
+        BUFFERS.lock().unwrap().insert(peer, Buffer::Send(size));
+        BufferGuard(peer)
     }
 
-    pub(crate) fn send_buffer_for_peer(peer: SocketAddr) -> Option<usize> {
-        SEND_BUFFERS.lock().unwrap().get(&peer).copied()
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reserve_receive_buffer(peer: SocketAddr, size: usize) -> BufferGuard {
+        BUFFERS.lock().unwrap().insert(peer, Buffer::Receive(size));
+        BufferGuard(peer)
+    }
+
+    pub(super) fn configure_buffer(
+        socket: &tokio::net::TcpStream,
+        peer: SocketAddr,
+    ) -> std::io::Result<()> {
+        let buffer = BUFFERS.lock().unwrap().get(&peer).copied();
+        let socket = socket2::SockRef::from(socket);
+        match buffer {
+            Some(Buffer::Send(size)) => socket.set_send_buffer_size(size),
+            #[cfg(target_os = "linux")]
+            Some(Buffer::Receive(size)) => socket.set_recv_buffer_size(size),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn host_peer_retired_count(peer: EndpointId) -> usize {

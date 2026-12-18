@@ -1158,66 +1158,50 @@ async fn a_finished_payload_outlives_a_reset_behind_a_paused_reader() {
             let inspect = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
             let accepted = TcpStream::from_std(socket).unwrap();
             let (conn, peer) = (client.clone(), pair.host_id);
-            let mut forwarder = Box::pin(async move { forward(&conn, peer, OPEN, accepted).await });
-            let setup = async {
-                phase = "stream open";
-                let (mut tx, mut rx) = host.accept_bi().await.unwrap();
-                rx.read_exact(&mut [0; OPEN_FRAME]).await.unwrap();
-                tx.write_all(&OK).await.unwrap();
+            let mut proxy = tokio::spawn(async move { forward(&conn, peer, OPEN, accepted).await });
+            phase = "stream open";
+            let (mut tx, mut rx) = host.accept_bi().await.unwrap();
+            rx.read_exact(&mut [0; OPEN_FRAME]).await.unwrap();
+            tx.write_all(&OK).await.unwrap();
 
-                phase = "payload write";
-                app.write_all(&payload).await.unwrap();
-                app.shutdown().await.unwrap();
-                // Wait until the kernel has the FIN in the forward's socket.
-                phase = "FIN";
-                while !inspect
-                    .ready(Interest::READABLE)
-                    .await
-                    .unwrap()
-                    .is_read_closed()
+            phase = "payload write";
+            app.write_all(&payload).await.unwrap();
+            app.shutdown().await.unwrap();
+            // Wait until the kernel has the FIN in the forward's socket.
+            phase = "FIN";
+            while !inspect
+                .ready(Interest::READABLE)
+                .await
+                .unwrap()
+                .is_read_closed()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+            // Wait until the forward has read strictly past the stream receive
+            // window (so its current write_all cannot finish while rx pauses),
+            // leaving a nonempty suffix unread in front of the FIN.
+            phase = "stalled suffix";
+            let mut unread = vec![0; PAYLOAD];
+            let queued = loop {
+                let queued = inspect.peek(&mut unread).await.unwrap();
+                assert!(queued > 0, "the forward drained the whole payload");
+                if queued >= 16
+                    && PAYLOAD - queued > STREAM_WINDOW - OPEN_FRAME
+                    && payload.ends_with(&unread[..queued])
                 {
+                    sleep(Duration::from_millis(50)).await;
+                    if inspect.peek(&mut unread).await.unwrap() == queued {
+                        break queued;
+                    }
+                } else {
                     sleep(Duration::from_millis(5)).await;
                 }
-                // Wait until the forward has read strictly past the stream receive
-                // window (so its current write_all cannot finish while rx pauses),
-                // leaving a nonempty suffix unread in front of the FIN.
-                phase = "stalled suffix";
-                let mut unread = vec![0; PAYLOAD];
-                let queued = loop {
-                    let queued = inspect.peek(&mut unread).await.unwrap();
-                    assert!(queued > 0, "the forward drained the whole payload");
-                    if queued >= 16
-                        && PAYLOAD - queued > STREAM_WINDOW - OPEN_FRAME
-                        && payload.ends_with(&unread[..queued])
-                    {
-                        sleep(Duration::from_millis(50)).await;
-                        if inspect.peek(&mut unread).await.unwrap() == queued {
-                            break queued;
-                        }
-                    } else {
-                        sleep(Duration::from_millis(5)).await;
-                    }
-                };
-                assert!(payload.ends_with(&unread[..queued]));
+            };
+            assert!(payload.ends_with(&unread[..queued]));
 
-                (tx, rx)
-            };
-            let (tx, mut rx) = tokio::select! {
-                streams = setup => streams,
-                result = &mut forwarder => panic!("forward ended before the reset: {result:?}"),
-            };
             app.set_zero_linger().unwrap();
             drop(app);
-            // Both descriptors share SO_ERROR. On Linux, observe the reset
-            // before polling the forward again so it cannot clear the error
-            // before the inspector has received the readiness event.
-            #[cfg(target_os = "linux")]
-            {
-                phase = "reset readiness";
-                assert!(inspect.ready(Interest::ERROR).await.unwrap().is_error());
-            }
             phase = "reset handling";
-            let mut proxy = tokio::spawn(forwarder);
             let ended = timeout(Duration::from_millis(500), &mut proxy).await;
             if cfg!(not(target_os = "linux")) {
                 let ended = ended.expect("the forward hid the reset").unwrap();
@@ -1226,8 +1210,11 @@ async fn a_finished_payload_outlives_a_reset_behind_a_paused_reader() {
                 continue;
             }
             assert!(ended.is_err(), "a finished payload was withdrawn");
-            // Readiness was observed without taking the pending error. Only
-            // the blocked forward could have consumed it in the meantime.
+            // The forward must wake on its own. Both descriptors share
+            // SO_ERROR, so verify that the reset arrived and the blocked
+            // forward consumed it before the inspector takes the error.
+            phase = "reset readiness";
+            assert!(inspect.ready(Interest::ERROR).await.unwrap().is_error());
             assert!(inspect.take_error().unwrap().is_none());
             // Either end must still be able to interrupt the pending write.
             phase = "drain, stop, or cancel";

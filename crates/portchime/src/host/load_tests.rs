@@ -492,7 +492,14 @@ async fn revocation_interrupts_a_blocked_download_after_linux_epipe() {
             .await
             .unwrap();
         let selector = lab.grant(&connection).await;
-        let mut stream = lab.open(&connection, selector, 1).await;
+        // The paused QUIC reader stops the host from reading TCP. Reserve
+        // space on that leg for the 48 KiB tail, FIN, and kernel overhead.
+        // The listener's receive buffer controls the opposite direction.
+        let mut stream = {
+            let _buffer =
+                test_hooks::reserve_receive_buffer(lab.listener.local_addr().unwrap(), 256 * 1024);
+            lab.open(&connection, selector, 1).await
+        };
         let target_addr = stream.target.local_addr().unwrap();
         let host_addr = stream.target.peer_addr().unwrap();
         let watch = test_hooks::LegWatch::bind(host_addr, target_addr);
@@ -504,19 +511,20 @@ async fn revocation_interrupts_a_blocked_download_after_linux_epipe() {
         // Wait until the host's TCP socket is in CLOSE_WAIT with unread bytes
         // behind the saturated QUIC stream window, and the host's upload loop
         // is blocked on write_all.
+        let mut blocked = false;
+        let mut last = None;
         timeout(Duration::from_secs(10), async {
             watch.wait_write_blocked().await;
+            blocked = true;
             loop {
-                if let Some((state, rx)) = proc_tcp_state_and_rx(host_addr, target_addr).unwrap()
-                    && state == TCP_CLOSE_WAIT
-                {
+                last = proc_tcp_state_and_rx(host_addr, target_addr).unwrap();
+                if let Some((TCP_CLOSE_WAIT, rx)) = last {
                     // Linux counts the unread FIN as one byte in rx_queue.
                     assert!(rx > 1, "host drained the whole payload");
                     if rx <= TAIL + PREFIX {
                         sleep(Duration::from_millis(50)).await;
-                        if proc_tcp_state_and_rx(host_addr, target_addr).unwrap()
-                            == Some((TCP_CLOSE_WAIT, rx))
-                        {
+                        last = proc_tcp_state_and_rx(host_addr, target_addr).unwrap();
+                        if last == Some((TCP_CLOSE_WAIT, rx)) {
                             break;
                         }
                     }
@@ -525,7 +533,11 @@ async fn revocation_interrupts_a_blocked_download_after_linux_epipe() {
             }
         })
         .await
-        .expect("host did not block in CLOSE_WAIT behind a saturated stream");
+        .unwrap_or_else(|_| {
+            panic!(
+                "host did not block in CLOSE_WAIT: write_blocked={blocked} state_and_rx={last:?}"
+            )
+        });
 
         // Reset the target after FIN and require positive proof that the host
         // consumed EPIPE while blocked in write_all and kept the stream alive.
