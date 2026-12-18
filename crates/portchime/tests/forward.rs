@@ -446,9 +446,16 @@ async fn stall(
     sent
 }
 
+// Each fixture saturates 32 TCP senders and leaves 32 readers paused.
+// Sharing the guard limits peak network buffer use on macOS without
+// reducing the number of simultaneous transfers in any one fixture.
+#[cfg(target_os = "macos")]
+static STALLED_UPLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A full session in which every upload from one side is blocked behind a
 /// reader that has never read.
 struct Stalled {
+    host_task: tokio::task::JoinHandle<()>,
     observer: WeakConnectionHandle,
     direction: &'static str,
     // Dropping the endpoints would close the connection.
@@ -477,7 +484,7 @@ impl Stalled {
         let observer = host.weak_handle();
         let primary = service.clone();
         let setup = Arc::downgrade(&first_exit);
-        tokio::spawn(async move {
+        let host_task = tokio::spawn(async move {
             let result = primary.serve(host).await;
             if setup.upgrade().is_some() {
                 eprintln!(
@@ -514,6 +521,12 @@ impl Stalled {
             } else {
                 (target, app)
             };
+            // Bound queued data at the synthetic sender. The reader and the
+            // forwarding sockets must retain their normal flow control.
+            #[cfg(target_os = "macos")]
+            SockRef::from(&sender)
+                .set_send_buffer_size(32 * 1024)
+                .unwrap();
             // macOS can lose a reset behind a closed receive window. Probe
             // from the reader so that this separate limitation stays out.
             probe(&reader);
@@ -535,6 +548,7 @@ impl Stalled {
             session,
             second_connection,
             listener,
+            host_task,
             observer,
             direction,
             senders,
@@ -559,6 +573,14 @@ impl Stalled {
             Some(&self.observer),
         )
         .await
+    }
+
+    async fn verify_controls(&self, controls: Vec<Control>) {
+        exchange_markers(controls).await;
+        no_accept(&self.listener).await;
+        // A host worker can panic after delivering the last byte. Service::serve
+        // then exits even though the session should still be usable.
+        assert!(!self.host_task.is_finished(), "host session ended early");
     }
 
     /// Only now do the paused readers drain what was queued for them. An
@@ -1105,6 +1127,8 @@ async fn a_finished_payload_outlives_a_reset_behind_a_paused_reader() {
     const STREAM_WINDOW: usize = 1_250_000;
     const OPEN_FRAME: usize = 37;
     const PAYLOAD: usize = STREAM_WINDOW + 48 * 1024;
+    let mut phase = "connect";
+    let mut current = None;
     timeout(DEADLINE, async {
         let pair = Pair::new().await;
         let (client, host) = pair.connect().await;
@@ -1120,50 +1144,80 @@ async fn a_finished_payload_outlives_a_reset_behind_a_paused_reader() {
             })
             .collect();
         for outcome in [Outcome::Drained, Outcome::Stopped, Outcome::Cancelled] {
+            current = Some(outcome);
+            phase = "socket setup";
             let (mut app, accepted) = sockets(LOCAL).await;
+            // A small Linux receive window can leave the tail and FIN queued
+            // at the sender forever once the forward blocks on QUIC. Allow
+            // space for the 48 KiB tail and kernel accounting overhead.
+            #[cfg(target_os = "linux")]
+            SockRef::from(&accepted)
+                .set_recv_buffer_size(256 * 1024)
+                .unwrap();
             let socket = accepted.into_std().unwrap();
             let inspect = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
             let accepted = TcpStream::from_std(socket).unwrap();
             let (conn, peer) = (client.clone(), pair.host_id);
-            let mut proxy = tokio::spawn(async move { forward(&conn, peer, OPEN, accepted).await });
-            let (mut tx, mut rx) = host.accept_bi().await.unwrap();
-            rx.read_exact(&mut [0; OPEN_FRAME]).await.unwrap();
-            tx.write_all(&OK).await.unwrap();
+            let mut forwarder = Box::pin(async move { forward(&conn, peer, OPEN, accepted).await });
+            let setup = async {
+                phase = "stream open";
+                let (mut tx, mut rx) = host.accept_bi().await.unwrap();
+                rx.read_exact(&mut [0; OPEN_FRAME]).await.unwrap();
+                tx.write_all(&OK).await.unwrap();
 
-            app.write_all(&payload).await.unwrap();
-            app.shutdown().await.unwrap();
-            // Wait until the kernel has the FIN in the forward's socket.
-            while !inspect
-                .ready(Interest::READABLE)
-                .await
-                .unwrap()
-                .is_read_closed()
-            {
-                sleep(Duration::from_millis(5)).await;
-            }
-            // Wait until the forward has read strictly past the stream receive
-            // window (so its current write_all cannot finish while rx pauses),
-            // leaving a nonempty suffix unread in front of the FIN.
-            let mut unread = vec![0; PAYLOAD];
-            let queued = loop {
-                let queued = inspect.peek(&mut unread).await.unwrap();
-                assert!(queued > 0, "the forward drained the whole payload");
-                if queued >= 16
-                    && PAYLOAD - queued > STREAM_WINDOW - OPEN_FRAME
-                    && payload.ends_with(&unread[..queued])
+                phase = "payload write";
+                app.write_all(&payload).await.unwrap();
+                app.shutdown().await.unwrap();
+                // Wait until the kernel has the FIN in the forward's socket.
+                phase = "FIN";
+                while !inspect
+                    .ready(Interest::READABLE)
+                    .await
+                    .unwrap()
+                    .is_read_closed()
                 {
-                    sleep(Duration::from_millis(50)).await;
-                    if inspect.peek(&mut unread).await.unwrap() == queued {
-                        break queued;
-                    }
-                } else {
                     sleep(Duration::from_millis(5)).await;
                 }
-            };
-            assert!(payload.ends_with(&unread[..queued]));
+                // Wait until the forward has read strictly past the stream receive
+                // window (so its current write_all cannot finish while rx pauses),
+                // leaving a nonempty suffix unread in front of the FIN.
+                phase = "stalled suffix";
+                let mut unread = vec![0; PAYLOAD];
+                let queued = loop {
+                    let queued = inspect.peek(&mut unread).await.unwrap();
+                    assert!(queued > 0, "the forward drained the whole payload");
+                    if queued >= 16
+                        && PAYLOAD - queued > STREAM_WINDOW - OPEN_FRAME
+                        && payload.ends_with(&unread[..queued])
+                    {
+                        sleep(Duration::from_millis(50)).await;
+                        if inspect.peek(&mut unread).await.unwrap() == queued {
+                            break queued;
+                        }
+                    } else {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                assert!(payload.ends_with(&unread[..queued]));
 
+                (tx, rx)
+            };
+            let (tx, mut rx) = tokio::select! {
+                streams = setup => streams,
+                result = &mut forwarder => panic!("forward ended before the reset: {result:?}"),
+            };
             app.set_zero_linger().unwrap();
             drop(app);
+            // Both descriptors share SO_ERROR. On Linux, observe the reset
+            // before polling the forward again so it cannot clear the error
+            // before the inspector has received the readiness event.
+            #[cfg(target_os = "linux")]
+            {
+                phase = "reset readiness";
+                assert!(inspect.ready(Interest::ERROR).await.unwrap().is_error());
+            }
+            phase = "reset handling";
+            let mut proxy = tokio::spawn(forwarder);
             let ended = timeout(Duration::from_millis(500), &mut proxy).await;
             if cfg!(not(target_os = "linux")) {
                 let ended = ended.expect("the forward hid the reset").unwrap();
@@ -1172,13 +1226,11 @@ async fn a_finished_payload_outlives_a_reset_behind_a_paused_reader() {
                 continue;
             }
             assert!(ended.is_err(), "a finished payload was withdrawn");
-            // Both descriptors share one socket, and reading its error clears
-            // it. The reset did arrive, so an empty error here shows that the
-            // blocked forward has already taken it.
-            let ready = inspect.ready(Interest::ERROR).await.unwrap();
-            assert!(ready.is_error());
+            // Readiness was observed without taking the pending error. Only
+            // the blocked forward could have consumed it in the meantime.
             assert!(inspect.take_error().unwrap().is_none());
             // Either end must still be able to interrupt the pending write.
+            phase = "drain, stop, or cancel";
             match outcome {
                 Outcome::Drained => {
                     assert_eq!(rx.read_to_end(PAYLOAD).await.unwrap(), payload);
@@ -1195,11 +1247,12 @@ async fn a_finished_payload_outlives_a_reset_behind_a_paused_reader() {
             let ended = timeout(Duration::from_secs(1), proxy).await;
             let ended = ended.expect("the forward stayed open").unwrap();
             assert_eq!(ended, Err(Error::Interrupted));
+            phase = "reverse stop";
             assert!(tx.stopped().await.unwrap().is_some());
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("finished payload timed out: outcome={current:?} phase={phase}"));
 }
 
 #[tokio::test]
@@ -1403,6 +1456,8 @@ async fn reset_after_half_close_frees_every_slot_while_the_other_peer_stays_sile
 
 #[tokio::test]
 async fn reset_frees_every_stalled_upload_while_the_readers_stay_paused() {
+    #[cfg(target_os = "macos")]
+    let _guard = STALLED_UPLOADS.lock().await;
     timeout(Duration::from_secs(60), async {
         for client_sends in [true, false] {
             let mut held = Stalled::fill(client_sends).await;
@@ -1418,8 +1473,7 @@ async fn reset_frees_every_stalled_upload_while_the_readers_stay_paused() {
                 assert_eq!(result.unwrap(), Err(Error::Interrupted));
             }
             held.expect_resets().await;
-            exchange_markers(controls).await;
-            no_accept(&held.listener).await;
+            held.verify_controls(controls).await;
         }
     })
     .await
@@ -1428,6 +1482,8 @@ async fn reset_frees_every_stalled_upload_while_the_readers_stay_paused() {
 
 #[tokio::test]
 async fn a_healthy_stalled_upload_outlives_the_resets_around_it() {
+    #[cfg(target_os = "macos")]
+    let _guard = STALLED_UPLOADS.lock().await;
     timeout(Duration::from_secs(60), async {
         for client_sends in [true, false] {
             let mut held = Stalled::fill(client_sends).await;
@@ -1453,8 +1509,17 @@ async fn a_healthy_stalled_upload_outlives_the_resets_around_it() {
             body.clear();
             sender.read_to_end(&mut body).await.unwrap();
             assert_eq!(body, b"reply");
-            exchange_markers(controls).await;
-            no_accept(&held.listener).await;
+            let mut clean = 0;
+            let mut interrupted = 0;
+            while let Some(result) = held.forwards.join_next().await {
+                match result.unwrap() {
+                    Ok(()) => clean += 1,
+                    Err(Error::Interrupted) => interrupted += 1,
+                    Err(error) => panic!("unexpected forward result: {error}"),
+                }
+            }
+            assert_eq!((clean, interrupted), (1, 31));
+            held.verify_controls(controls).await;
         }
     })
     .await
@@ -1463,6 +1528,8 @@ async fn a_healthy_stalled_upload_outlives_the_resets_around_it() {
 
 #[tokio::test]
 async fn cancellation_resets_every_stalled_upload() {
+    #[cfg(target_os = "macos")]
+    let _guard = STALLED_UPLOADS.lock().await;
     timeout(Duration::from_secs(60), async {
         for client_sends in [true, false] {
             let mut held = Stalled::fill(client_sends).await;
@@ -1477,8 +1544,7 @@ async fn cancellation_resets_every_stalled_upload() {
                 expect_reset(sender).await;
             }
             held.expect_resets().await;
-            exchange_markers(controls).await;
-            no_accept(&held.listener).await;
+            held.verify_controls(controls).await;
         }
     })
     .await
