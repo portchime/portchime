@@ -64,60 +64,100 @@
                              break;
 --- a/crates/portchime/tests/forward.rs
 +++ b/crates/portchime/tests/forward.rs
-@@ -220,7 +220,10 @@
+@@ -152,11 +152,16 @@
+     since: Instant,
+     elapsed: [Duration; 5],
+     longest: (Phase, Duration),
++    deadline: Instant,
++    at_deadline: Option<Phase>,
+ }
+
+ impl RecoveryTrace {
+     fn enter(&mut self, phase: Phase) {
+         let now = Instant::now();
++        if now >= self.deadline && self.at_deadline.is_none() {
++            self.at_deadline = Some(self.phase);
++        }
+         let wait = now - self.since;
+         self.elapsed[self.phase as usize] += wait;
+         if wait > self.longest.1 {
+@@ -216,12 +221,15 @@
+         since: start,
+         elapsed: [Duration::ZERO; 5],
+         longest: (Phase::Open, Duration::ZERO),
++        deadline,
++        at_deadline: None,
+     };
+     let mut controls = Vec::new();
      let mut first = None;
      let mut busy = 0;
      let mut consecutive_busy = 0;
--    let opened = timeout(Duration::from_secs(5), async {
-+    let held = std::cell::Cell::new(0);
+-    let opened = tokio::time::timeout_at(deadline, async {
 +    let mut arrivals = Vec::new();
-+    let mut expired = None;
 +    let open = async {
          while controls.len() < count {
              trace.enter(Phase::Open);
              let (mut tx, mut rx) = connection.open_bi().await.map_err(|_| "open failed")?;
-@@ -247,11 +250,26 @@
-             first.get_or_insert((start.elapsed(), busy));
+@@ -247,23 +255,42 @@
+             let (target, _) = listener.accept().await.map_err(|_| "accept failed")?;
+             // Tokio can poll a ready accept before checking an expired timer.
+             let arrived = Instant::now();
+-            if arrived > deadline {
+-                return Err("late accept");
+-            }
++            arrivals.push(arrived);
+             first.get_or_insert((arrived - start, busy));
              consecutive_busy = 0;
              controls.push((tx, rx, target));
-+            arrivals.push(start.elapsed().as_millis());
-+            held.set(controls.len());
          }
          Ok(())
 -    })
 -    .await
 -    .unwrap_or(Err("timeout"));
 +    };
-+    let opened = {
++    let (opened, observation) = {
 +        tokio::pin!(open);
-+        match timeout(Duration::from_secs(5), &mut open).await {
-+            Ok(result) => result,
++        match tokio::time::timeout_at(deadline, &mut open).await {
++            Ok(result) => (result, None),
 +            Err(_) => {
-+                expired = Some(held.get());
-+                eprintln!("{} deadline_held={}/{count}", test_case(sender), held.get());
-+                // This experiment must still fail even if every control opens late.
-+                let later = timeout(Duration::from_secs(12), open).await;
-+                eprintln!("{} after_deadline={later:?}", test_case(sender));
-+                Err("timeout")
++                // Record late controls without changing the initial failure.
++                let until = deadline + Duration::from_secs(12);
++                let later = tokio::time::timeout_at(until, open).await;
++                (Err("timeout"), Some(later))
 +            }
 +        }
 +    };
-+    eprintln!("{} arrival_ms={arrivals:?}", test_case(sender));
++    let on_time = arrivals.iter().filter(|&&t| t <= deadline).count();
++    let opened = if opened.is_ok() && on_time != count {
++        Err("late accept")
++    } else {
++        opened
++    };
      let pending = opened
          .err()
          .map(|reason| (trace.phase, trace.since.elapsed(), reason));
-@@ -273,8 +291,8 @@
+     trace.enter(Phase::Open);
+     let elapsed = trace.since - start;
+     let [open, write, status, accept, retry] = trace.elapsed;
++    let times: Vec<_> = arrivals.iter().map(|&t| t - start).collect();
++    eprintln!(
++        "{} deadline_held={on_time}/{count} phase_at_deadline={:?} after_deadline={observation:?} arrivals={times:?}",
++        test_case(sender), trace.at_deadline
++    );
+     let host = host
+         .and_then(WeakConnectionHandle::upgrade)
+         .as_ref()
+@@ -280,8 +307,7 @@
      );
      assert!(
          opened.is_ok(),
 -        "only {} of {count} slots recovered",
 -        controls.len()
-+        "only {} of {count} slots recovered on time",
-+        expired.unwrap_or(controls.len())
++        "only {on_time} of {count} slots recovered on time"
      );
      controls
  }
-@@ -446,12 +464,6 @@
+@@ -453,12 +479,6 @@
      sent
  }
 
@@ -130,7 +170,7 @@
  /// A full session in which every upload from one side is blocked behind a
  /// reader that has never read.
  struct Stalled {
-@@ -521,12 +533,6 @@
+@@ -528,12 +548,6 @@
              } else {
                  (target, app)
              };
@@ -143,7 +183,7 @@
              // macOS can lose a reset behind a closed receive window. Probe
              // from the reader so that this separate limitation stays out.
              probe(&reader);
-@@ -1443,8 +1449,6 @@
+@@ -1450,8 +1464,6 @@
 
  #[tokio::test]
  async fn reset_frees_every_stalled_upload_while_the_readers_stay_paused() {
@@ -152,7 +192,7 @@
      timeout(Duration::from_secs(60), async {
          for client_sends in [true, false] {
              let mut held = Stalled::fill(client_sends).await;
-@@ -1469,8 +1473,6 @@
+@@ -1476,8 +1488,6 @@
 
  #[tokio::test]
  async fn a_healthy_stalled_upload_outlives_the_resets_around_it() {
@@ -161,7 +201,7 @@
      timeout(Duration::from_secs(60), async {
          for client_sends in [true, false] {
              let mut held = Stalled::fill(client_sends).await;
-@@ -1515,8 +1517,6 @@
+@@ -1522,8 +1532,6 @@
 
  #[tokio::test]
  async fn cancellation_resets_every_stalled_upload() {

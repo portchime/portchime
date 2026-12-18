@@ -1,0 +1,36 @@
+--- a/crates/portchime/src/forward/mod.rs
++++ b/crates/portchime/src/forward/mod.rs
+@@ -633,7 +633,16 @@
+         match buffer {
+             Some(Buffer::Send(size)) => socket.set_send_buffer_size(size),
+             #[cfg(target_os = "linux")]
+-            Some(Buffer::Receive(size)) => socket.set_recv_buffer_size(size),
++            Some(Buffer::Receive(size)) => {
++                let before = socket.recv_buffer_size()?;
++                let reserved = std::env::var_os("PR31_RESERVE").is_some();
++                if reserved {
++                    socket.set_recv_buffer_size(size)?;
++                }
++                let after = socket.recv_buffer_size()?;
++                eprintln!("host reserved={reserved} receive_before={before} receive_after={after}");
++                Ok(())
++            }
+             None => Ok(()),
+         }
+     }
+--- a/crates/portchime/src/host/load_tests.rs
++++ b/crates/portchime/src/host/load_tests.rs
+@@ -534,10 +534,12 @@
+         })
+         .await
+         .unwrap_or_else(|_| {
++            let target = proc_tcp_state_and_rx(target_addr, host_addr).unwrap();
+             panic!(
+-                "host did not block in CLOSE_WAIT: write_blocked={blocked} state_and_rx={last:?}"
++                "CLOSE_WAIT timeout write_blocked={blocked} host={last:?} target={target:?}"
+             )
+         });
++        eprintln!("CLOSE_WAIT confirmed host={last:?}");
+
+         // Reset the target after FIN and require positive proof that the host
+         // consumed EPIPE while blocked in write_all and kept the stream alive.
