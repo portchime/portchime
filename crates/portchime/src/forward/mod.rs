@@ -13,7 +13,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use iroh::EndpointId;
-use iroh::endpoint::{Connection, RecvStream, SendStream, Side, WeakConnectionHandle};
+use iroh::endpoint::{Connection, ReadError, RecvStream, SendStream, Side, WeakConnectionHandle};
 use rustls::NamedGroup;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
@@ -491,6 +491,37 @@ pub fn forward(
 // Poll once without waiting, for a check that must not delay its caller.
 async fn poll_now<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+// Cancelling noq 1.7's received_reset() with data and FIN already buffered
+// leaves a blocked reader registered after EOF. A zero-length chunk read
+// waits for readability only when there are no bytes available. It consumes
+// neither payload nor flow-control credit, and a reset discards buffered data.
+async fn wait_for_receive_end(
+    recv: &mut RecvStream,
+    connection: &WeakConnectionHandle,
+) -> Result<(), ReadError> {
+    // A readable prefix can hide a connection error even after the reverse
+    // FIN was acknowledged. Watch the close separately while that prefix lasts.
+    let closed = async {
+        match connection.closed().await {
+            Some(close) => ReadError::ConnectionLost(close.reason),
+            None => ReadError::ClosedStream,
+        }
+    };
+    tokio::pin!(closed);
+    while let Some(chunk) = recv.read_chunk(0).await? {
+        if !chunk.is_empty() {
+            return Err(ReadError::ClosedStream);
+        }
+        // Buffered data stays readable. Limit retries to 20 per second
+        // while the dial or TCP write is blocked. Idle streams need no timer.
+        tokio::select! {
+            error = &mut closed => return Err(error),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    Ok(())
 }
 
 // Wait for the error that ends a local socket while nothing is reading it.
@@ -1383,7 +1414,7 @@ impl Stream {
                 }
                 return Err(Error::Interrupted);
             }
-            Ok(Some(_)) | Err(_) = self.recv.received_reset() => return Err(Error::Interrupted),
+            Err(_) = wait_for_receive_end(&mut self.recv, &self.budget.connection) => return Err(Error::Interrupted),
             result = timeout(DIAL, dial) => result,
         };
         let Ok(Ok(socket)) = socket else {
@@ -1488,15 +1519,15 @@ impl Stream {
                         res = async {
                             #[cfg(all(test, feature = "desktop"))]
                             leg_record.on_tcp_write_blocked();
-                            self.recv.received_reset().await
+                            wait_for_receive_end(&mut self.recv, &self.budget.connection).await
                         }, if !peer_retired => match res {
-                            Ok(None) => peer_retired = true,
-                            Err(iroh::endpoint::ResetError::ConnectionLost(
+                            Ok(()) => peer_retired = true,
+                            Err(ReadError::ConnectionLost(
                                 iroh::endpoint::ConnectionError::ApplicationClosed(ref close),
                             )) if close.error_code == SESSION_BUDGET_CODE.into() => {
                                 peer_retired = true;
                             }
-                            Ok(Some(_)) | Err(_) => {
+                            Err(_) => {
                                 return Err(std::io::ErrorKind::ConnectionReset.into());
                             }
                         },
@@ -1937,6 +1968,129 @@ mod tests {
         ] {
             assert!(!loopback(address.parse().unwrap()));
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_fin_before_dial_preserves_the_payload_and_reply() {
+        timeout(Duration::from_secs(5), async {
+            let (_client, _host, outgoing, incoming) = pair().await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (mut tx, mut reply) = outgoing.open_bi().await.unwrap();
+            tx.write_all(b"complete").await.unwrap();
+            tx.finish().unwrap();
+            let (send, recv) = incoming.accept_bi().await.unwrap();
+            // No more readable events can arrive to clear a cancelled reset
+            // wait once the peer has acknowledged the buffered payload and FIN.
+            assert_eq!(tx.stopped().await.unwrap(), None);
+            let mut stream = Stream::new(send, recv, connection_budget(&incoming).unwrap());
+            let target = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut body = Vec::new();
+                socket.read_to_end(&mut body).await.unwrap();
+                assert_eq!(body, b"complete");
+                socket.write_all(b"reply").await.unwrap();
+                socket.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(stream.connect(addr, dial(addr)), target);
+            assert_eq!(result, Ok(()));
+            drop(stream);
+            assert_eq!(Status::read(&mut reply).await.unwrap(), Status::Ok);
+            assert_eq!(reply.read_to_end(5).await.unwrap(), b"reply");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn buffered_fin_survives_a_blocked_tcp_write() {
+        timeout(Duration::from_secs(10), async {
+            let (_client, _host, outgoing, incoming) = pair().await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // Advertise the small window during the handshake. Shrinking
+            // it after connecting can stall Linux until a window probe.
+            let peer = TcpSocket::new_v4().unwrap();
+            peer.set_recv_buffer_size(8192).unwrap();
+            let mut peer = peer.connect(listener.local_addr().unwrap()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            SockRef::from(&socket).set_send_buffer_size(8192).unwrap();
+            let leg = TcpLeg::new(socket, None).unwrap();
+            let watch = test_hooks::LegWatch::bind(
+                leg.socket.local_addr().unwrap(),
+                leg.socket.peer_addr().unwrap(),
+            );
+
+            // Fit the entire payload in the QUIC window but exceed both TCP
+            // buffers. The writer must block after the last readable event.
+            let bytes: Vec<_> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
+            let (mut tx, mut reply) = outgoing.open_bi().await.unwrap();
+            tx.write_all(&bytes).await.unwrap();
+            tx.finish().unwrap();
+            let (send, recv) = incoming.accept_bi().await.unwrap();
+            assert_eq!(tx.stopped().await.unwrap(), None);
+
+            let mut stream = Stream::new(send, recv, connection_budget(&incoming).unwrap());
+            {
+                let mut copy = pin!(stream.copy(leg));
+                tokio::select! {
+                    result = &mut copy => panic!("copy ended before the drain: {result:?}"),
+                    () = watch.wait_tcp_write_blocked() => {}
+                }
+                let drain = async {
+                    let mut body = Vec::new();
+                    peer.read_to_end(&mut body).await.unwrap();
+                    assert!(body == bytes);
+                    peer.write_all(b"reply").await.unwrap();
+                    peer.shutdown().await.unwrap();
+                };
+                let (result, ()) = tokio::join!(copy, drain);
+                assert_eq!(result, Ok(()));
+            }
+            drop(stream);
+            assert_eq!(reply.read_to_end(5).await.unwrap(), b"reply");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unread_data_neither_advances_nor_hides_a_reset_or_connection_close() {
+        timeout(Duration::from_secs(5), async {
+            let (_client, _host, outgoing, incoming) = pair().await;
+            let connection = incoming.weak_handle();
+            for close in [false, true] {
+                let (mut tx, _reply) = outgoing.open_bi().await.unwrap();
+                tx.write_all(b"unread").await.unwrap();
+                let (_send, mut recv) = incoming.accept_bi().await.unwrap();
+                assert!(recv.read_chunk(0).await.unwrap().unwrap().is_empty());
+                assert_eq!(recv.bytes_read().unwrap(), 0);
+                {
+                    let mut probe = pin!(wait_for_receive_end(&mut recv, &connection));
+                    assert!(poll_now(probe.as_mut()).await.is_pending());
+                }
+                assert_eq!(recv.bytes_read().unwrap(), 0);
+                let mut pending = pin!(wait_for_receive_end(&mut recv, &connection));
+                assert!(poll_now(pending.as_mut()).await.is_pending());
+                if close {
+                    outgoing.close(1u32.into(), b"");
+                    assert!(matches!(
+                        pending.await,
+                        Err(ReadError::ConnectionLost(
+                            iroh::endpoint::ConnectionError::ApplicationClosed(_)
+                        ))
+                    ));
+                } else {
+                    tx.reset(1u32.into()).unwrap();
+                    assert!(matches!(
+                        pending.await,
+                        Err(ReadError::Reset(code)) if code == 1u32.into()
+                    ));
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
