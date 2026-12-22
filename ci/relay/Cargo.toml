@@ -8,6 +8,8 @@ publish = false
 # Workspace-wide tests must not enable the server on Portchime's own relay client.
 [features]
 relay = ["dep:iroh", "dep:iroh-relay", "dep:portchime", "dep:rustls", "dep:tokio", "dep:tokio-rustls"]
+# Separate because the desktop feature needs D-Bus and OpenSSL on Linux.
+relay-sessions = ["relay", "portchime/desktop"]
 
 [[test]]
 name = "relay"

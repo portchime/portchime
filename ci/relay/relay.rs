@@ -1,3 +1,5 @@
+#[cfg(feature = "relay-sessions")]
+mod sessions;
 #[path = "../../crates/portchime/tests/transport/support.rs"]
 mod support;
 
