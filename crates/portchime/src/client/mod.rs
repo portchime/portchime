@@ -67,7 +67,7 @@ const DRAIN: Duration = Duration::from_secs(10);
 const CLOSE: Duration = Duration::from_secs(1);
 
 /// Where to look for the paired host. The pinned key decides whether it is the host.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Reach {
     Direct(SocketAddr),
     Relay(iroh::RelayUrl),

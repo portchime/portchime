@@ -176,7 +176,7 @@ mod tests {
             let reserved = TcpListener::bind(local).await.unwrap();
             let port = reserved.local_addr().unwrap().port();
             let entries = [(OPEN, "web".to_owned())];
-            let attempt = client.open("web".into(), port, std::future::pending(), |_| {});
+            let attempt = client.open("web".into(), port, std::future::pending::<()>(), |_| {});
             let (result, ()) = tokio::join!(attempt, async {
                 let connection = host.accept().await.unwrap();
                 list(&connection, &entries).await;

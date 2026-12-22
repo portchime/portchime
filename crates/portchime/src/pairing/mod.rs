@@ -465,3 +465,79 @@ pub(crate) mod deadline {
         }
     }
 }
+
+#[cfg(all(test, feature = "host", feature = "client"))]
+mod portable_tests {
+    use super::*;
+    use crate::transport::pairing::Listener;
+    use iroh::SecretKey;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn caller_storage_controls_the_completion_report() {
+        timeout(Duration::from_secs(15), async {
+            for saved in [false, true] {
+                let host = SecretKey::generate();
+                let pin = host.public();
+                let phone = SecretKey::generate();
+                let local = Ipv4Addr::LOCALHOST;
+                let mut listener = Listener::bind(host, (local, 0).into()).await.unwrap();
+                let invitation = Invitation::issue(pin, listener.address()).unwrap();
+                let token = invitation.encode();
+                let wrote = Arc::new(AtomicBool::new(false));
+                let write = wrote.clone();
+                let compare = join_with_identity(
+                    phone,
+                    local.into(),
+                    "mac",
+                    &token,
+                    move |key| key == pin,
+                    move |key| {
+                        assert_eq!(key, pin);
+                        write.store(true, Ordering::SeqCst);
+                        saved
+                    },
+                );
+                let owner = async {
+                    let connection = listener.accept().await.unwrap();
+                    connection.set_max_concurrent_bi_streams(1u32.into());
+                    let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                    let mut claim = Claim::default();
+                    recv.read_exact(&mut claim[..]).await.unwrap();
+                    assert!(invitation.matches(&claim));
+                    send.write_all(&[READY]).await.unwrap();
+                    (connection, send, recv)
+                };
+                let (guest, (connection, mut send, mut recv)) = tokio::join!(compare, owner);
+                let guest = guest.unwrap();
+                let expected = invitation
+                    .comparison(&connection, connection.remote_id())
+                    .unwrap();
+                assert!(guest.code() == display(expected));
+                let owner = async {
+                    assert_eq!(recv.read_to_end(1).await.unwrap(), [CONFIRM]);
+                    assert!(!wrote.load(Ordering::SeqCst));
+                    send.write_all(&[COMPLETE]).await.unwrap();
+                    send.finish().unwrap();
+                    let ConnectionError::ApplicationClosed(close) = connection.closed().await
+                    else {
+                        panic!("missing completion report")
+                    };
+                    assert!(wrote.load(Ordering::SeqCst));
+                    let code = if saved { CLIENT_SAVED } else { CLIENT_FAILED };
+                    assert_eq!(close.error_code, code.into());
+                };
+                let (result, ()) = tokio::join!(guest.confirm(true), owner);
+                assert_eq!(result.is_ok(), saved);
+                if !saved {
+                    assert_eq!(failure(result.unwrap_err()), Failure::Storage);
+                }
+                listener.close().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
