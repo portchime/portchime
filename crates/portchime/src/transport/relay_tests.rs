@@ -99,6 +99,7 @@ pub mod desktop {
 
     pub struct Host {
         policy: Arc<Policy>,
+        bind: SocketAddr,
         stop: oneshot::Sender<()>,
         task: JoinHandle<()>,
     }
@@ -148,7 +149,12 @@ pub mod desktop {
             let limits = StopLimits::PRODUCTION;
             let task = forward::desktop::run(listener, policy.clone(), stopped, limits);
             let task = tokio::spawn(task);
-            Self { policy, stop, task }
+            Self {
+                policy,
+                bind,
+                stop,
+                task,
+            }
         }
 
         pub async fn revoke(&self, service: &'static str) {
@@ -162,9 +168,14 @@ pub mod desktop {
         }
 
         /// Disappears without closing its sessions, like a crashed computer.
+        /// Iroh's own tasks can hold the socket for a few milliseconds longer,
+        /// and a replacement host needs the same port.
         pub async fn crash(self) {
             self.task.abort();
             let _ = self.task.await;
+            while std::net::UdpSocket::bind(self.bind).is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
 
         pub async fn stop(self) {
