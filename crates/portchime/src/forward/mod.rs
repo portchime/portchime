@@ -1031,7 +1031,7 @@ impl RegistrationBudget {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", feature = "client"))]
     async fn wait_pending_acks(&self) {
         loop {
             let changed = self.changed.notified();
@@ -1194,12 +1194,12 @@ pub(crate) fn set_connection_limits_for_test(connection: &Connection, limits: St
     connection_budget_with_limits(connection, limits).unwrap();
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "client"))]
 pub(crate) fn is_client_retired(connection: &Connection) -> bool {
     connection_budget(connection).is_ok_and(|budget| budget.is_retired())
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "client"))]
 pub(crate) async fn wait_pending_acks(connection: &Connection) {
     if let Ok(budget) = connection_budget(connection) {
         budget.wait_pending_acks().await;

@@ -14,8 +14,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::{EndpointId, endpoint::Connection};
 use tokio::time::Instant;
+#[cfg(feature = "host")]
 use zeroize::Zeroizing;
 
+#[cfg(not(feature = "host"))]
+use crate::code::{InvitationCode, PrivateCode};
+#[cfg(feature = "host")]
 use crate::host::{InvitationCode, PrivateCode};
 use crate::state::Result;
 use crate::transport::valid_ip;
@@ -74,7 +78,9 @@ pub(crate) const CLIENT_FAILED: u32 = 0x12;
 pub(crate) const CLAIM_DENIED: u32 = 0x16;
 const VERSION: u8 = 1;
 const LABEL: &[u8] = b"EXPORTER-portchime-compare-v1";
+#[cfg(feature = "host")]
 const RANDOM: &str = "could not generate invitation";
+#[cfg(feature = "host")]
 pub(crate) const TOKEN_LEN: usize = InvitationCode::TEXT_LEN;
 pub(crate) type Claim = PrivateCode<48>;
 
@@ -103,6 +109,7 @@ fn remaining(expires: u64, current: u64) -> Result<Duration> {
 }
 
 impl Invitation {
+    #[cfg(feature = "host")]
     pub fn issue(host: EndpointId, address: SocketAddr) -> Result<Self> {
         let mut claim = Claim::default();
         getrandom::fill(&mut claim[..16]).map_err(|_| RANDOM)?;
@@ -116,6 +123,7 @@ impl Invitation {
         })
     }
 
+    #[cfg(feature = "host")]
     pub fn encode(&self) -> Zeroizing<String> {
         let mut code = InvitationCode::default();
         let data = &mut *code;
@@ -176,6 +184,7 @@ impl Invitation {
         now().is_ok_and(|unix| self.live_at(Instant::now(), unix))
     }
 
+    #[cfg(feature = "host")]
     pub async fn expired(&self) {
         // A suspended system may pause the runtime's monotonic clock. Recheck
         // the wall clock on wake and synchronously at every trust transition.
@@ -188,6 +197,7 @@ impl Invitation {
         }
     }
 
+    #[cfg(feature = "host")]
     pub fn matches(&self, claim: &Claim) -> bool {
         self.claim == *claim && self.live()
     }
@@ -214,7 +224,7 @@ pub(crate) fn display([a, b, c, d]: [u8; 4]) -> String {
     format!("{a:02X}{b:02X} {c:02X}{d:02X}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

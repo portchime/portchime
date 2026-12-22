@@ -2,6 +2,7 @@
 //! is independent of the transport and confers no authority to accept a peer.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(feature = "host")]
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -51,17 +52,19 @@ impl InvitationCode {
         (n == code.0.len()).then_some(code)
     }
 
+    #[cfg(feature = "host")]
     pub fn text(&self) -> Zeroizing<String> {
         Zeroizing::new(URL_SAFE_NO_PAD.encode(&self.0[..]))
     }
 
+    #[cfg(feature = "host")]
     pub fn qr(&self) -> Option<Zeroizing<String>> {
         let qr = QrCode::new(self.text().as_bytes()).ok()?;
         Some(Zeroizing::new(qr.render::<Dense1x2>().build()))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
 

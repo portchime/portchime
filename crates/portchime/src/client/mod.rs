@@ -1,5 +1,10 @@
 //! Sessions pinned to the host key in a protected client profile.
 
+#[cfg(feature = "client")]
+mod portable;
+#[cfg(feature = "client")]
+pub use portable::{Failure, Portable};
+
 use std::collections::HashSet;
 #[cfg(feature = "desktop")]
 use std::fs::{File, TryLockError};
@@ -230,7 +235,7 @@ fn available(address: IpAddr) -> bool {
 
 /// The local address the system would use to reach this one. Connecting a UDP
 /// socket looks up the route and sends nothing.
-fn source(remote: SocketAddr) -> Option<IpAddr> {
+pub(crate) fn source(remote: SocketAddr) -> Option<IpAddr> {
     let any: IpAddr = match remote {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),

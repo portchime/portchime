@@ -1,50 +1,33 @@
 //! Pair two protected profiles without sharing either service catalog.
 
+#[cfg(feature = "host")]
+mod profile;
+#[cfg(all(feature = "host", target_os = "macos"))]
+pub use profile::join_with_keychain_prompt;
+#[cfg(feature = "host")]
+use profile::*;
+#[cfg(feature = "host")]
+pub use profile::{approve, cancel, invite, join};
+#[cfg(feature = "host")]
 mod server;
+#[cfg(feature = "host")]
 pub(crate) use server::Server;
 
-use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+#[cfg(feature = "host")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "host")]
 use tokio::net::UnixStream as Admin;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
-use zeroize::Zeroizing;
 
-use crate::host::{ClientProfile, admin};
 use crate::protocol::pairing::*;
 use crate::state::{PEER_CONFLICT, Result};
-use crate::transport::{pairing::Client, valid_ip};
+use crate::transport::pairing::Client;
 
-const INVITE: u8 = 3;
-const APPROVE: u8 = 4;
-const CANCEL: u8 = 5;
-const OK: u8 = 0;
-const CONFLICT: u8 = 1;
-const FAILED: u8 = 2;
-const SAVED: u8 = 3;
-const DELIVERED: u8 = 4;
-const UNKNOWN: u8 = 5;
-const COMPLETED: u8 = 6;
-const CLIENT_WRITE_FAILED: u8 = 7;
-const NOT_ISSUED: u8 = 8;
-const HOST_WRITE_FAILED: u8 = 9;
-const COMPLETION_WAIT: Duration = Duration::from_secs(3);
-const ALREADY_SAVED: &str = "the host already saved this peer. Delivery and client save are unconfirmed. Resume the client and check its result before retrying. No services granted";
-const BOTH_SAVED: &str = "pairing already completed. The host saved the peer and the client reported saving the host. No services granted";
-const HOST_STORAGE: &str = "could not save pairing. Check host storage";
-const HOST_UNKNOWN: &str = "host save status unknown. Check both devices before retrying with the same profiles and labels";
-const CLIENT_UNKNOWN: &str = "host saved the peer. Delivery and client save are unconfirmed. Resume the client and check its result before retrying. No services granted";
-const DELIVERY_ONLY: &str = "host saved the peer. Completion delivered, client save unconfirmed. Resume the client and check its result before retrying. No services granted";
-const CLIENT_FAILURE: &str = "host saved the peer. The client reported a storage failure. Check client storage and retry with the same profiles and labels. No services granted";
 const CLIENT_STORAGE: &str = "pairing incomplete. The host saved this device, but the client could not save the host. Check client storage and retry with the same profiles and labels";
-const UNAVAILABLE: &str =
-    "pairing unavailable. Check that the host is running with host and network enabled";
-const NO_PENDING: &str = "no pending invitation. Request a new invitation";
 const INCOMPLETE: &str = "pairing incomplete. The host save is unconfirmed. Check the host and retry with a fresh invitation and the same profiles and labels";
 const UNREACHABLE: &str = "invitation not accepted. Could not verify or reach the host. Check the address and whether the invitation is still pending";
 const CLAIM_REJECTED: &str = "invitation not accepted. Check the invitation with the host";
@@ -62,34 +45,6 @@ fn validate(label: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn request(dir: &Path, op: u8, arg: &str) -> Result<UnixStream> {
-    let mut stream = admin(dir)?;
-    stream
-        .write_all(&[op, arg.len() as u8])
-        .and_then(|()| stream.write_all(arg.as_bytes()))
-        .map_err(|_| UNAVAILABLE)?;
-    Ok(stream)
-}
-
-/// Returns a single-use secret for display on the owner's private terminal.
-pub fn invite(dir: &Path, bind: IpAddr) -> Result<Zeroizing<String>> {
-    let mut stream = request(dir, INVITE, &bind.to_string())?;
-    let mut status = [0];
-    stream.read_exact(&mut status).map_err(|_| UNAVAILABLE)?;
-    match status[0] {
-        CONFLICT => return Err("invitation already pending. Run 'pair cancel' to start over"),
-        OK => (),
-        _ => return Err("could not issue invitation. Check the local address"),
-    }
-    let mut token = Zeroizing::new([0; TOKEN_LEN]);
-    stream.read_exact(&mut token[..]).map_err(|_| UNAVAILABLE)?;
-    Ok(Zeroizing::new(
-        std::str::from_utf8(&token[..])
-            .map_err(|_| UNAVAILABLE)?
-            .to_owned(),
-    ))
 }
 
 fn close_reason(connection: &Connection) -> Option<Reason> {
@@ -112,118 +67,7 @@ fn claim_failure(connection: &Connection) -> &'static str {
     }
 }
 
-fn terminal_message(status: u8) -> &'static str {
-    match status {
-        NOT_ISSUED => NO_PENDING,
-        SAVED => ALREADY_SAVED,
-        DELIVERED => {
-            "the host already saved this peer. Completion delivered, client save unconfirmed. Resume the client and check its result before retrying. No services granted"
-        }
-        CLIENT_WRITE_FAILED => {
-            "the host already saved this peer. The client reported a storage failure. Check storage and retry with the same profiles and labels. No services granted"
-        }
-        COMPLETED => BOTH_SAVED,
-        HOST_WRITE_FAILED => HOST_STORAGE,
-        FAILED => HOST_UNKNOWN,
-        _ => Reason::from_code(status.into()).map_or(NO_PENDING, Reason::message),
-    }
-}
-
-/// Cancels the current invitation and waits for its listener to stop.
-pub fn cancel(dir: &Path) -> Result<()> {
-    let mut stream = request(dir, CANCEL, "")?;
-    let mut response = [0];
-    stream.read_exact(&mut response).map_err(|_| UNAVAILABLE)?;
-    match response[0] {
-        OK => Ok(()),
-        status => Err(terminal_message(status)),
-    }
-}
-
-fn asynchronous(stream: UnixStream) -> Result<Admin> {
-    stream.set_nonblocking(true).map_err(|_| UNAVAILABLE)?;
-    Admin::from_std(stream).map_err(|_| UNAVAILABLE)
-}
-
-/// Waits for the sole claimant. The local label is never sent to the other device.
-pub async fn approve(dir: &Path, label: &str) -> Result<Confirmation> {
-    validate(label)?;
-    let mut stream = asynchronous(request(dir, APPROVE, label)?)?;
-    let deadline = Instant::now() + LIFETIME;
-    let mut code = [0; 4];
-    timeout_at(deadline, async {
-        match stream.read_u8().await.map_err(|_| INTERRUPTED)? {
-            OK => (),
-            CONFLICT => {
-                return Err(
-                    "no pending invitation or approval already in progress. Check the host",
-                );
-            }
-            status => return Err(terminal_message(status)),
-        }
-        stream
-            .read_exact(&mut code)
-            .await
-            .map_err(|_| INTERRUPTED)?;
-        Ok(())
-    })
-    .await
-    .map_err(|_| EXPIRED)??;
-    Ok(Confirmation {
-        code: display(code),
-        deadline,
-        side: Side::Owner(stream),
-    })
-}
-
-/// Pins the host and route before sending a claim. Creating a profile is explicit
-/// because a lost or locked key must never be replaced on a retry.
-pub async fn join(
-    dir: &Path,
-    create_profile: bool,
-    bind: IpAddr,
-    host: IpAddr,
-    label: &str,
-    invitation: &str,
-) -> Result<Confirmation> {
-    begin(bind, host, label, invitation, || {
-        ClientProfile::open(dir, create_profile)
-    })
-    .await
-}
-
-/// Allows macOS to prompt for an existing client's key. This path cannot create a profile.
-#[cfg(target_os = "macos")]
-pub async fn join_with_keychain_prompt(
-    dir: &Path,
-    bind: IpAddr,
-    host: IpAddr,
-    label: &str,
-    invitation: &str,
-) -> Result<Confirmation> {
-    begin(bind, host, label, invitation, || {
-        ClientProfile::retry_with_prompt(dir)
-    })
-    .await
-}
-
-async fn begin(
-    bind: IpAddr,
-    host: IpAddr,
-    label: &str,
-    invitation: &str,
-    load: impl FnOnce() -> Result<ClientProfile>,
-) -> Result<Confirmation> {
-    validate(label)?;
-    let invitation = Invitation::parse(invitation, host)?;
-    let bind = SocketAddr::new(bind, 0);
-    if !valid_ip(bind) || bind.is_ipv4() != host.is_ipv4() {
-        return Err(INVALID);
-    }
-    let profile = load()?;
-    start(profile, bind, label, invitation).await
-}
-
+#[cfg(feature = "host")]
 pub(crate) async fn start(
     profile: ClientProfile,
     bind: SocketAddr,
@@ -233,19 +77,84 @@ pub(crate) async fn start(
     profile
         .state
         .check_peer(invitation.host.as_bytes(), label)?;
+    claim(
+        profile.key.clone(),
+        bind,
+        invitation,
+        Store::Profile(Box::new(profile), label.to_owned()),
+    )
+    .await
+}
+
+enum Store {
+    #[cfg(feature = "host")]
+    Profile(Box<ClientProfile>, String),
+    #[cfg(feature = "client")]
+    Caller(Box<dyn Fn() -> bool + Send>),
+}
+
+/// Join from a caller-owned identity. The callback must durably save the checked
+/// label and pin before returning true, because the host receives that result.
+#[cfg(feature = "client")]
+pub async fn join_with_identity(
+    key: iroh::SecretKey,
+    host: IpAddr,
+    label: &str,
+    text: &str,
+    check: impl FnOnce(iroh::EndpointId) -> bool,
+    save: impl Fn(iroh::EndpointId) -> bool + Send + 'static,
+) -> Result<Confirmation> {
+    validate(label).map_err(|_| INVALID)?;
+    let invitation = Invitation::parse(text, host)?;
+    let pin = invitation.host;
+    if !check(pin) {
+        return Err(PEER_CONFLICT);
+    }
+    let bind = crate::client::source(invitation.address).ok_or(UNREACHABLE)?;
+    claim(
+        key,
+        (bind, 0).into(),
+        invitation,
+        Store::Caller(Box::new(move || save(pin))),
+    )
+    .await
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    InvalidInput,
+    Expired,
+    Storage,
+    PairingFailed,
+}
+
+#[cfg(feature = "client")]
+pub fn failure(error: &str) -> Failure {
+    match error {
+        INVALID => Failure::InvalidInput,
+        CLIENT_STORAGE | PEER_CONFLICT => Failure::Storage,
+        EXPIRED | CLIENT_EXPIRED => Failure::Expired,
+        _ if error == Reason::Expired.message() => Failure::Expired,
+        _ => Failure::PairingFailed,
+    }
+}
+
+async fn claim(
+    key: iroh::SecretKey,
+    bind: SocketAddr,
+    invitation: Invitation,
+    store: Store,
+) -> Result<Confirmation> {
     let deadline = invitation.deadline;
     if !invitation.live() {
         return Err(EXPIRED);
     }
     timeout_at(deadline, async {
-        let (client, connection) = Client::connect(
-            profile.key.clone(),
-            bind,
-            invitation.host,
-            invitation.address,
-        )
-        .await
-        .map_err(|_| UNREACHABLE)?;
+        let (client, connection) =
+            Client::connect(key.clone(), bind, invitation.host, invitation.address)
+                .await
+                .map_err(|_| UNREACHABLE)?;
         let (send, recv) = timeout(CLAIM_WAIT, async {
             let (mut send, mut recv) = connection
                 .open_bi()
@@ -265,7 +174,7 @@ pub(crate) async fn start(
         })
         .await
         .map_err(|_| INTERRUPTED)??;
-        let code = invitation.comparison(&connection, profile.key.public())?;
+        let code = invitation.comparison(&connection, key.public())?;
         Ok(Confirmation {
             code: display(code),
             deadline,
@@ -275,8 +184,7 @@ pub(crate) async fn start(
                 connection,
                 send,
                 recv,
-                profile,
-                label: label.to_owned(),
+                store,
             })),
         })
     })
@@ -290,8 +198,7 @@ struct Guest {
     connection: Connection,
     send: SendStream,
     recv: RecvStream,
-    profile: ClientProfile,
-    label: String,
+    store: Store,
 }
 
 impl Drop for Guest {
@@ -307,6 +214,7 @@ impl Drop for Guest {
 }
 
 enum Side {
+    #[cfg(feature = "host")]
     Owner(Admin),
     Guest(Box<Guest>),
 }
@@ -331,6 +239,7 @@ impl Confirmation {
             biased;
             reason = async {
                 match &mut self.side {
+                    #[cfg(feature = "host")]
                     Side::Owner(stream) => stream.read_u8().await.ok().and_then(|status| Reason::from_code(status.into())),
                     Side::Guest(guest) => {
                         let _ = guest.recv.read(&mut [0]).await;
@@ -340,6 +249,7 @@ impl Confirmation {
             } => reason.unwrap_or(Reason::Disconnected).message(),
             _ = sleep_until(self.deadline) => {
                 match &mut self.side {
+                    #[cfg(feature = "host")]
                     Side::Owner(stream) => { let _ = stream.try_write(&[Reason::Expired as u8]); }
                     Side::Guest(guest) => guest.shutdown(Reason::Expired as u32).await,
                 }
@@ -385,6 +295,7 @@ impl Confirmation {
             decision
         };
         match self.side {
+            #[cfg(feature = "host")]
             Side::Owner(mut stream) => {
                 if let Err(reason) = decision {
                     let _ = stream.write_u8(reason as u8).await;
@@ -432,12 +343,12 @@ impl Confirmation {
                             // Confirm may already have reached the host. A local
                             // deadline cannot tell us whether the write committed.
                             Err(_) => {
-                                #[cfg(test)]
+                                #[cfg(all(test, feature = "host"))]
                                 deadline::client_expired();
                                 (Err(CLIENT_EXPIRED), Reason::Expired as u32)
                             },
                             Ok(Ok(())) => {
-                                #[cfg(test)]
+                                #[cfg(all(test, feature = "host"))]
                                 deadline::record(deadline::Event::ClientSaved);
                                 (Ok(()), CLIENT_SAVED)
                             },
@@ -468,16 +379,21 @@ impl Guest {
         if !matches!(self.recv.read_to_end(1).await.as_deref(), Ok([COMPLETE])) {
             return Err(close_reason(&self.connection).map_or(INCOMPLETE, Reason::message));
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "host"))]
         deadline::record(deadline::Event::Received(Instant::now()));
-        self.profile
-            .state
-            .save_peer(self.connection.remote_id().as_bytes(), &self.label)
-            .map_err(|_| CLIENT_STORAGE)
+        match &mut self.store {
+            #[cfg(feature = "host")]
+            Store::Profile(profile, label) => profile
+                .state
+                .save_peer(self.connection.remote_id().as_bytes(), label)
+                .map_err(|_| CLIENT_STORAGE),
+            #[cfg(feature = "client")]
+            Store::Caller(save) => save().then_some(()).ok_or(CLIENT_STORAGE),
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 pub(crate) mod deadline {
     use std::sync::Arc;
 

@@ -12,7 +12,8 @@ mod grants;
 pub(crate) use grants::{Preview, STALE, UNCONFIRMED};
 
 pub(crate) type Catalog = BTreeMap<String, SocketAddr>;
-pub(crate) type Result<T> = std::result::Result<T, &'static str>;
+mod shared;
+pub(crate) use shared::*;
 const SCHEMA_VERSION: u32 = if cfg!(feature = "desktop") { 4 } else { 3 };
 pub(crate) const STORAGE: &str = "could not read or commit profile state. Check storage and retry";
 const SCHEMA: &str = "unsupported or incomplete profile schema. Keep the directory intact. For a new identity, choose a new --profile directory";
@@ -21,9 +22,6 @@ pub(crate) const WRONG_BINDING: &str = "profile or configuration path does not m
 // This relative marker is compared as bytes and never opened as a file.
 #[cfg(feature = "desktop")]
 pub(crate) const UNCONFIGURED: &str = "unconfigured";
-#[cfg(feature = "network")]
-pub(crate) const PEER_CONFLICT: &str =
-    "pairing declined. A different key or name is already paired";
 const MIGRATION: &str = "profile migration failed. Check storage and retry";
 
 pub(crate) struct Profile {
