@@ -1,10 +1,10 @@
-# Android Network Context
+# Android Client
 
-`portchime-android` supplies the Android application context that Portchime's network interface and DNS libraries need to read the active network settings.
+`portchime-android` implements the Kotlin `Portchime` interface using the Rust client for pairing, service discovery, and TCP forwarding.
 
 ## Application Startup
 
-1. Build the native library with the `android` feature to expose the startup method to the app. The default workspace build leaves the Android dependencies disabled. For an arm64 build on macOS, run the following from the repository root with the Android Native Development Kit (NDK) installed.
+1. Build the native library with the `android` feature to include the portable Rust client without the desktop host. The default workspace build leaves the Android dependencies disabled. For an arm64 build on macOS, run the following from the repository root with the Android Native Development Kit (NDK) installed.
 
    ```sh
    rustup target add aarch64-linux-android --toolchain 1.100.1
@@ -17,8 +17,16 @@
    ```
 
 2. Include [java](java/) as an app source directory and package `target/aarch64-linux-android/release/libportchime_android.so` under `lib/arm64-v8a/` so that Android can load the library. Declare `INTERNET` for sockets and `ACCESS_NETWORK_STATE` for the active network settings.
-3. Call `com.portchime.client.NativeBridge.initialize(applicationContext)` in `Application.onCreate()` before starting any network workers. The library retains the application for the life of the process because workers can outlive an activity. Note that `netdev` remembers a missing context, so initializing it after the first network operation can leave the process without interface information.
+3. Call `com.portchime.client.NativePortchime.initialize(applicationContext)` in `Application.onCreate()` before starting any network workers. This initializes the native library and registers a default network callback so that iroh can check its path when Android switches networks. The library retains the application for the life of the process because workers can outlive an activity. Note that `netdev` remembers a missing context, so initializing it after the first network operation can leave the process without interface information.
+
+4. Return the `NativePortchime` singleton from the app's client factory so that the screens and foreground service share one identity and one active session. Call `start` with the 32-byte identity and a synchronous `PeerStore`. The app can clear its copy of the identity when the call returns. Note that `PeerStore.save` must commit before returning because the phone immediately reports the result to the Mac.
+
+## Forwarding
+
+- Use a numeric Mac IP address for pairing because the invitation includes its own port. Use the session address (IP and port) or an explicit HTTPS relay URL for service lists and forwards.
+- A service refresh on the same route shares the open session because a relay sends traffic only to the newest endpoint for a device key. Stop the forward before switching hosts or routes.
+- Wait for `stop()` to return before starting another forward so that the listener and its workers have finished. Note that cancelling a pairing after approval has reached the Mac cannot undo a save on the Mac.
 
 ## Emulator Check
 
-Run [smoke/run.sh](smoke/run.sh) with an arm64 emulator running on `emulator-5554`, Android SDK Platform 35, Build Tools 35.0.0, and a JDK. The script builds Portchime with the `network` feature so that the test exercises the Rust transport and forwarding code without the desktop host. It installs a disposable test app, verifies the context from a second thread, and forwards a request and response over loopback. It repeats the check after a second initialization and removes the test app on exit. The probe builds as a separate library so that running the check leaves the app library unchanged.
+Run [smoke/run.sh](smoke/run.sh) with an arm64 emulator running on `emulator-5554`, Android SDK Platform 35, Build Tools 35.0.0, and a JDK. The script builds Portchime with the `client` feature so that the test exercises the Rust transport and forwarding code without the desktop host. It installs a disposable test app, verifies the context from a second thread, and forwards a request and response over loopback. It repeats the check after a second initialization and removes the test app on exit. The probe builds as a separate library so that running the check leaves the app library unchanged.

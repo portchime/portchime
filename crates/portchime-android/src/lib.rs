@@ -1,6 +1,8 @@
 //! Process-wide Android context for Portchime's network workers.
 #![cfg(all(target_os = "android", feature = "android"))]
 
+mod client;
+
 use std::sync::OnceLock;
 
 use jni::JNIEnv;
