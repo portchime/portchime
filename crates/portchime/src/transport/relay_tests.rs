@@ -80,3 +80,114 @@ impl Host {
         self.listener.close().await;
     }
 }
+
+/// A paired host and a reconnecting client without profiles or a key store.
+#[cfg(feature = "desktop")]
+pub mod desktop {
+    use super::Relay;
+    use crate::client::{self, Event, Session};
+    use crate::forward::{self, Open, StopLimits};
+    use crate::policy::Policy;
+    use crate::state::{Profile, State};
+    use crate::transport::Sessions;
+    use iroh::{EndpointId, SecretKey};
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+    use tokio::task::{JoinHandle, spawn_blocking};
+
+    pub struct Host {
+        policy: Arc<Policy>,
+        stop: oneshot::Sender<()>,
+        task: JoinHandle<()>,
+    }
+
+    impl Host {
+        /// The first start in this directory grants the client every service.
+        /// Later ones keep the stored grants, like a host restart.
+        pub async fn start(
+            relay: &Relay,
+            directory: &Path,
+            key: SecretKey,
+            client: EndpointId,
+            bind: SocketAddr,
+            services: &str,
+        ) -> Self {
+            assert!(bind.ip().is_loopback());
+            let database = directory.join("db");
+            let first = std::fs::File::create_new(&database).is_ok();
+            let mut state = State::open(&database).unwrap();
+            let catalog = crate::parse_services(services).unwrap();
+            if first {
+                let profile = Profile {
+                    id: "a".repeat(32),
+                    public_key: *key.public().as_bytes(),
+                };
+                let config = directory.join("services.yaml");
+                state.initialize(directory, &config, &profile).unwrap();
+            }
+            state.activate(&catalog).unwrap();
+            if first {
+                state.save_peer(client.as_bytes(), "phone").unwrap();
+            }
+            let policy = Arc::new(Policy::new(state));
+            for name in catalog.keys().filter(|_| first) {
+                let (token, ..) = policy.preview("phone", name).unwrap();
+                policy.allow("phone", name, token).unwrap();
+            }
+            let roots = relay.roots.clone();
+            let listener = Sessions::bind_with_roots(key, bind, Some(relay.url.clone()), roots)
+                .await
+                .unwrap();
+            let status = listener.relay_status().unwrap();
+            while !status.connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let (stop, stopped) = oneshot::channel();
+            let limits = StopLimits::PRODUCTION;
+            let task = forward::desktop::run(listener, policy.clone(), stopped, limits);
+            let task = tokio::spawn(task);
+            Self { policy, stop, task }
+        }
+
+        pub async fn revoke(&self, service: &'static str) {
+            let policy = self.policy.clone();
+            let revoked = spawn_blocking(move || policy.revoke("phone", service));
+            assert_eq!(revoked.await.unwrap(), Ok(true));
+        }
+
+        pub fn status(&self) -> String {
+            self.policy.status().unwrap()
+        }
+
+        pub async fn stop(self) {
+            self.stop.send(()).unwrap();
+            self.task.await.unwrap();
+        }
+    }
+
+    /// Runs the production reconnect loop with no direct path to the host.
+    pub async fn open(
+        relay: &Relay,
+        key: SecretKey,
+        host: EndpointId,
+        services: &[(String, SocketAddr)],
+        stop: impl Future,
+        report: impl Fn(Event),
+    ) -> Result<(), &'static str> {
+        let dial = || async {
+            let endpoint = relay.client(key.clone(), host, None).await;
+            let endpoint = endpoint.map_err(|_| "relay unavailable")?;
+            let connection = endpoint.connect(endpoint.address()).await;
+            Ok(Session {
+                connection: connection.map_err(|_| "host unavailable")?,
+                endpoint,
+                host,
+            })
+        };
+        let session = dial().await?;
+        let ports: Vec<(Open, _)> = session.begin(services).await?;
+        client::keep(session, ports, dial, stop, report).await
+    }
+}

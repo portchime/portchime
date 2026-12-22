@@ -35,6 +35,9 @@ pub(super) enum Command {
         /// Fixed numeric loopback TCP address
         #[arg(long, value_parser = address)]
         listen: SocketAddr,
+        /// Another service to forward over the same session (repeatable)
+        #[arg(long, value_name = "SERVICE=ADDRESS", value_parser = also)]
+        also: Vec<(String, SocketAddr)>,
     },
     /// Let a paired device open a service at its current destination
     Grant { device: String, service: String },
@@ -62,6 +65,13 @@ pub(super) fn address(text: &str) -> Result<SocketAddr> {
         return Ok(addr);
     }
     Err("use a numeric address and a nonzero port")
+}
+
+fn also(text: &str) -> Result<(String, SocketAddr)> {
+    let (service, listen) = text
+        .split_once('=')
+        .ok_or("use SERVICE=ADDRESS, such as web=127.0.0.1:8080")?;
+    Ok((service.to_owned(), address(listen)?))
 }
 
 async fn grant(dir: &Path, label: &str, name: &str) -> Result<()> {
@@ -111,16 +121,10 @@ pub(super) fn run(command: Command, dir: &Path) -> Result<()> {
                     session,
                     service,
                     listen,
+                    mut also,
                 } => {
-                    client::open(
-                        dir,
-                        &session.host,
-                        session.bind,
-                        session.route,
-                        &service,
-                        listen,
-                    )
-                    .await?;
+                    also.insert(0, (service, listen));
+                    client::open(dir, &session.host, session.bind, session.route, &also).await?;
                 }
                 Command::Grant { device, service } => grant(dir, &device, &service).await?,
                 Command::Revoke { device, service } => {
@@ -140,4 +144,18 @@ pub(super) fn run(command: Command, dir: &Path) -> Result<()> {
             }
             Ok(())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn also_takes_a_service_and_its_own_address() {
+        let listen = "127.0.0.1:8080".parse().unwrap();
+        assert_eq!(also("web=127.0.0.1:8080"), Ok(("web".into(), listen)));
+        for text in ["web", "127.0.0.1:8080", "web=8080", "web=127.0.0.1:0"] {
+            assert!(also(text).is_err());
+        }
+    }
 }
