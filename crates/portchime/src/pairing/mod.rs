@@ -125,6 +125,7 @@ pub async fn join_with_identity(
 pub enum Failure {
     InvalidInput,
     Expired,
+    Unavailable,
     Storage,
     PairingFailed,
 }
@@ -132,8 +133,9 @@ pub enum Failure {
 #[cfg(feature = "client")]
 pub fn failure(error: &str) -> Failure {
     match error {
-        INVALID => Failure::InvalidInput,
-        CLIENT_STORAGE | PEER_CONFLICT => Failure::Storage,
+        INVALID | PEER_CONFLICT => Failure::InvalidInput,
+        UNREACHABLE => Failure::Unavailable,
+        CLIENT_STORAGE => Failure::Storage,
         EXPIRED | CLIENT_EXPIRED => Failure::Expired,
         _ if error == Reason::Expired.message() => Failure::Expired,
         _ => Failure::PairingFailed,

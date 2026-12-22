@@ -5,13 +5,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use iroh::{EndpointId, SecretKey};
-use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jstring};
 use jni::{JNIEnv, JavaVM};
 use portchime::client::{Event, Failure, Portable, Reach};
 use portchime::pairing::{self, Confirmation};
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -21,16 +21,39 @@ const INVALID: &str = "InvalidInput";
 const BUSY: &str = "Busy";
 const CANCELLED: &str = "Unavailable";
 
+struct Pending {
+    vote: oneshot::Sender<bool>,
+    task: JoinHandle<Result<()>>,
+}
+
+impl Pending {
+    fn monitor(mut comparison: Confirmation) -> Result<Self> {
+        let (vote, decision) = oneshot::channel();
+        let task = runtime()?.spawn(async move {
+            tokio::select! {
+                biased;
+                reason = comparison.interrupted() => Err(pairing_failure(reason)),
+                decision = decision => match decision {
+                    Ok(matches) => comparison.confirm_until(matches, cancelled()).await.map_err(pairing_failure),
+                    Err(_) => comparison.cancel().await.map_err(pairing_failure),
+                }
+            }
+        });
+        Ok(Self { vote, task })
+    }
+}
+
 struct Active {
     pin: EndpointId,
     route: Reach,
     client: Arc<Portable>,
+    stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
 struct Client {
     key: Option<SecretKey>,
-    pending: Option<Confirmation>,
+    pending: Option<Pending>,
     active: Option<Active>,
 }
 
@@ -40,7 +63,7 @@ static CLIENT: Mutex<Client> = Mutex::new(Client {
     active: None,
 });
 static STOP: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
-static NETWORK: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+static NETWORK: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 static RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
     Builder::new_multi_thread()
         .worker_threads(2)
@@ -55,8 +78,17 @@ fn runtime() -> Result<&'static Runtime> {
     RUNTIME.as_ref().map_err(|_| INTERNAL)
 }
 
-fn client() -> Result<std::sync::MutexGuard<'static, Client>> {
-    let mut client = CLIENT.try_lock().map_err(|_| BUSY)?;
+fn client() -> std::sync::MutexGuard<'static, Client> {
+    // Commands are serialized in Kotlin. The interrupt and network callbacks
+    // never acquire this lock, including during cleanup after a failed call.
+    let mut client = CLIENT.lock().unwrap_or_else(|error| error.into_inner());
+    if client
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.task.is_finished())
+    {
+        client.pending = None;
+    }
     if client
         .active
         .as_ref()
@@ -64,7 +96,7 @@ fn client() -> Result<std::sync::MutexGuard<'static, Client>> {
     {
         client.active = None;
     }
-    Ok(client)
+    client
 }
 
 async fn cancelled() {
@@ -80,7 +112,8 @@ async fn with_network<F: Future>(session: &Portable, work: F) -> F::Output {
         result = work => result,
         () = async {
             while changes.changed().await.is_ok() {
-                session.network_change().await;
+                let available = *changes.borrow_and_update();
+                session.network_change(available).await;
             }
         } => unreachable!("the process owns the sender"),
     }
@@ -102,6 +135,7 @@ fn pairing_failure(error: &str) -> &'static str {
         pairing::Failure::Expired => "Expired",
         pairing::Failure::InvalidInput => INVALID,
         pairing::Failure::PairingFailed => "PairingFailed",
+        pairing::Failure::Unavailable => "Unavailable",
         pairing::Failure::Storage => "Storage",
     }
 }
@@ -172,7 +206,7 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeStart(
 ) {
     call(env, |env| {
         runtime()?;
-        let mut client = client()?;
+        let mut client = client();
         if client.active.is_some() || client.pending.is_some() {
             return Err(BUSY);
         }
@@ -198,7 +232,7 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativePair(
     peers: JObject<'_>,
 ) -> jstring {
     call(env, |env| {
-        let mut client = client()?;
+        let mut client = client();
         if client.pending.is_some() || client.active.is_some() {
             return Err(BUSY);
         }
@@ -224,7 +258,7 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativePair(
             }
         })?;
         let code = string(env, confirmation.code())?;
-        client.pending = Some(confirmation);
+        client.pending = Some(Pending::monitor(confirmation)?);
         Ok(code)
     })
 }
@@ -236,13 +270,16 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeConfirm(
     matches: jboolean,
 ) {
     call(env, |_| {
-        let pending = client()?.pending.take().ok_or("PairingFailed")?;
-        let result = runtime()?.block_on(pending.confirm_until(matches != 0, cancelled()));
-        if matches == 0 {
-            Ok(())
-        } else {
-            result.map_err(pairing_failure)
-        }
+        // Preserve the remote reason for the comparison still on screen.
+        let pending = CLIENT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .take()
+            .ok_or("PairingFailed")?;
+        let _ = pending.vote.send(matches != 0);
+        let result = runtime()?.block_on(pending.task).map_err(|_| INTERNAL)?;
+        if matches == 0 { Ok(()) } else { result }
     })
 }
 
@@ -276,7 +313,7 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeServices(
 ) -> jstring {
     call(env, |env| {
         let (pin, route) = destination(env, pin, address, relay)?;
-        let client = client()?;
+        let client = client();
         if client.pending.is_some() {
             return Err(BUSY);
         }
@@ -288,10 +325,18 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeServices(
             ),
         };
         let names = runtime()?.block_on(async {
+            let list = async {
+                if client.active.is_some() {
+                    // The forward already handles changes on this endpoint.
+                    session.services().await
+                } else {
+                    with_network(&session, session.services()).await
+                }
+            };
             tokio::select! {
                 biased;
                 _ = cancelled() => Err(CANCELLED),
-                names = with_network(&session, session.services()) => names.map_err(failure),
+                names = list => names.map_err(failure),
             }
         })?;
         // The v1 service name grammar excludes newlines and empty names.
@@ -310,7 +355,7 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeOpen(
     port: jint,
 ) {
     call(env, |env| {
-        let mut client = client()?;
+        let mut client = client();
         if client.active.is_some() || client.pending.is_some() {
             return Err(BUSY);
         }
@@ -321,21 +366,25 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeOpen(
             Portable::new(client.key.clone().ok_or(INTERNAL)?, pin, route.clone())
                 .map_err(failure)?,
         );
-        let notify = Callback::new(env, this)?;
+        let notify = Arc::new(Callback::new(env, this)?);
+        let report = notify.clone();
+        let (stop, stopped) = oneshot::channel();
         let (ready, started) = oneshot::channel();
         let worker = session.clone();
         let runtime = runtime()?;
-        let task = runtime.spawn(async move {
+        let forward = runtime.spawn(async move {
             let ready = Mutex::new(Some(ready));
-            let work = worker.open(name, port, cancelled(), |event| {
+            let failed = Notify::new();
+            let work = worker.open(name, port, stopped, |event| {
                 let status = match event {
                     Event::Connected { relayed: true } => "Relayed",
                     Event::Connected { relayed: false } => "Direct",
                     Event::Connecting | Event::Offline => "Connecting",
                     _ => return,
                 };
-                if !notify.invoke("report", status) {
-                    STOP.send_replace(true);
+                if !report.invoke("report", status) {
+                    failed.notify_one();
+                    return;
                 }
                 if matches!(event, Event::Connected { .. })
                     && let Some(tx) = ready.lock().unwrap().take()
@@ -343,24 +392,42 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeOpen(
                     let _ = tx.send(Ok(()));
                 }
             });
-            let error = with_network(&worker, work).await.err().map(failure);
+            let error = tokio::select! {
+                biased;
+                () = failed.notified() => Some(INTERNAL),
+                result = with_network(&worker, work) => result.err().map(failure),
+            };
             if let Some(tx) = ready.into_inner().unwrap() {
                 let _ = tx.send(Err(error.unwrap_or(CANCELLED)));
             } else if let Some(error) = error {
-                notify.invoke("report", error);
+                report.invoke("report", error);
             }
         });
-        match runtime.block_on(started).unwrap_or(Err(INTERNAL)) {
+        let task = runtime.spawn(async move {
+            if forward.await.is_err() {
+                notify.invoke("report", INTERNAL);
+            }
+        });
+        let outcome = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancelled() => Err(CANCELLED),
+                result = started => result.unwrap_or(Err(INTERNAL)),
+            }
+        });
+        match outcome {
             Ok(()) => {
                 client.active = Some(Active {
                     pin,
                     route,
                     client: session,
+                    stop,
                     task,
                 });
                 Ok(())
             }
             Err(error) => {
+                drop(stop);
                 let _ = runtime.block_on(task);
                 Err(error)
             }
@@ -369,11 +436,12 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeOpen(
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_com_portchime_client_NativePortchime_nativeNetworkChange(
+extern "system" fn Java_com_portchime_client_NativeBridge_nativeNetworkChange(
     _: JNIEnv<'_>,
-    _: JObject<'_>,
+    _: JClass<'_>,
+    available: jboolean,
 ) {
-    NETWORK.send_replace(());
+    NETWORK.send_replace(available != 0);
 }
 
 #[unsafe(no_mangle)]
@@ -388,16 +456,22 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeInterrupt(
 extern "system" fn Java_com_portchime_client_NativePortchime_nativeFinishStop(
     env: JNIEnv<'_>,
     _: JObject<'_>,
+    release: jboolean,
 ) {
     call(env, |_| {
-        let mut client = client()?;
-        if let Some(comparison) = client.pending.take() {
-            let _ = runtime()?.block_on(comparison.cancel());
+        STOP.send_replace(false);
+        if release == 0 {
+            return Ok(());
+        }
+        let mut client = client();
+        if let Some(pending) = client.pending.take() {
+            drop(pending.vote);
+            let _ = runtime()?.block_on(pending.task);
         }
         if let Some(active) = client.active.take() {
+            drop(active.stop);
             let _ = runtime()?.block_on(active.task);
         }
-        STOP.send_replace(false);
         Ok(())
     })
 }

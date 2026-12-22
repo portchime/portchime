@@ -1,10 +1,11 @@
 package com.portchime.client
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.Network
 import androidx.annotation.Keep
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,10 +18,23 @@ internal class NativeFailure(message: String) : Exception(message)
 
 @Keep
 private class PairStore(private val peers: PeerStore, private val label: String) {
-    fun accepts(key: String): Boolean = try {
-        peers.load().none { (it.label == label) != (it.publicKey == key) }
-    } catch (_: Exception) {
-        false
+    var rejection: PortchimeException? = null
+        private set
+
+    fun accepts(key: String): Boolean {
+        rejection = try {
+            val saved = peers.load()
+            when {
+                saved.any { it.label == label && it.publicKey != key } ->
+                    PortchimeException(Failure.InvalidInput, "That name belongs to a different Mac. Choose another name.")
+                saved.any { it.publicKey == key && it.label != label } ->
+                    PortchimeException(Failure.InvalidInput, "This Mac is already paired. Use its saved name.")
+                else -> null
+            }
+        } catch (_: Exception) {
+            PortchimeException(Failure.Storage)
+        }
+        return rejection == null
     }
 
     fun save(key: String): Boolean = try {
@@ -39,30 +53,34 @@ object NativePortchime : Portchime {
     private val status = MutableStateFlow<ConnectionState>(ConnectionState.Offline)
     override val state = status.asStateFlow()
     private var store: PeerStore? = null
-    private var initialized = false
 
-    @Synchronized
-    fun initialize(context: Context) {
-        if (initialized) return
-        val application = context.applicationContext
-        NativeBridge.initialize(application)
-        val manager = application.getSystemService(ConnectivityManager::class.java)
-        manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = nativeNetworkChange()
-            override fun onLost(network: Network) = nativeNetworkChange()
-        })
-        initialized = true
-    }
+    fun initialize(context: Context) = NativeBridge.initialize(context)
 
-    private suspend fun <T> execute(action: () -> T): T = withContext(Dispatchers.IO) {
-        if (!command.tryLock()) throw PortchimeException(Failure.Busy)
+    private suspend fun <T> execute(retainsResource: Boolean = false, action: () -> T): T = command.withLock {
+        if (stopping.isLocked) throw PortchimeException(Failure.Busy)
+        var completed = false
         try {
-            if (stopping.isLocked) throw PortchimeException(Failure.Busy)
-            action()
+            supervisorScope {
+                val call = async(Dispatchers.IO) { action().also { completed = true } }
+                try {
+                    call.await()
+                } catch (cancelled: CancellationException) {
+                    // Signal before the scope joins its blocking JNI child.
+                    nativeInterrupt()
+                    throw cancelled
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                // Cancellation can win the race to deliver a successful result.
+                // A cancelled refresh must leave an existing forward alone.
+                val release = retainsResource && completed
+                nativeFinishStop(release)
+                if (release) status.value = ConnectionState.Offline
+            }
+            throw cancelled
         } catch (error: NativeFailure) {
             throw PortchimeException(Failure.valueOf(error.message!!))
-        } finally {
-            command.unlock()
         }
     }
 
@@ -89,8 +107,13 @@ object NativePortchime : Portchime {
         status.value = ConnectionState.Offline
     }
 
-    override suspend fun pair(invitation: String, label: String, hostIp: String) = execute {
-        nativePair(invitation, label, hostIp, PairStore(peers(), label))
+    override suspend fun pair(invitation: String, label: String, hostIp: String) = execute(retainsResource = true) {
+        val binding = PairStore(peers(), label)
+        try {
+            nativePair(invitation, label, hostIp, binding)
+        } catch (error: NativeFailure) {
+            throw binding.rejection ?: error
+        }
     }
 
     override suspend fun confirm(matches: Boolean) = execute { nativeConfirm(matches) }
@@ -100,7 +123,7 @@ object NativePortchime : Portchime {
             .lineSequence().filter { it.isNotEmpty() }.map(::Service).toList()
     }
 
-    override suspend fun open(host: String, route: Route, service: String, port: Int) = execute {
+    override suspend fun open(host: String, route: Route, service: String, port: Int) = execute(retainsResource = true) {
         if (status.value != ConnectionState.Offline && status.value !is ConnectionState.Failed) {
             throw PortchimeException(Failure.Busy)
         }
@@ -132,7 +155,7 @@ object NativePortchime : Portchime {
             // An in-flight command holds the mutex until its native call returns.
             nativeInterrupt()
             command.withLock {
-                nativeFinishStop()
+                nativeFinishStop(true)
                 status.value = ConnectionState.Offline
             }
         }
@@ -144,6 +167,5 @@ object NativePortchime : Portchime {
     private external fun nativeServices(pin: String, address: String, relay: Boolean): String
     private external fun nativeOpen(pin: String, address: String, relay: Boolean, service: String, port: Int)
     private external fun nativeInterrupt()
-    private external fun nativeFinishStop()
-    private external fun nativeNetworkChange()
+    private external fun nativeFinishStop(release: Boolean)
 }

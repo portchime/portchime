@@ -62,6 +62,9 @@ impl Portable {
     }
 
     async fn dial(&self) -> Result<Session> {
+        // Even a timed-out close must release the old relay registration
+        // before another endpoint tries to register the same device key.
+        self.live.lock().unwrap().take();
         let session = self.dialer.reconnect().await?;
         *self.live.lock().unwrap() = Some((
             session.connection.clone(),
@@ -115,18 +118,29 @@ impl Portable {
             _ = &mut stop => return Ok(()),
             result = start => result?,
         };
-        keep(session, ports, || self.dial(), stop, report)
-            .await
-            .map_err(Into::into)
+        keep(
+            session,
+            ports,
+            || self.dial(),
+            stop,
+            |event| {
+                if event == Event::Connecting {
+                    self.live.lock().unwrap().take();
+                }
+                report(event);
+            },
+        )
+        .await
+        .map_err(Into::into)
     }
 
     /// Android must signal network changes explicitly. Even when the addresses
     /// look unchanged, a stale path must not wait for the full QUIC timeout.
-    pub async fn network_change(&self) {
+    pub async fn network_change(&self, available: bool) {
         let live = self.live.lock().unwrap().clone();
         if let Some((connection, network)) = live {
             network.notify().await;
-            if !answers(&connection).await {
+            if available && !responds(&connection).await {
                 connection.close(0u32.into(), b"");
             }
         }
@@ -199,7 +213,7 @@ mod tests {
                     assert!(TcpListener::bind((local.0, port)).await.is_err());
                     let (names, ()) = tokio::join!(client.services(), list(&connection, &entries));
                     assert_eq!(names.unwrap(), ["web"]);
-                    tokio::join!(client.network_change(), list(&connection, &entries));
+                    tokio::join!(client.network_change(true), list(&connection, &entries));
                     stop.send(()).unwrap();
                 });
                 result.unwrap();
