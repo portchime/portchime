@@ -2651,6 +2651,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "portchime-android"
+version = "0.0.0"
+dependencies = [
+ "iroh",
+ "jni 0.21.1",
+ "ndk-context",
+ "portchime",
+ "tokio",
+]
+
+[[package]]
 name = "portchime-forward-lab"
 version = "0.0.0"
 dependencies = [
