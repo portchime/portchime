@@ -24,11 +24,13 @@ pub(crate) async fn run(
                     Err(crate::transport::Error::Closed) => break,
                     Err(_) => continue,
                 };
-                let Some(session) = policy.admit(&connection) else {
-                    connection.close(1u32.into(), b"denied");
-                    continue;
+                let session = match policy.admit(&connection) {
+                    Ok(session) => Arc::new(session),
+                    Err(refusal) => {
+                        refusal.close(&connection);
+                        continue;
+                    }
                 };
-                let session = Arc::new(session);
                 connections.spawn(serve_connection_with_limits(
                     connection,
                     move |stream| handle(stream, session.clone()),

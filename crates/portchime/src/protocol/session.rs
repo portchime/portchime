@@ -97,11 +97,16 @@ impl Status {
 }
 
 #[cfg(feature = "desktop")]
-pub(crate) use desktop::{ListReply, Request, list, page};
+pub(crate) use desktop::{FULL, ListReply, Request, UNPAIRED, list, page};
 
 #[cfg(feature = "desktop")]
 mod desktop {
     use super::*;
+
+    // Codes for closing a session. A client stops for good after UNPAIRED and
+    // tries again after any other. The forward's session budget uses 2.
+    pub(crate) const UNPAIRED: u32 = 3;
+    pub(crate) const FULL: u32 = 4;
 
     pub(crate) enum Request {
         List(Option<[u8; 16]>),

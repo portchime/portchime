@@ -10,13 +10,17 @@ use iroh::endpoint::Connection;
 use tokio::sync::oneshot;
 
 use crate::forward::Open;
-use crate::protocol::session::{Status, page};
+use crate::protocol::session::{FULL, Status, UNPAIRED, page};
 use crate::state::{Catalog, PEER_CONFLICT, Preview, Result, STALE, State};
 
 pub(crate) const STOPPED: &str = "profile stopped. Check storage, restart without --session, verify status, and repeat the change before serving";
 const TEARDOWN: Duration = Duration::from_millis(1500);
 const HOST_LIMIT: usize = 128;
 const PEER_LIMIT: usize = 32;
+// Sessions beyond these serve only control requests. Each CLI invocation opens
+// a separate connection, so a device with four forwards can still use List.
+const HOST_SESSIONS: usize = 64;
+const PEER_SESSIONS: usize = 4;
 type Key = [u8; 32];
 
 pub(crate) struct Policy {
@@ -69,8 +73,18 @@ impl Owner {
             work.cancel();
         }
         for (_, connection) in self.sessions.drain() {
-            connection.close(1u32.into(), b"stopped");
+            Refusal::Stopped.close(&connection);
         }
+    }
+
+    /// Whether a session is among the oldest that can forward. Ask at each
+    /// Open rather than at admission. A device that reconnects after a network
+    /// change is admitted beside the sessions it lost, which stay registered
+    /// until they time out, and it must not remain limited after they end.
+    fn can_forward(&self, id: u64, peer: &Key) -> bool {
+        let older = self.sessions.iter().filter(|(other, _)| **other < id);
+        let same = |(_, c): &(&u64, &Connection)| c.remote_id().as_bytes() == peer;
+        older.clone().count() < HOST_SESSIONS && older.filter(same).count() < PEER_SESSIONS
     }
 
     fn invalidate(&mut self) -> Result<()> {
@@ -141,7 +155,7 @@ impl Policy {
             };
             owner.sessions.retain(|_, connection| {
                 if connection.remote_id().as_bytes() == &peer {
-                    connection.close(1u32.into(), b"unpaired");
+                    Refusal::Unpaired.close(connection);
                     return false;
                 }
                 true
@@ -229,31 +243,56 @@ impl Policy {
         Ok(report)
     }
 
-    pub fn admit(self: &Arc<Self>, connection: &Connection) -> Option<Session> {
-        let mut owner = self.lock().ok()?;
+    pub fn admit(
+        self: &Arc<Self>,
+        connection: &Connection,
+    ) -> std::result::Result<Session, Refusal> {
+        let mut owner = self.lock().map_err(|_| Refusal::Stopped)?;
         let peer = connection.remote_id();
-        // Each CLI invocation opens a separate connection. Keep room for
-        // a List even when four forwards are already using this peer's slots.
+        match owner.state.paired(peer.as_bytes()) {
+            Ok(true) => {}
+            Ok(false) => return Err(Refusal::Unpaired),
+            // Unreadable storage does not mean that the device was removed.
+            Err(_) => return Err(Refusal::Stopped),
+        }
         let count = owner
             .sessions
             .values()
             .filter(|c| c.remote_id() == peer)
             .count();
-        if !owner.state.paired(peer.as_bytes()).ok()? || owner.sessions.len() >= 72 || count >= 5 {
-            return None;
+        if owner.sessions.len() >= HOST_SESSIONS + 8 || count > PEER_SESSIONS {
+            return Err(Refusal::Full);
         }
-        let control_only = count >= 4 || owner.sessions.len() >= 64;
         // A detached worker can outlive the transport after unpair. Its
         // registration must not remove a later connection at the same address.
         let id = owner.next;
         owner.next += 1;
         owner.sessions.insert(id, connection.clone());
-        Some(Session {
+        Ok(Session {
             policy: self.clone(),
             id,
             peer: *peer.as_bytes(),
-            control_only,
         })
+    }
+}
+
+/// Why the host ended or refused a session. A reconnecting device gives up
+/// only after `Unpaired`, so nothing temporary may use that code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Unpaired,
+    Full,
+    Stopped,
+}
+
+impl Refusal {
+    pub fn close(self, connection: &Connection) {
+        let (code, reason) = match self {
+            Self::Unpaired => (UNPAIRED, &b"unpaired"[..]),
+            Self::Full => (FULL, &b"full"[..]),
+            Self::Stopped => (1, &b"stopped"[..]),
+        };
+        connection.close(code.into(), reason);
     }
 }
 
@@ -261,7 +300,6 @@ pub(crate) struct Session {
     policy: Arc<Policy>,
     id: u64,
     peer: Key,
-    control_only: bool,
 }
 
 impl Drop for Session {
@@ -297,8 +335,8 @@ impl Session {
 
     /// Authorize an Open, then claim the connection's stop-notification entry
     /// and the forwarding slot under one policy lock. The first refusal that
-    /// applies wins: Denied, Busy on a control-only session, then Retired or
-    /// Busy from `reserve`, and Busy when no slot is free. A retired connection
+    /// applies wins: Denied, Busy on a session that cannot forward, then Retired
+    /// or Busy from `reserve`, and Busy when no slot is free. A retired connection
     /// must refuse as retired even when every slot is taken, because waiting
     /// for a slot there cannot help.
     pub fn open_checked<P>(
@@ -313,7 +351,7 @@ impl Session {
             .ok()
             .flatten()
             .ok_or(OpenError::Status(Status::Denied))?;
-        if self.control_only {
+        if !owner.can_forward(self.id, &self.peer) {
             return Err(OpenError::Status(Status::Busy));
         }
         let permit = reserve()?;
