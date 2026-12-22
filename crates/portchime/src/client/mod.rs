@@ -282,11 +282,17 @@ pub async fn open(
     label: &str,
     bind: IpAddr,
     route: SocketAddr,
-    selector: Open,
+    name: &str,
     listen: SocketAddr,
 ) -> Result<()> {
     let session = Session::connect(directory, label, bind, route).await?;
-    let result = session.serve(selector, listen).await;
+    // The name selects a grant once. A replacement grant never revives this forward.
+    let result = async {
+        let entries = catalog(&session.connection).await?;
+        let found = entries.into_iter().find(|(_, n)| n == name);
+        session.serve(found.ok_or(DENIED)?.0, listen).await
+    }
+    .await;
     session.endpoint.close().await;
     result
 }

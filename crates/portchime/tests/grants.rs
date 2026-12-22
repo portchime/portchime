@@ -44,56 +44,24 @@ fn a_redirected_confirmation_cannot_authorize_a_grant_or_disclose_an_identity() 
 }
 
 #[test]
-fn opens_require_both_ids_and_an_explicit_route_without_a_destination() {
+fn opens_require_an_explicit_route_and_never_accept_a_destination() {
     let dir = tempfile::tempdir().unwrap();
-    let id = "0".repeat(32);
+    let open = [
+        "open",
+        "laptop",
+        "code",
+        "--route",
+        "127.0.0.1:1",
+        "--listen",
+    ];
     for args in [
         &["list", "laptop"][..],
         &["host", "run", "--session=private-marker"],
-        &[
-            "open",
-            "laptop",
-            &id,
-            "--route",
-            "127.0.0.1:1",
-            "--listen",
-            "127.0.0.1:2",
-        ],
-        &[
-            "open",
-            "laptop",
-            &id,
-            &id,
-            "--route",
-            "127.0.0.1:1",
-            "--listen",
-            "[::1%0]:2",
-        ],
-        &[
-            "open",
-            "laptop",
-            &id,
-            &id,
-            "--route",
-            "127.0.0.1:1",
-            "--listen",
-            "127.0.0.1:2",
-            "--target",
-            "private-marker",
-        ],
-        &[
-            "open",
-            "laptop",
-            "private-marker",
-            &id,
-            "--route",
-            "127.0.0.1:1",
-            "--listen",
-            "127.0.0.1:2",
-        ],
+        &["open", "laptop", "code", "--listen", "127.0.0.1:2"],
+        &[&open[..], &["[::1%0]:2"]].concat(),
+        &[&open[..], &["127.0.0.1:2", "--target", "private-marker"]].concat(),
     ] {
-        let message = rejected(dir.path(), args);
-        assert!(message.contains("invalid"));
+        assert!(rejected(dir.path(), args).contains("invalid"));
     }
 }
 

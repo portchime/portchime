@@ -341,7 +341,7 @@ impl Host {
                     return Ok(());
                 }
                 #[cfg(feature = "desktop")]
-                op @ desktop::PREVIEW..=desktop::REPORT => host.manage(op, stream)?,
+                op @ desktop::PREVIEW..=desktop::ALLOW => host.manage(op, stream)?,
                 #[cfg(feature = "network")]
                 op => host.pairing.handle(op, stream),
                 #[cfg(not(feature = "network"))]

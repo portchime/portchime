@@ -134,6 +134,17 @@ impl Policy {
         })
     }
 
+    /// The owner approved this exact preview. Pairing already verified the device.
+    pub fn allow(&self, label: &str, name: &str, token: [u8; 16]) -> Result<Open> {
+        self.change(|owner| {
+            let (issued, preview) = owner.pending.take().ok_or(STALE)?;
+            if token != issued {
+                return Err(STALE);
+            }
+            owner.state.grant(label, name, preview)
+        })
+    }
+
     pub fn revoke(&self, label: &str, name: &str) -> Result<bool> {
         self.change(|owner| Ok(owner.state.revoke(label, name)?.is_some()))
     }

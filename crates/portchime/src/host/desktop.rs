@@ -16,6 +16,7 @@ const REVOKE: u8 = 8;
 const UNPAIR: u8 = 9;
 const APPLY: u8 = 10;
 pub(super) const REPORT: u8 = 11;
+pub(super) const ALLOW: u8 = 12;
 const LIMIT: usize = 16 * 1024 * 1024;
 const INTERRUPTED: &str = "local request interrupted. Check host status before retrying";
 const INVALID: &str = "invalid local device or service name";
@@ -333,10 +334,12 @@ impl Host {
                 } else {
                     let mut token = [0; 16];
                     let mut key = [0; 32];
-                    stream
-                        .read_exact(&mut token)
-                        .and_then(|()| stream.read_exact(&mut key))
-                        .map_err(|_| INTERRUPTED)?;
+                    stream.read_exact(&mut token).map_err(|_| INTERRUPTED)?;
+                    if op == ALLOW {
+                        policy.allow(&label, &name, token)?;
+                        return Ok(Vec::new());
+                    }
+                    stream.read_exact(&mut key).map_err(|_| INTERRUPTED)?;
                     policy.grant(&label, &name, token, key)?;
                     Ok(Vec::new())
                 }
@@ -401,6 +404,11 @@ pub fn grant(dir: &Path, label: &str, name: &str, token: [u8; 16], key: [u8; 32]
     let mut proof = token.to_vec();
     proof.extend(key);
     call(dir, GRANT, &[label, name], &proof).map(drop)
+}
+
+/// Approves the exact preview behind this single-use token.
+pub fn allow(dir: &Path, label: &str, name: &str, token: [u8; 16]) -> Result<()> {
+    call(dir, ALLOW, &[label, name], &token).map(drop)
 }
 
 pub fn revoke(dir: &Path, label: &str, name: &str) -> Result<bool> {

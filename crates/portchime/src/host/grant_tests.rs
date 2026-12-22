@@ -73,14 +73,9 @@ impl Desktop {
             &self.web
         };
         assert!(target == listener.local_addr().unwrap());
-        desktop::grant(
-            self.dir(),
-            "phone",
-            name,
-            token,
-            *self.lab.client.key.public().as_bytes(),
-        )
-        .unwrap();
+        desktop::allow(self.dir(), "phone", name, token).unwrap();
+        // The approval covered one preview and cannot be repeated.
+        assert!(desktop::allow(self.dir(), "phone", name, token).is_err());
         list(connection, None)
             .await
             .into_iter()

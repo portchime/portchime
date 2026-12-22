@@ -73,7 +73,7 @@ pub(super) fn run(command: PairCommand, directory: &Path) -> Result<()> {
         // Force black modules on a white background for dark terminal themes.
         return writeln!(
             tty,
-            "Private invitation. Expires in two minutes. Transfer only from this trusted display or over a private, authenticated channel.\n\x1b[30;107m{}\x1b[0m\n{}\nEnter the invitation in 'pair join' on the other device. Then run 'pair approve' here, or 'pair cancel' to stop.",
+            "Private invitation. Expires in ten minutes. Transfer only from this trusted display or over a private, authenticated channel.\n\x1b[30;107m{}\x1b[0m\n{}\nEnter the invitation in 'pair join' on the other device. Then run 'pair approve' here, or 'pair cancel' to stop.",
             image.as_str(),
             text.as_str()
         )

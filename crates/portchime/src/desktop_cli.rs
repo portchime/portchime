@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::pair_cli::{cancellation, prompt, terminal};
 use clap::{Args, Subcommand};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
-use portchime::{client, forward::Open, host::desktop};
+use portchime::{client, host::desktop};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -27,17 +27,16 @@ pub(super) enum Command {
     Identity,
     /// List authorized service names, service IDs, and grant IDs
     List(Route),
-    /// Forward a service using both IDs from list
+    /// Forward a service by its name from list
     Open {
         #[command(flatten)]
         session: Route,
-        service_id: String,
-        grant_id: String,
+        service: String,
         /// Fixed numeric loopback TCP address
         #[arg(long, value_parser = address)]
         listen: SocketAddr,
     },
-    /// Verify a client key and approve the current destination
+    /// Let a paired device open a service at its current destination
     Grant { device: String, service: String },
     /// Remove access and wait for the affected forwards to stop
     Revoke { device: String, service: String },
@@ -55,33 +54,21 @@ pub(super) fn address(text: &str) -> Result<SocketAddr> {
     Err("use a numeric address and a nonzero port")
 }
 
-fn decode<const N: usize>(text: &str) -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    if text.len() != N * 2 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("invalid hexadecimal value");
-    }
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte =
-            u8::from_str_radix(&text[2 * index..2 * index + 2], 16).map_err(|_| "invalid ID")?;
-    }
-    Ok(bytes)
-}
-
 async fn grant(dir: &Path, label: &str, name: &str) -> Result<()> {
     let mut tty = terminal()?;
     let (token, target, revision) = desktop::preview(dir, label, name)?;
     let cancelled = cancellation()?;
     fcntl(&tty, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| "terminal unavailable")?;
-    writeln!(tty, "Grant {label} access to {name} at {target} (revision {revision})? This replaces any existing grant. Read the full key from 'identity' on the intended client. Press Enter to cancel.").map_err(|_| "terminal unavailable")?;
-    let key = tokio::select! {
+    writeln!(tty, "Grant {label} access to {name} at {target} (revision {revision})? This replaces any existing grant.").map_err(|_| "terminal unavailable")?;
+    let answer = tokio::select! {
         biased;
         _ = cancelled => return Err("grant cancelled"),
-        input = prompt(&tty,"Enter the client key to grant access (input hidden) ") => input.map_err(|_| "grant cancelled")?,
+        input = prompt(&tty, "Type the device name to allow it, or press Enter to cancel (input hidden) ") => input.map_err(|_| "grant cancelled")?,
     };
-    if key.is_empty() {
+    if *answer != label {
         return Err("grant cancelled");
     }
-    desktop::grant(dir, label, name, token, decode(&key)?)?;
+    desktop::allow(dir, label, name, token)?;
     println!("Granted.");
     Ok(())
 }
@@ -112,20 +99,15 @@ pub(super) fn run(command: Command, dir: &Path) -> Result<()> {
                 }
                 Command::Open {
                     session,
-                    service_id,
-                    grant_id,
+                    service,
                     listen,
                 } => {
-                    let selector = Open {
-                        service: decode(&service_id)?,
-                        grant: decode(&grant_id)?,
-                    };
                     client::open(
                         dir,
                         &session.host,
                         session.bind,
                         session.route,
-                        selector,
+                        &service,
                         listen,
                     )
                     .await?;
