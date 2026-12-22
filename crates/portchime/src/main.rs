@@ -75,6 +75,10 @@ enum HostCommand {
         /// Accept direct sessions on this fixed UDP address (disabled if omitted)
         #[arg(long, value_parser = desktop_cli::address)]
         session: Option<std::net::SocketAddr>,
+        #[cfg(feature = "desktop")]
+        /// Also accept paired devices through this relay (e.g. https://relay.example)
+        #[arg(long, requires = "session")]
+        relay: Option<iroh::RelayUrl>,
         #[cfg(target_os = "macos")]
         /// Allow macOS to ask for access to the existing key in an unlocked Keychain
         #[arg(long)]
@@ -152,6 +156,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 HostCommand::Run {
                     #[cfg(feature = "desktop")]
                     session,
+                    #[cfg(feature = "desktop")]
+                    relay,
                     #[cfg(target_os = "macos")]
                     allow_keychain_prompt,
                 } => {
@@ -175,7 +181,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     #[cfg(feature = "desktop")]
                     let host = if let Some(address) = session {
                         let mut host = host;
-                        host.enable_sessions(address)?;
+                        match relay {
+                            Some(relay) => host.enable_sessions_via(address, relay)?,
+                            None => host.enable_sessions(address)?,
+                        }
                         let count = host.service_count();
                         let suffix = if count == 1 { "" } else { "s" };
                         println!(

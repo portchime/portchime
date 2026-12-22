@@ -881,3 +881,94 @@ mod profile {
         .unwrap();
     }
 }
+
+// The local port stays open while the host is away. The application's old
+// connection closes, and its next attempt works without a new command.
+#[tokio::test]
+async fn a_forward_survives_a_host_restart_and_ends_on_revoke() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut d = Desktop::new().await;
+        let first = d.connect().await;
+        let code = d.grant(&first, "code").await;
+        first.close(0u32.into(), b"");
+        let key = d.lab.client.key.clone();
+        let (host, route) = (d.lab.host.key.public(), d.route);
+        let dial = move || {
+            let key = key.clone();
+            async move {
+                let endpoint = Endpoint::bind(key, host, Route::Direct(LOCAL))
+                    .await
+                    .map_err(|_| "bind")?;
+                let connection = endpoint
+                    .connect(TransportAddr::Ip(route))
+                    .await
+                    .map_err(|_| "offline")?;
+                Ok(crate::client::Session {
+                    endpoint,
+                    connection,
+                    host,
+                })
+            }
+        };
+        let session = dial().await.unwrap();
+        let forward = crate::client::Forward::prepare(session.connection.clone(), host, code)
+            .await
+            .unwrap();
+        let listener = crate::forward::Listener::bind(LOCAL).unwrap();
+        let port = listener.local_addr().unwrap();
+        let running = tokio::spawn(crate::client::keep(
+            session,
+            forward,
+            listener,
+            dial,
+            std::future::pending::<()>(),
+        ));
+
+        let mut old = TcpStream::connect(port).await.unwrap();
+        old.write_all(b"one").await.unwrap();
+        let (mut target, _) = d.code.accept().await.unwrap();
+        let mut bytes = [0; 3];
+        target.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"one");
+
+        d.restart();
+        let back = std::time::Instant::now();
+        // The application sees its connection end. It never sees stale bytes.
+        assert!(matches!(old.read(&mut bytes).await, Ok(0) | Err(_)));
+        let mut attempts = 0;
+        let (mut new, mut target) = loop {
+            attempts += 1;
+            let mut new = TcpStream::connect(port).await.unwrap();
+            if new.write_all(b"two").await.is_ok()
+                && let Ok(Ok((mut target, _))) =
+                    tokio::time::timeout(Duration::from_millis(500), d.code.accept()).await
+            {
+                target.read_exact(&mut bytes).await.unwrap();
+                break (new, target);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert_eq!(
+            &bytes, b"two",
+            "a new connection carries only its own bytes"
+        );
+        eprintln!(
+            "recovered {:?} after the host returned, {attempts} attempts",
+            back.elapsed()
+        );
+        target.write_all(b"ok!").await.unwrap();
+        new.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ok!");
+
+        assert_eq!(desktop::revoke(d.dir(), "phone", "code"), Ok(true));
+        assert!(matches!(new.read(&mut bytes).await, Ok(0) | Err(_)));
+        let _ = TcpStream::connect(port).await;
+        assert_eq!(running.await.unwrap(), Err("access denied"));
+        assert!(
+            TcpStream::connect(port).await.is_err(),
+            "the port closes with the grant"
+        );
+    })
+    .await
+    .unwrap();
+}

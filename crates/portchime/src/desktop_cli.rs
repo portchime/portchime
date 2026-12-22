@@ -13,9 +13,9 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub(super) struct Route {
     /// Local label of the paired host
     host: String,
-    /// Approved direct UDP address of the host
-    #[arg(long, value_parser = address)]
-    route: SocketAddr,
+    /// Direct UDP address of the host, or an https:// relay that it uses
+    #[arg(long, value_parser = reach)]
+    route: client::Reach,
     /// Local IP address for this session
     #[arg(long, default_value = "127.0.0.1")]
     bind: IpAddr,
@@ -42,6 +42,16 @@ pub(super) enum Command {
     Revoke { device: String, service: String },
     /// Remove the device, its grants, and its sessions from this host
     Unpair { device: String },
+}
+
+fn reach(text: &str) -> Result<client::Reach> {
+    if text.starts_with("https://") {
+        return text
+            .parse()
+            .map(client::Reach::Relay)
+            .map_err(|_| "invalid relay URL");
+    }
+    address(text).map(client::Reach::Direct)
 }
 
 pub(super) fn address(text: &str) -> Result<SocketAddr> {

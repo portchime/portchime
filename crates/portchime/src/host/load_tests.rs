@@ -856,7 +856,7 @@ async fn pending_dial_stop_refunds_and_local_revoke_consumes_stop_budget() {
         let mut selector = policy.grant("phone", "code", token, peer).unwrap();
 
         let route_addr = UdpSocket::bind(LOCAL).unwrap().local_addr().unwrap();
-        let sessions = Sessions::bind(key, route_addr).await.unwrap();
+        let sessions = Sessions::bind(key, route_addr, None).await.unwrap();
         let (stop_tx, stop_rx) = oneshot::channel();
         let server = tokio::spawn(fwd_desktop::run(sessions, policy.clone(), stop_rx, LIMITS));
 

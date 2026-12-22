@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::Connection;
 use iroh::{EndpointId, TransportAddr};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::forward::{self, Error, Listener, Open};
 use crate::protocol::session::{self, FrameError, ListReply, Status};
@@ -23,30 +24,51 @@ const INTERRUPTED: &str = "session interrupted. Check the route and start a new 
 const SESSION_LIMIT: &str = "session limit reached";
 const UNAVAILABLE: &str = "requested loopback port unavailable";
 
-struct Session {
-    endpoint: Endpoint,
-    connection: Connection,
-    host: EndpointId,
+/// Where to look for the paired host. The pinned key decides whether it is the host.
+#[derive(Clone)]
+pub enum Reach {
+    Direct(SocketAddr),
+    Relay(iroh::RelayUrl),
+}
+
+impl From<SocketAddr> for Reach {
+    fn from(address: SocketAddr) -> Self {
+        Self::Direct(address)
+    }
+}
+
+pub(crate) struct Session {
+    pub endpoint: Endpoint,
+    pub connection: Connection,
+    pub host: EndpointId,
 }
 
 impl Session {
-    async fn connect(
-        directory: &Path,
-        label: &str,
-        bind: IpAddr,
-        route: SocketAddr,
-    ) -> Result<Self> {
-        if bind.is_ipv4() != route.is_ipv4() || bind.is_loopback() != route.ip().is_loopback() {
+    async fn connect(directory: &Path, label: &str, bind: IpAddr, reach: &Reach) -> Result<Self> {
+        if let Reach::Direct(route) = reach
+            && (bind.is_ipv4() != route.is_ipv4() || bind.is_loopback() != route.ip().is_loopback())
+        {
             return Err(
                 "use --bind with a local address matching the route's IP family and loopback scope",
             );
         }
         let (key, host) = crate::host::client_keys(directory, label)?;
-        let endpoint = Endpoint::bind(key, host, Route::Direct((bind, 0).into()))
+        let local = SocketAddr::from((bind, 0));
+        let (route, address) = match reach {
+            Reach::Direct(route) => (Route::Direct(local), TransportAddr::Ip(*route)),
+            Reach::Relay(relay) => (
+                Route::Anywhere {
+                    bind: (!bind.is_loopback()).then_some(local),
+                    relay: relay.clone(),
+                },
+                TransportAddr::Relay(relay.clone()),
+            ),
+        };
+        let endpoint = Endpoint::bind(key, host, route)
             .await
-            .map_err(|_| "could not bind client endpoint")?;
+            .map_err(|_| "could not bind client endpoint or reach the relay")?;
         let connection = endpoint
-            .connect(TransportAddr::Ip(route))
+            .connect(address)
             .await
             .map_err(|_| "could not connect to the paired host. Check the route and pairing")?;
         Ok(Self {
@@ -56,31 +78,84 @@ impl Session {
         })
     }
 
-    async fn serve(&self, selector: Open, listen: SocketAddr) -> Result<()> {
+    async fn begin(&self, selector: Open, listen: SocketAddr) -> Result<(Forward, Listener)> {
         let forward = Forward::prepare(self.connection.clone(), self.host, selector).await?;
-        let listener = fixed_listener(listen)?;
-        let mut stop = signal(SignalKind::interrupt()).map_err(|_| INTERRUPTED)?;
-        let mut stdout = std::io::stdout();
-        writeln!(stdout, "Listening.")
-            .and_then(|()| stdout.flush())
-            .map_err(|_| INTERRUPTED)?;
-        forward
-            .run(listener, stop.recv(), |error| {
-                if error == Error::Denied {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "Host refused Open on the active session."
-                    );
-                } else if error == Error::SessionLimit {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "Session limit reached. Existing transfers can finish. Start a new session for new connections once a session slot is free."
-                    );
-                } else {
-                    let _ = writeln!(std::io::stderr(), "error: {error}");
+        Ok((forward, fixed_listener(listen)?))
+    }
+}
+
+fn report(error: Error) {
+    let _ = match error {
+        Error::Denied => writeln!(
+            std::io::stderr(),
+            "Host refused Open on the active session."
+        ),
+        Error::SessionLimit => writeln!(
+            std::io::stderr(),
+            "Session limit reached. Existing transfers can finish before a new session starts."
+        ),
+        error => writeln!(std::io::stderr(), "error: {error}"),
+    };
+}
+
+/// Keeps the local port through a lost session, so an application that retries
+/// finds it again and no other program can take it. Nothing is replayed. Open
+/// application connections close, and each new one gets a new stream. The same
+/// grant must still be listed, so a revoked forward ends here.
+pub(crate) async fn keep<D: Future<Output = Result<Session>>>(
+    mut session: Session,
+    mut forward: Forward,
+    listener: Listener,
+    dial: impl Fn() -> D,
+    stop: impl Future,
+) -> Result<()> {
+    const FIRST: Duration = Duration::from_millis(250);
+    let selector = forward.selector;
+    let listener = Arc::new(listener);
+    tokio::pin!(stop);
+    let mut delay = FIRST;
+    loop {
+        let started = Instant::now();
+        let result = forward.run(listener.clone(), stop.as_mut(), report).await;
+        session.endpoint.close().await;
+        if matches!(result, Ok(()) | Err(DENIED)) {
+            return result;
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            delay = FIRST;
+        }
+        let _ = writeln!(std::io::stderr(), "Connection lost. Reconnecting.");
+        (session, forward) = loop {
+            let pause = tokio::time::sleep(delay);
+            let attempt = async {
+                pause.await;
+                let next = dial().await?;
+                let forward = Forward::prepare(next.connection.clone(), next.host, selector).await;
+                Ok::<_, &str>((next, forward))
+            };
+            tokio::pin!(attempt);
+            let attempt = loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.as_mut() => return Ok(()),
+                    result = &mut attempt => break result,
+                    // Fail fast so the application keeps its own retry schedule.
+                    refused = listener.accept() => drop(refused),
                 }
-            })
-            .await
+            };
+            match attempt {
+                Ok((next, Ok(forward))) => break (next, forward),
+                Ok((next, Err(error))) => {
+                    next.endpoint.close().await;
+                    if error == DENIED {
+                        return Err(DENIED);
+                    }
+                }
+                Err(_) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(10));
+        };
+        let _ = writeln!(std::io::stderr(), "Reconnected.");
     }
 }
 
@@ -114,7 +189,7 @@ impl Forward {
 
     pub(crate) async fn run(
         self,
-        listener: Listener,
+        listener: impl Into<Arc<Listener>>,
         stop: impl Future,
         report: impl Fn(Error),
     ) -> Result<()> {
@@ -125,7 +200,7 @@ impl Forward {
         } = self;
         tokio::pin!(stop);
         // None once this session has retired.
-        let mut listener = Some(listener);
+        let mut listener = Some(listener.into());
         let mut conn_closed = false;
         let mut workers = JoinSet::new();
         let result = loop {
@@ -267,34 +342,46 @@ pub async fn list(
     directory: &Path,
     label: &str,
     bind: IpAddr,
-    route: SocketAddr,
+    reach: impl Into<Reach>,
 ) -> Result<Vec<(Open, String)>> {
-    let session = Session::connect(directory, label, bind, route).await?;
+    let session = Session::connect(directory, label, bind, &reach.into()).await?;
     let result = catalog(&session.connection).await;
     session.endpoint.close().await;
     result
 }
 
-/// Runs a fixed loopback listener until interrupted. A new session requires an
-/// explicit route and a new command so application traffic is never replayed.
+/// Runs a fixed loopback listener until interrupted, reconnecting when the
+/// session is lost. The name selects a grant once, at the start.
 pub async fn open(
     directory: &Path,
     label: &str,
     bind: IpAddr,
-    route: SocketAddr,
+    reach: impl Into<Reach>,
     name: &str,
     listen: SocketAddr,
 ) -> Result<()> {
-    let session = Session::connect(directory, label, bind, route).await?;
-    // The name selects a grant once. A replacement grant never revives this forward.
-    let result = async {
+    let reach = reach.into();
+    let dial = || Session::connect(directory, label, bind, &reach);
+    let session = dial().await?;
+    let ready = async {
         let entries = catalog(&session.connection).await?;
         let found = entries.into_iter().find(|(_, n)| n == name);
-        session.serve(found.ok_or(DENIED)?.0, listen).await
+        session.begin(found.ok_or(DENIED)?.0, listen).await
     }
     .await;
-    session.endpoint.close().await;
-    result
+    let (forward, listener) = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            session.endpoint.close().await;
+            return Err(error);
+        }
+    };
+    let mut stop = signal(SignalKind::interrupt()).map_err(|_| INTERRUPTED)?;
+    let mut stdout = std::io::stdout();
+    writeln!(stdout, "Listening.")
+        .and_then(|()| stdout.flush())
+        .map_err(|_| INTERRUPTED)?;
+    keep(session, forward, listener, dial, stop.recv()).await
 }
 
 #[cfg(test)]
@@ -319,7 +406,7 @@ mod tests {
                 Path::new(""),
                 "unused",
                 "127.0.0.1".parse().unwrap(),
-                route.parse().unwrap(),
+                &Reach::Direct(route.parse().unwrap()),
             )
             .await
             .err()
@@ -473,10 +560,10 @@ mod tests {
         };
         for (selector, expected) in [(stale, DENIED), (current, UNAVAILABLE)] {
             let (result, ()) = tokio::join!(
-                session.serve(selector, occupied.local_addr().unwrap()),
+                session.begin(selector, occupied.local_addr().unwrap()),
                 reply(&server, None, session::page(&[entry(12)]))
             );
-            assert_eq!(result, Err(expected));
+            assert_eq!(result.err(), Some(expected));
         }
     }
 }

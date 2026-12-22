@@ -37,6 +37,12 @@ pub enum Route {
         address: SocketAddr,
         root: CertificateDer<'static>,
     },
+    /// Connects through this relay and moves to a direct path when one works.
+    /// Without a local address, all traffic stays on the relay.
+    Anywhere {
+        bind: Option<SocketAddr>,
+        relay: iroh::RelayUrl,
+    },
 }
 
 /// Diagnostics exclude peer IDs, addresses, certificates, and upstream error text.
@@ -223,6 +229,19 @@ impl Restricted {
                 }
                 (inner, TransportAddr::Relay(url))
             }
+            Route::Anywhere { bind, relay } if bind.is_none_or(valid_ip) => {
+                let config = RelayConfig::new(relay.clone(), None);
+                let mut builder = builder.relay_mode(RelayMode::Custom(config.into()));
+                if let Some(addr) = bind {
+                    builder = builder.bind_addr(addr).map_err(|_| Error::InvalidRoute)?;
+                }
+                let inner = builder.bind().await.map_err(|_| Error::Bind)?;
+                if timeout(HANDSHAKE_LIMIT, inner.online()).await.is_err() {
+                    inner.close().await;
+                    return Err(Error::RelayUnavailable);
+                }
+                (inner, TransportAddr::Relay(relay))
+            }
             _ => return Err(Error::InvalidRoute),
         };
         Ok(Self {
@@ -328,9 +347,20 @@ pub(crate) struct Sessions {
 
 #[cfg(feature = "desktop")]
 impl Sessions {
-    pub async fn bind(key: SecretKey, address: SocketAddr) -> Result<Self, Error> {
-        let socket = Restricted::bind(key, Route::Direct(address), Purpose::Session).await?;
-        if socket.address != TransportAddr::Ip(address) {
+    pub async fn bind(
+        key: SecretKey,
+        address: SocketAddr,
+        relay: Option<iroh::RelayUrl>,
+    ) -> Result<Self, Error> {
+        let route = match relay {
+            None => Route::Direct(address),
+            Some(relay) => Route::Anywhere {
+                bind: Some(address),
+                relay,
+            },
+        };
+        let socket = Restricted::bind(key, route, Purpose::Session).await?;
+        if socket.inner.bound_sockets() != [address] {
             socket.close().await;
             return Err(Error::Bind);
         }

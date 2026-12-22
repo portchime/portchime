@@ -133,7 +133,16 @@ impl Host {
     /// Session and invitation endpoints share the verified identity. The
     /// invitation can exhaust its own budget and close without stopping TCP.
     pub fn enable_sessions(&mut self, address: SocketAddr) -> Result<()> {
-        self.enable_sessions_inner(address, StopLimits::PRODUCTION)
+        self.enable_sessions_inner(address, None, StopLimits::PRODUCTION)
+    }
+
+    /// Also accepts paired devices through a relay, which sees no session contents.
+    pub fn enable_sessions_via(
+        &mut self,
+        address: SocketAddr,
+        relay: iroh::RelayUrl,
+    ) -> Result<()> {
+        self.enable_sessions_inner(address, Some(relay), StopLimits::PRODUCTION)
     }
 
     #[cfg(test)]
@@ -142,10 +151,15 @@ impl Host {
         address: SocketAddr,
         limits: StopLimits,
     ) -> Result<()> {
-        self.enable_sessions_inner(address, limits)
+        self.enable_sessions_inner(address, None, limits)
     }
 
-    fn enable_sessions_inner(&mut self, address: SocketAddr, limits: StopLimits) -> Result<()> {
+    fn enable_sessions_inner(
+        &mut self,
+        address: SocketAddr,
+        relay: Option<iroh::RelayUrl>,
+        limits: StopLimits,
+    ) -> Result<()> {
         drop(self.pairing.state.lock()?);
         if self.sessions.is_some() || address.port() == 0 {
             return Err("specify one fixed UDP session port");
@@ -163,7 +177,7 @@ impl Host {
                     return;
                 };
                 runtime.block_on(async move {
-                    let Ok(listener) = Sessions::bind(key, address).await else {
+                    let Ok(listener) = Sessions::bind(key, address, relay).await else {
                         return;
                     };
                     #[cfg(test)]
@@ -178,7 +192,7 @@ impl Host {
             .map_err(|_| "could not start session runtime")?;
         let Ok(_client) = started.recv() else {
             let _ = worker.join();
-            return Err("requested session address unavailable");
+            return Err("requested session address or relay unavailable");
         };
         self.sessions = Some(Listener {
             #[cfg(test)]
