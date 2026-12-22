@@ -56,6 +56,7 @@ $name/src/state/grants.rs
 $name/src/state/mod.rs
 $name/src/transport/mod.rs
 $name/src/transport/pairing.rs
+$name/src/transport/relay_tests.rs
 $name/tests/cli.rs
 $name/tests/forward.rs
 $name/tests/grants.rs
