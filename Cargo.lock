@@ -2659,6 +2659,7 @@ dependencies = [
  "ndk-context",
  "portchime",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
