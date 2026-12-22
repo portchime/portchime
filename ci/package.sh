@@ -11,7 +11,10 @@ package=(cargo package --locked -p portchime --target-dir "$work/target")
 if [[ -z ${CI:-} ]]; then
     # Skip the extra debug build locally. The release install below always
     # verifies that the extracted archive builds with its own lockfile.
-    package+=(--allow-dirty --no-verify)
+    package+=(--no-verify)
+    if [[ -z ${PORTCHIME_TRIAL_COMMIT:-} ]]; then
+        package+=(--allow-dirty)
+    fi
 fi
 "${package[@]}"
 
@@ -74,6 +77,18 @@ cp rust-toolchain.toml "$work/"
 cd "$work"
 mkdir source
 tar -xzf "$crate" -C source --strip-components=1
+if [[ -n ${PORTCHIME_TRIAL_COMMIT:-} ]]; then
+    dist=${PORTCHIME_TRIAL_DIST:?}
+    python3 - "$PORTCHIME_TRIAL_COMMIT" <<'CHECK'
+import json
+import sys
+
+with open("source/.cargo_vcs_info.json") as metadata:
+    git = json.load(metadata)["git"]
+if git["sha1"] != sys.argv[1] or git.get("dirty"):
+    raise SystemExit("The packaged source does not match the trial commit")
+CHECK
+fi
 # Check the lockfile in the published crate, which Cargo resolves separately.
 (cd source && python3 "$licenses") > notices
 diff -u source/THIRD-PARTY.txt notices

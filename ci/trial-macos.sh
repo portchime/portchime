@@ -11,6 +11,35 @@ if [[ $(uname -sm) != "Darwin arm64" || -n ${CI:-} ]]; then
     exit 1
 fi
 
+check_source() {
+    local changes current
+    changes=$(git status --porcelain --untracked-files=all)
+    current=$(git rev-parse --verify HEAD)
+    if [[ -n $changes || $current != "$commit" ]]; then
+        echo "Signing requires a clean checkout of the same integrated commit throughout the build." >&2
+        exit 1
+    fi
+}
+
+work="$PWD/target/dist"
+signed="$work/portchime-trial"
+if [[ ${1:-} == --sign ]]; then
+    # A failed rerun must not leave the previous executable at the documented path.
+    if [[ -f $signed ]]; then
+        previous=$(mktemp -d "$PWD/target/previous-trial.XXXXXXXX")
+        mv "$signed" "$previous/"
+        echo "Previous trial saved in $previous"
+    fi
+    commit=$(git rev-parse --verify HEAD)
+    tree=$(git rev-parse "$commit^{tree}")
+    check_source
+    # Keep the builds to sign separate from concurrent or earlier package runs.
+    mkdir -p "$work"
+    work=$(mktemp -d "$PWD/target/trial.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    export PORTCHIME_TRIAL_COMMIT="$commit" PORTCHIME_TRIAL_DIST="$work"
+fi
+
 # Check the test harness before asking the owner to authorize either signature.
 python3 -B -c 'from lab.desktop.cli import profiles; from ci.pairing import host'
 export PORTCHIME_KEYCHAIN=/dev/null DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null
@@ -18,12 +47,19 @@ rustup run 1.100.1 bash ci/package.sh aarch64-apple-darwin --trial
 asset=portchime-macos-arm64
 creator=portchime-profile-creator
 for binary in "$creator" "$asset"; do
-    "target/dist/$binary" --licenses | cmp - target/dist/LICENSES.txt
-    "target/dist/$binary" host setup --help > /dev/null
+    "$work/$binary" --licenses | cmp - "$work/LICENSES.txt"
+    "$work/$binary" host setup --help > /dev/null
 done
 if [[ ${1:-} != --sign ]]; then
     echo "Both builds passed. Stopped before Developer ID signing and the Keychain check."
     exit 0
+fi
+
+check_source
+# Both services must share a relay connection during the revocation test.
+if ! "$work/$asset" open --help | grep -F -- '--also' > /dev/null; then
+    echo "Missing open --also. Build the integrated remote alpha before signing." >&2
+    exit 1
 fi
 
 # Keep the local identity in place. The release job imports its own copy.
@@ -33,10 +69,7 @@ if [[ ! $identity =~ ^[[:xdigit:]]{40}$ ]]; then
     echo "Expected one valid Seeded Solutions LLC Developer ID Application identity." >&2
     exit 1
 fi
-work=$(mktemp -d "$PWD/target/trial.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
 for binary in "$creator" "$asset"; do
-    install -m 700 "target/dist/$binary" "$work/$binary"
     codesign --force --sign "$identity" --identifier com.portchime.cli \
         --options runtime --timestamp "$work/$binary"
     codesign --verify --strict "$work/$binary"
@@ -45,7 +78,7 @@ for binary in "$creator" "$asset"; do
     grep -Fq 'Authority=Developer ID Application: Seeded Solutions LLC (' "$work/$binary.signature"
     grep -Fq '(runtime)' "$work/$binary.signature"
     grep '^CDHash=' "$work/$binary.signature" > "$work/$binary.hash"
-    "$work/$binary" --licenses | cmp - target/dist/LICENSES.txt
+    "$work/$binary" --licenses | cmp - "$work/LICENSES.txt"
 done
 if cmp -s "$work/$creator.hash" "$work/$asset.hash"; then
     echo "The signed builds have the same code directory hash" >&2
@@ -76,7 +109,9 @@ with profiles():
         subprocess.run([reader, "--profile", "server", "status"], check=True, timeout=10)
 PY
 
-signed="$PWD/target/dist/portchime-trial"
+check_source
 mv "$work/$asset" "$signed"
-echo "The second build opened the first build's protected identity. Use this file on both Macs."
+echo "The second build opened the first build's identity without a prompt. Use this file on both Macs."
+echo "Commit $commit"
+echo "Tree   $tree"
 shasum -a 256 "$signed"

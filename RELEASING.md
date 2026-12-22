@@ -69,19 +69,43 @@ After `release.yml` is on `main`, [add a Trusted Publisher](https://crates.io/cr
 
 The [local trial script](ci/trial-macos.sh) signs the macOS executable and checks profile access across two builds without publishing a release. The Release workflow only signs a build when publishing from `main`.
 
-1. From the repository root on an Apple silicon Mac, run `rustup run 1.100.1 cargo fetch --locked` so that packaging can run offline. To check the builds without accessing the Keychain, run `bash ci/trial-macos.sh`. This step is optional because the signing command repeats it.
-2. **Only the owner should run** `bash ci/trial-macos.sh --sign`. The script uses the local Seeded Solutions LLC Developer ID Application identity, the release identifier (`com.portchime.cli`), the hardened runtime, and Apple's timestamp service. Note that macOS may ask for permission to sign each build. The script does not export the key, submit the executable for notarization, or publish anything.
-3. Check that the script reports that the second build opened the protected identity and prints a SHA-256 digest. Both executables come from the same crate. The first uses a different optimization level so that two copies of the same code cannot pass the check. The first stores a profile identity in a disposable Keychain. The release build must start the host with that identity without an access prompt. The script removes the test profile, Keychain, and signed copy of the first build.
-4. Use `target/dist/portchime-trial` on both Macs. Copy the file over an existing trusted SSH connection (e.g. `scp target/dist/portchime-trial other-mac:portchime-trial`) so that both Macs run the same signed file without a browser download. On the second Mac, compare `shasum -a 256 ~/portchime-trial` with the digest from step 3 and run `codesign --verify --strict ~/portchime-trial` before starting the trial.
-5. Start with a fresh profile on each Mac because a profile created by an unsigned development build may deny the signed executable access to the identity. Follow the [two-Mac setup](README.md) with the signed executable. Note that the local check covers two builds signed with the same identity. It does not cover a change of signing team.
+1. On each Mac, run `mkdir -m 700 "$HOME/pc-trial"` in Terminal to give the trial its own configuration and profile. If the directory exists, choose an unused name and substitute it throughout. Use SSH only for the transfer because a remote shell may have a locked login Keychain.
+2. On the build Mac, start from a clean checkout of the **integrated remote alpha**. The packaging branch alone lacks the [two-Mac guide](README.md#connecting-two-macs) and the `open --also` option needed to revoke one service while the other stays open through a relay. From the repository root, run `rustup run 1.100.1 cargo fetch --locked` so that packaging can run offline. To check the builds without accessing the Keychain, run `bash ci/trial-macos.sh`. This is optional because signing repeats the build.
+3. **Only the owner should run** `bash ci/trial-macos.sh --sign`. The script uses the local Seeded Solutions LLC Developer ID Application identity, the release identifier (`com.portchime.cli`), the hardened runtime, and Apple's timestamp service. Note that macOS may ask for permission to sign each build. The script does not export the key, submit the executable for notarization, or publish anything.
+4. Wait for the second build to open the first build's identity without a prompt. The first build uses a different optimization level so that the two executables have distinct code hashes. The script removes the disposable profile, Keychain, and signed copy of the first build. Note that the check covers profile access with the same signing identity. Pairing and forwarding are tested on the two Macs.
+5. Record the commit, Git tree ID, and executable SHA-256 digest printed together on success. Signing the Git commits can change their IDs. Compare `git rev-parse 'HEAD^{tree}'` on the final commit with the trial tree ID to verify that the tracked files still match. Stop if the script fails. It moves an earlier signed trial out of the way before rebuilding so that a failed run cannot leave an old file at the transfer path.
+6. On the build Mac, replace `other-mac` with the trusted SSH destination and copy the same signed file to both trial directories.
 
-If [Gatekeeper](https://support.apple.com/en-us/102445) requires notarization, leave the Mac's security settings in place. The owner can submit just the signed trial to Apple without publishing a release. With the `portchime-notarization` Keychain profile configured, run the following commands from the repository root. Check for `Accepted` and a successful ticket check before repeating step 4. The original signed file stays unchanged because Apple publishes the ticket online.
+   ```sh
+   install -m 700 target/dist/portchime-trial "$HOME/pc-trial/portchime"
+   scp "$HOME/pc-trial/portchime" other-mac:pc-trial/portchime
+   ```
+
+7. In Terminal on each Mac, compare the digest with step 5 and verify the signature. Stop if either check fails.
+
+   ```sh
+   cd "$HOME/pc-trial"
+   shasum -a 256 ./portchime
+   codesign --verify --strict ./portchime
+   ```
+
+8. Start at [Connecting Two Macs](README.md#connecting-two-macs). In **every terminal**, run `cd "$HOME/pc-trial"` and replace `portchime` at the start of each command with `./portchime --profile "$HOME/pc-trial/profile"` (e.g. `./portchime --profile "$HOME/pc-trial/profile" host setup`). This selects the verified executable even if another version is installed and avoids reusing an unsigned build's Keychain identity.
+
+### Optional Trial Notarization
+
+If [Gatekeeper](https://support.apple.com/en-us/102445) requires notarization, leave the Mac's security settings in place. The owner can submit just the signed trial to Apple without publishing a release. If the `portchime-notarization` Keychain profile does not exist, the owner can run `xcrun notarytool store-credentials portchime-notarization` and follow the prompts to save the credentials locally.
+
+From the repository root on the build Mac, submit a fresh ZIP so that only this executable goes to Apple. Check for `Accepted` and a successful ticket check before repeating step 6. The signed file stays unchanged because Apple publishes the ticket online.
 
 ```sh
-cd target/dist
-zip -j -X portchime-trial.zip portchime-trial
-xcrun notarytool submit portchime-trial.zip --keychain-profile portchime-notarization --wait
-codesign --verify --strict --check-notarization portchime-trial
+(
+    set -e
+    cd target/dist
+    archive=$(mktemp -d)/portchime-trial.zip
+    zip -j -X "$archive" portchime-trial
+    xcrun notarytool submit "$archive" --keychain-profile portchime-notarization --wait
+    codesign --verify --strict --check-notarization portchime-trial
+)
 ```
 
 ## Publishing a Release
