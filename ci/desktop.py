@@ -24,6 +24,9 @@ ENTRY = re.compile(rb"(code|web) ([0-9a-fA-F]{32}) ([0-9a-fA-F]{32})")
 PROMPT = b"Type the device name to allow it, or press Enter to cancel (input hidden) "
 
 
+REMOVED = b"error: the host no longer recognizes this device."
+
+
 def address(sock):
     ip, port = sock.getsockname()
     return f"{ip}:{port}"
@@ -312,7 +315,7 @@ def exercise(exe, code, web):
             revoked(*ws)
             for sock in connection:
                 closed(sock)
-            run(exe, "client", "list", "laptop", "--route", route, denied=b"error:")
+            run(exe, "client", "list", "laptop", "--route", route, denied=REMOVED)
             require(b"phone (" not in run(exe, "server", "status"), "Unpair left a live peer")
         no_accepts(code, web)
     with closing(sqlite3.connect("file:server/host.sqlite?mode=ro", uri=True)) as db:
@@ -356,8 +359,8 @@ def mac_store():
     )
     require(status == 0, "Could not create disposable Keychain")
     try:
-        # A forward reads the client key again when it reconnects. Locking on
-        # sleep or while an operator is away would look like a failed recovery.
+        # Starting a host or a client command reads its key. Locking on sleep or
+        # while an operator is away would make a later step fail for no reason.
         # The store holds only test keys and is deleted at the end of the run.
         settings = Settings(1, False, False, 0x7FFFFFFF)
         require(

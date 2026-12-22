@@ -50,6 +50,8 @@ OPERATOR = 3600
 RECOVERY = 60
 # The operator is asked for five minutes. Brief wakes during sleep do not count.
 SLEPT = 240
+# Read-only requests can repeat after these. Anything else ends the run.
+RETRYABLE = ("connection_failed", "session_interrupted", "network_timeout", "relay_unreachable")
 # iroh limits its public relays to roughly 1 Mbit/s.
 RELAY_SIZE = 1 << 20
 FUNCTIONAL_DOWNLOAD = 120
@@ -429,6 +431,11 @@ def cli(args, *command, denied=None, limit=IO):
                 (b"could not issue", "invitation_failed"),
                 (b"interrupted", "session_interrupted"),
                 (b"device name did not match", "check_device_name"),
+                (b"no longer recognizes this device", "device_removed"),
+                (b"could not reach the relay", "relay_unreachable"),
+                (b"another forward from this profile", "relay_in_use"),
+                (b"too many sessions", "session_limit"),
+                (b"invalid route", "check_route"),
                 (b"missing or has changed", "preview_expired"),
             ):
                 if phrase in result.stderr:
@@ -473,7 +480,7 @@ def await_grant(args, before, added):
                 break
             except CheckFailed as error:
                 reason = str(error)
-                if reason not in ("connection_failed", "session_interrupted", "network_timeout"):
+                if reason not in RETRYABLE:
                     raise
                 counts = args.evidence.data["grant_poll_failures"]
                 counts[reason] = counts.get(reason, 0) + 1
@@ -1143,6 +1150,19 @@ def exchanges(code_addr, web_addr):
         yield ws, original
 
 
+def service_removed(stderr):
+    """Wait for the notice about code, and report whether the host refused a request."""
+    output = b""
+    deadline = time.monotonic() + IO
+    while b"Access to code was removed. The other services are still open.\n" not in output:
+        left = deadline - time.monotonic()
+        require(left > 0 and select.select([stderr], [], [], left)[0], "revoke_not_reported")
+        data = os.read(stderr.fileno(), 4096)
+        require(data, "revoke_stopped_other_service")
+        output += data
+    return b"Host refused Open on the active session.\n" in output
+
+
 def client_session(args, report, current, code_addr, web_addr):
     with forwards(args, code_addr, web_addr) as (code, web):
         if args.relay:
@@ -1174,6 +1194,7 @@ def client_session(args, report, current, code_addr, web_addr):
                     dial(code_addr) as retry,
                 ):
                     closed(retry)
+                report.data["retained_session_denied"] = service_removed(web.stderr)
                 require(web.poll() is None, "revoke_stopped_other_service")
             else:
                 # A listener already running on the old QUIC connection bypasses
@@ -1205,7 +1226,7 @@ def client_recovery(args, report, old, code_addr, web_addr):
             remaining = listing(args)
             break
         except CheckFailed as error:
-            if attempt == 2 or str(error) not in ("connection_failed", "session_interrupted"):
+            if attempt == 2 or str(error) not in RETRYABLE:
                 raise
             time.sleep(0.5)
     require(remaining == {"web": old["web"]}, "restart_restored_grant")
@@ -1243,7 +1264,7 @@ def client_recovery(args, report, old, code_addr, web_addr):
             original.sendall(b"received")
             closed(ws)
             closed(original)
-    cli(args, "list", "laptop", *route_args(args), denied=b"session interrupted", limit=IO)
+    cli(args, "list", "laptop", *route_args(args), denied=desktop.REMOVED, limit=IO)
 
 
 def run_client(args, report):

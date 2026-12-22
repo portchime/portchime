@@ -255,6 +255,26 @@ class OperatorTests(unittest.TestCase):
             run.recover(None, b"switch", report)
         self.assertEqual(report.data["answered_s"], {})
 
+    def test_a_relayed_revoke_needs_the_notice_for_that_service(self):
+        lost = b"Connection lost. Reconnecting.\nReconnected.\n"
+        refused = b"Host refused Open on the active session.\n"
+        notice = b"Access to code was removed. The other services are still open.\n"
+        for output, expected in (
+            (lost + refused + notice, True),
+            (lost + notice, False),
+            (refused + b"error: access denied\n", None),
+            (refused + notice.replace(b"code", b"web"), None),
+        ):
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb", buffering=0) as reader, self.subTest(output=output):
+                os.write(write_fd, output)
+                os.close(write_fd)
+                if expected is None:
+                    with self.assertRaisesRegex(run.CheckFailed, "revoke_stopped_other_service"):
+                        run.service_removed(reader)
+                else:
+                    self.assertEqual(run.service_removed(reader), expected)
+
     def test_recovery_has_a_deadline(self):
         _, report = self.report("client")
         report.data["answered_s"] = {}

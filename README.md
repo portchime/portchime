@@ -140,6 +140,8 @@ Both terminals end with `Paired. No services granted.` If one of them reports a 
 
 If the connection drops, `open` prints `Connection lost. Reconnecting.` and keeps the local port while it tries again. Connections that were open at that moment close, and Portchime never resends their data, so the application has to reconnect. T3 Code does this without help.
 
+After a change of network, `open` keeps using the `--bind` address if the Mac still has it. Otherwise, it uses the address that macOS would choose for that route. **If `--bind` names a VPN address and the VPN drops, a direct forward can retry from another interface**, so stop the command first if the traffic has to stay on the VPN.
+
 ## Using a Relay
 
 A relay is a server that both Macs connect to when neither can reach the other directly. Nothing contacts a relay unless one is given on the command line.
@@ -154,7 +156,7 @@ A relay is a server that both Macs connect to when neither can reach the other d
 
    In another terminal, `portchime status` should include `Relay connected.`
 
-3. On the client, use the same relay as the route. Leave out `--bind`, because that address stops working when the client moves to another network.
+3. On the client, use the same relay as the route. Without `--bind`, everything stays on the relay, and the forward keeps working when the client moves to another network. Adding `--bind "$CLIENT_IP"` lets the session move to a faster direct path while both Macs are on the same network.
 
    ```sh
    RELAY=https://use1-1.relay.n0.iroh.link./
@@ -168,13 +170,13 @@ A relay is a server that both Macs connect to when neither can reach the other d
    portchime grant laptop web
    ```
 
-5. On the client, stop the running `open` and start one command that carries both services. **Use a single `open` for each device with a relay**, because a relay only delivers to the newest connection from each device and a second command would take over from the first. The `--also` option adds a service on its own local port.
+5. On the client, stop the running `open` and start one command that carries both services. **Use a single `open` for each device with a relay**, because a relay only delivers to the newest connection from each device. A second `open` from the same profile refuses to start. The `--also` option adds a service on its own local port.
 
    ```sh
    portchime open studio code --route "$RELAY" --listen 127.0.0.1:13773 --also web=127.0.0.1:18080
    ```
 
-A relay cannot read what passes through it. However, it can see both IP addresses, the device IDs, the protocol name, and the time and amount of traffic. For the same reason that a second `open` is a problem, running `list` through a relay interrupts an open forward until the list finishes, so run it before opening a service.
+A relay cannot read what passes through it. However, it can see both IP addresses, the device IDs, the protocol name, and the time and amount of traffic. Note that running `list` through a relay interrupts an open forward until the list finishes, so run it before opening a service.
 
 ## Removing Access
 
@@ -182,8 +184,8 @@ Run these commands on the host. Access ends right away, even for a connection th
 
 | Command | Effect |
 | --- | --- |
-| `portchime revoke laptop code` | Stops one service and leaves the others running. It stays blocked after the host restarts. |
-| `portchime unpair laptop` | Removes the device and all of its grants. Pair again to restore it. |
+| `portchime revoke laptop code` | Stops one service and leaves the others running. It stays blocked after the host restarts. An `open` command that carries other services continues with those, and one that has none left exits with `access denied`. |
+| `portchime unpair laptop` | Removes the device and all of its grants. Its `open` commands exit and say that the host no longer recognizes the device. Pair again to restore it. |
 | `portchime status` | Shows each device, its path (direct or relayed), and its services |
 | `portchime host stop` | Stops the host. Grants are kept for the next start. |
 
@@ -193,8 +195,8 @@ Note that Portchime cannot undo what an application already did or end a login t
 
 - **Security** - No one outside the project has reviewed the pairing, encryption, or revocation.
 - **One direction for each pairing** - The client can open the host's services, and not the other way around. For the reverse, pair again with the roles swapped and give the new profiles their own directory with `--profile` (e.g. `--profile "$HOME/.portchime-reverse"`).
-- **Four forwards per device** - Without a relay, each device can run four `open` commands at once. A fifth prints `Listening.` and then refuses traffic. With a relay, use one `open` command and add services with `--also`.
-- **Slow transfers on the public relays** - iroh limits their speed. A 2 MiB download took 17 seconds in one test, so the first load of a web application can take a while. Traffic between two different private networks normally stays on the relay.
+- **Four forwards per device** - Without a relay, each device can run four `open` commands at once. A fifth prints `Listening.` but refuses traffic until one of the others ends. With a relay, use one `open` command and add services with `--also`.
+- **Slow transfers on the public relays** - iroh limits their speed. A 2 MiB download took 17 seconds in one test, so the first load of a web application can take a while. Traffic between two different private networks normally stays on the relay, with or without `--bind`.
 - **Paused downloads** - If an application stops reading for more than a minute, the transfer can end early with an error. Start it again to get the whole file.
 - **Sleep** - The host has to stay awake. A client reconnects after it wakes.
 
