@@ -17,13 +17,13 @@ The desktop acceptance lab verifies that revoking `code` stops an active WebSock
 
 - **Before revocation** - The initial list must be empty. With only `code` granted, the list must omit `web`, the open must fail with `access denied`, and the HTTP target must have zero accepts. Both targets must then exchange a marker before the lab revokes `code`.
 - **After revocation** - The command must confirm removal within two seconds. The lab tries a fresh masked frame on the original WebSocket and requires both ends to close with zero additional bytes at the target. Note that the local write can complete before the client learns of the closure. Both the running listener and a fresh command must report denial, and the HTTP target must receive the next marker on connection `#1`.
-- **After restart** - Only `web` remains available. A fresh grant must allow a new WebSocket while the old handle still fails. Each target should finish with two accepts. Connection `#2` is intentional after restart.
+- **After restart** - Only `web` remains available. A fresh grant must have a new ID and allow a new WebSocket. Each target should finish with two accepts. Connection `#2` is intentional after restart.
 
-The lab transfers the entire invitation between private terminals, supplies the expected loopback address separately, compares all eight digits, and enters the other terminal's code on each side. Before each grant, the lab reads the full key from the client's terminal again, compares it with the verified key, and checks the service, destination, and revision. Only the test markers and connection numbers appear in the traffic summary.
+The lab transfers the entire invitation between private terminals, supplies the expected loopback address separately, compares all eight digits, and enters the other terminal's code on each side. Before each grant, the lab checks the service, destination, and revision, then types the device's name. Only the test markers and connection numbers appear in the traffic summary.
 
 The first join supplies a different IPv4 loopback address. The client must reject the mismatch before creating its profile, and the same invitation must still work with the correct address.
 
-Note that a fresh command can reject a selector based on the service list alone. The running listener must report both the interruption of the original stream and the host's refusal of Open on the existing session so that a local denial cannot satisfy both checks. On Linux, the retry can reset during connect or on the first read. Both cases require the same command output, a closed socket, and zero additional target accepts.
+Note that a fresh command can refuse a service based on the list alone. The running listener must report both the interruption of the original stream and the host's refusal of Open on the existing session so that a local denial cannot satisfy both checks. On Linux, the retry can reset during connect or on the first read. Both cases require the same command output, a closed socket, and zero additional target accepts.
 
 ## Test the Fixtures
 
