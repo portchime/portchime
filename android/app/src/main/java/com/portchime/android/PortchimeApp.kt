@@ -2,6 +2,7 @@ package com.portchime.android
 
 import android.app.Application
 import android.content.Intent
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
 import com.portchime.android.client.PortchimeBackend
 import com.portchime.android.service.ForwardForegroundService
@@ -13,6 +14,7 @@ import com.portchime.client.Forward
 import java.io.File
 
 class PortchimeApp : Application() {
+    @Volatile
     lateinit var controller: PortchimeController
         private set
 
@@ -29,7 +31,18 @@ class PortchimeApp : Application() {
         val routeStore = RoutePreferencesStore(File(storageDir, "routes.properties"))
         val client = PortchimeBackend.createClient()
 
-        val launcher = object : ForwardServiceLauncher {
+        controller = PortchimeController(
+            identityStore = identityStore,
+            peerStore = peerStore,
+            routeStore = routeStore,
+            client = client,
+            serviceLauncher = createServiceLauncher(),
+        )
+        controller.initialize()
+    }
+
+    internal fun createServiceLauncher(): ForwardServiceLauncher {
+        return object : ForwardServiceLauncher {
             override fun startForwardService(forward: Forward) {
                 val intent = ForwardForegroundService.startIntent(
                     context = applicationContext,
@@ -46,14 +59,12 @@ class PortchimeApp : Application() {
                 )
             }
         }
+    }
 
-        controller = PortchimeController(
-            identityStore = identityStore,
-            peerStore = peerStore,
-            routeStore = routeStore,
-            client = client,
-            serviceLauncher = launcher,
-        )
-        controller.initialize()
+    @VisibleForTesting
+    internal fun swapControllerForTest(replacement: PortchimeController): PortchimeController {
+        val previous = controller
+        controller = replacement
+        return previous
     }
 }

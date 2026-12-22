@@ -4,7 +4,12 @@ import android.app.Notification
 import android.app.NotificationManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.portchime.android.fake.FakePortchime
 import com.portchime.android.service.ForwardForegroundService
+import com.portchime.android.storage.AndroidKeystoreCipher
+import com.portchime.android.storage.FilePeerStore
+import com.portchime.android.storage.KeystoreIdentityStore
+import com.portchime.android.storage.RoutePreferencesStore
 import com.portchime.client.ConnectionState
 import com.portchime.client.Failure
 import com.portchime.client.Route
@@ -15,6 +20,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class ForwardForegroundServiceTest {
@@ -31,81 +37,91 @@ class ForwardForegroundServiceTest {
     fun foregroundServicePostsRedactedNotificationAndActualStopActionWorks() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val app = context.applicationContext as PortchimeApp
-        val controller = app.controller
         val notifications = context.getSystemService(NotificationManager::class.java)
 
-        // Ensure identity is ready and a demo host is paired.
-        waitUntil { controller.uiState.value.identityStatus == IdentityStatus.Ready }
-        if (controller.uiState.value.peers.none { it.label == "fgs-host" }) {
-            controller.startPairing("demo:fgs-host", "fgs-host", "192.168.1.42")
-            waitUntil { controller.uiState.value.pairState is PairUiState.Comparing }
-            controller.confirmPairing(true)
-            waitUntil { controller.uiState.value.peers.any { it.label == "fgs-host" } }
-        }
+        val testDir = File(context.cacheDir, "fgs-test-${System.nanoTime()}").apply { mkdirs() }
+        val alias = "com.portchime.android.test.fgs.wrap.v1"
+        val cipher = AndroidKeystoreCipher(alias).apply { runCatching { deleteKey() } }
+        val fake = FakePortchime(stepDelayMs = 25L)
+        val testController = PortchimeController(
+            identityStore = KeystoreIdentityStore(File(testDir, "identity.bin"), cipher),
+            peerStore = FilePeerStore(File(testDir, "peers.tsv")),
+            routeStore = RoutePreferencesStore(File(testDir, "routes.properties")),
+            client = fake,
+            serviceLauncher = app.createServiceLauncher(),
+        )
+        val originalController = app.swapControllerForTest(testController)
+        try {
+            testController.initialize()
+            waitUntil { testController.uiState.value.identityStatus == IdentityStatus.Ready }
 
-        // Open a forward and verify the foreground notification with Stop action appears.
-        val relay = Route.Relay("https://relay.example.com")
-        controller.openForward("fgs-host", relay, "t3-code", "14773")
-        waitUntil {
-            controller.uiState.value.forwardPhase == ForwardPhase.Active &&
-                controller.uiState.value.activeForward?.port == 14773 &&
-                controller.uiState.value.connectionState == ConnectionState.Relayed
-        }
-        waitUntil {
-            notifications.activeNotifications.any {
-                it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
-            }
-        }
-        val activeNotif = notifications.activeNotifications.first {
-            it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
-        }.notification
-        assertEquals(Notification.VISIBILITY_PRIVATE, activeNotif.visibility)
-        assertNotNull("Lock-screen public version must be redacted", activeNotif.publicVersion)
-        val stopAction = activeNotif.actions?.firstOrNull { it.title?.toString() == "Stop" }
-        assertNotNull("Foreground notification must expose a Stop action", stopAction)
+            testController.startPairing("demo:fgs-host", "fgs-host", "192.168.1.42")
+            waitUntil { testController.uiState.value.pairState is PairUiState.Comparing }
+            testController.confirmPairing(true)
+            waitUntil { testController.uiState.value.peers.any { it.label == "fgs-host" } }
 
-        // Send the actual PendingIntent from the posted notification action.
-        stopAction!!.actionIntent.send()
-        waitUntil {
-            controller.uiState.value.activeForward == null &&
-                controller.uiState.value.forwardPhase == ForwardPhase.Idle &&
-                controller.uiState.value.connectionState == ConnectionState.Offline
-        }
-        waitUntil {
-            notifications.activeNotifications.none {
-                it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
+            // Open a forward and verify the foreground notification with Stop action appears.
+            val relay = Route.Relay("https://relay.example.com")
+            testController.openForward("fgs-host", relay, "t3-code", "14773")
+            waitUntil {
+                testController.uiState.value.forwardPhase == ForwardPhase.Active &&
+                    testController.uiState.value.activeForward?.port == 14773 &&
+                    testController.uiState.value.connectionState == ConnectionState.Relayed
             }
-        }
+            waitUntil {
+                notifications.activeNotifications.any {
+                    it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
+                }
+            }
+            val activeNotif = notifications.activeNotifications.first {
+                it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
+            }.notification
+            assertEquals(Notification.VISIBILITY_PRIVATE, activeNotif.visibility)
+            assertNotNull("Lock-screen public version must be redacted", activeNotif.publicVersion)
+            val stopAction = activeNotif.actions?.firstOrNull { it.title?.toString() == "Stop" }
+            assertNotNull("Foreground notification must expose a Stop action", stopAction)
 
-        // Open again and simulate live revocation; verify foreground service stops and notice shows.
-        controller.openForward("fgs-host", relay, "t3-code", "14773")
-        waitUntil {
-            controller.uiState.value.forwardPhase == ForwardPhase.Active &&
-                controller.uiState.value.activeForward?.port == 14773
-        }
-        waitUntil {
-            notifications.activeNotifications.any {
-                it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
+            // Send the actual PendingIntent from the posted notification action.
+            stopAction!!.actionIntent.send()
+            waitUntil {
+                testController.uiState.value.activeForward == null &&
+                    testController.uiState.value.forwardPhase == ForwardPhase.Idle &&
+                    testController.uiState.value.connectionState == ConnectionState.Offline
             }
-        }
-        controller.simulateConnectionState(ConnectionState.Failed(Failure.Revoked))
-        waitUntil {
-            controller.uiState.value.activeForward == null &&
-                controller.uiState.value.connectionState == ConnectionState.Failed(Failure.Revoked)
-        }
-        assertEquals(Failure.Revoked, controller.uiState.value.lastTerminationNotice?.failure)
-        waitUntil {
-            notifications.activeNotifications.none {
-                it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
+            waitUntil {
+                notifications.activeNotifications.none {
+                    it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
+                }
             }
-        }
 
-        // Cleanup demo peer and restore clean state.
-        runBlocking {
-            controller.restoreSimulatedGrants("fgs-host")
+            // Open again and simulate live revocation; verify foreground service stops and notice shows.
+            testController.openForward("fgs-host", relay, "t3-code", "14773")
+            waitUntil {
+                testController.uiState.value.forwardPhase == ForwardPhase.Active &&
+                    testController.uiState.value.activeForward?.port == 14773
+            }
+            waitUntil {
+                notifications.activeNotifications.any {
+                    it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
+                }
+            }
+            runBlocking { fake.simulateConnectionState(ConnectionState.Failed(Failure.Revoked)) }
+            waitUntil {
+                testController.uiState.value.activeForward == null &&
+                    testController.uiState.value.connectionState == ConnectionState.Failed(Failure.Revoked)
+            }
+            assertEquals(Failure.Revoked, testController.uiState.value.lastTerminationNotice?.failure)
+            waitUntil {
+                notifications.activeNotifications.none {
+                    it.id == ForwardForegroundService.FOREGROUND_NOTIFICATION_ID
+                }
+            }
+            assertNull(testController.uiState.value.activeForward)
+        } finally {
+            testController.close()
+            app.swapControllerForTest(originalController)
+            runCatching { cipher.deleteKey() }
+            testDir.deleteRecursively()
         }
-        controller.removeLocalHost("fgs-host")
-        waitUntil { controller.uiState.value.peers.none { it.label == "fgs-host" } }
-        assertNull(controller.uiState.value.activeForward)
     }
 }

@@ -2,13 +2,12 @@ package com.portchime.android.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,7 +29,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,9 +64,6 @@ import com.portchime.android.PairUiState
 import com.portchime.android.PortchimeController
 import com.portchime.android.ServicesUiState
 import com.portchime.android.TerminationNotice
-import com.portchime.android.fake.FakeControlState
-import com.portchime.android.fake.FakePairScenario
-import com.portchime.android.fake.FakePortchime
 import com.portchime.client.ConnectionState
 import com.portchime.client.Failure
 import com.portchime.client.Forward
@@ -139,19 +135,15 @@ fun PortchimeRoot(
                     onStopForward = controller::stopForward,
                     onDismissNotice = controller::dismissTerminationNotice,
                     onDismissHomeError = controller::dismissHomeError,
-                    onSimulateState = controller::simulateConnectionState,
-                    onSetFakePairScenario = controller::setFakePairScenario,
-                    onSetFakeOpenFailure = controller::setFakeNextOpenFailure,
-                    onSetFakeListFailure = controller::setFakeNextListFailure,
                 )
                 Screen.Pair -> PairScreen(
                     pairState = uiState.pairState,
                     hasActiveForward = uiState.forwardPhase != ForwardPhase.Idle,
-                    isFakeBackend = uiState.fakeControls != null,
                     onBack = {
-                        controller.cancelPairing()
+                        controller.resetPairState()
                         screen = Screen.Home
                     },
+                    onDisposeScreen = controller::resetPairState,
                     onStopForward = controller::stopForward,
                     onSubmitInvitation = { invitation, label, hostIp ->
                         controller.startPairing(invitation, label, hostIp)
@@ -188,7 +180,6 @@ fun PortchimeRoot(
                                 controller.resetPairState()
                                 screen = Screen.Pair
                             },
-                            onRestoreFakeGrants = { controller.restoreSimulatedGrants(host) },
                         )
                     }
                 }
@@ -313,10 +304,6 @@ private fun HomeScreen(
     onStopForward: () -> Unit,
     onDismissNotice: () -> Unit,
     onDismissHomeError: () -> Unit,
-    onSimulateState: (ConnectionState) -> Unit,
-    onSetFakePairScenario: (FakePairScenario) -> Unit,
-    onSetFakeOpenFailure: (Failure?) -> Unit,
-    onSetFakeListFailure: (Failure?) -> Unit,
 ) {
     Scaffold(
         topBar = {
@@ -406,19 +393,6 @@ private fun HomeScreen(
                         isActiveHost = state.activeForward?.host == peer.label,
                         onOpen = { onOpenHost(peer.label) },
                         onRemove = { onRemoveHost(peer.label) },
-                    )
-                }
-            }
-
-            if (state.fakeControls != null) {
-                item {
-                    FakeSimulationCard(
-                        controls = state.fakeControls,
-                        hasActiveForward = state.forwardPhase == ForwardPhase.Active,
-                        onSimulateState = onSimulateState,
-                        onSetPairScenario = onSetFakePairScenario,
-                        onSetOpenFailure = onSetFakeOpenFailure,
-                        onSetListFailure = onSetFakeListFailure,
                     )
                 }
             }
@@ -655,13 +629,13 @@ private fun HostCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PairScreen(
     pairState: PairUiState,
     hasActiveForward: Boolean,
-    isFakeBackend: Boolean,
     onBack: () -> Unit,
+    onDisposeScreen: () -> Unit,
     onStopForward: () -> Unit,
     onSubmitInvitation: (invitation: String, label: String, hostIp: String) -> Unit,
     onConfirm: (Boolean) -> Unit,
@@ -669,10 +643,22 @@ private fun PairScreen(
     onTryAgain: () -> Unit,
 ) {
     var label by rememberSaveable { mutableStateOf("laptop") }
-    var hostIp by rememberSaveable { mutableStateOf("192.168.1.42") }
+    var hostIp by rememberSaveable { mutableStateOf("") }
     // Keep private invitation text out of saved instance state and clear it on submit/back.
     var manualInvitation by remember { mutableStateOf("") }
     var useCamera by rememberSaveable { mutableStateOf(false) }
+
+    BackHandler {
+        manualInvitation = ""
+        onBack()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            manualInvitation = ""
+            onDisposeScreen()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -872,43 +858,6 @@ private fun PairScreen(
                             Text("Verify invitation")
                         }
                     }
-
-                    if (isFakeBackend) {
-                        HorizontalDivider()
-                        Text(
-                            text = "Simulated invitations (fake backend)",
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    onSubmitInvitation("demo:${label.trim().ifEmpty { "laptop" }}", label, hostIp)
-                                },
-                                modifier = Modifier.testTag("fake_invite_valid"),
-                            ) {
-                                Text("Valid QR")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    onSubmitInvitation("${FakePortchime.PREFIX_EXPIRED}sample", label, hostIp)
-                                },
-                                modifier = Modifier.testTag("fake_invite_expired"),
-                            ) {
-                                Text("Expired QR")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    onSubmitInvitation("${FakePortchime.PREFIX_MISMATCH}sample", label, hostIp)
-                                },
-                                modifier = Modifier.testTag("fake_invite_mismatch"),
-                            ) {
-                                Text("Remote mismatch")
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1007,7 +956,6 @@ private fun HostServicesScreen(
     onStopForward: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onPairAgain: () -> Unit,
-    onRestoreFakeGrants: () -> Unit,
 ) {
     var useRelay by rememberSaveable(host) {
         mutableStateOf(initialRoute is Route.Relay)
@@ -1025,6 +973,8 @@ private fun HostServicesScreen(
         Route.Direct(directAddress.trim())
     }
     val lifecycleBusy = state.openingService != null || state.isStopping
+
+    BackHandler(onBack = onBack)
 
     Scaffold(
         topBar = {
@@ -1093,18 +1043,11 @@ private fun HostServicesScreen(
                                     .testTag("route_relay_input"),
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { onLoadServices(currentRoute) },
-                                modifier = Modifier.testTag("load_services_button"),
-                            ) {
-                                Text("Load services")
-                            }
-                            if (state.fakeControls != null) {
-                                TextButton(onClick = onRestoreFakeGrants) {
-                                    Text("Restore demo grants")
-                                }
-                            }
+                        Button(
+                            onClick = { onLoadServices(currentRoute) },
+                            modifier = Modifier.testTag("load_services_button"),
+                        ) {
+                            Text("Load services")
                         }
                     }
                 }
@@ -1340,153 +1283,6 @@ private fun ErrorCard(
             if (actionLabel != null && onAction != null) {
                 TextButton(onClick = onAction) {
                     Text(actionLabel)
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun FakeSimulationCard(
-    controls: FakeControlState,
-    hasActiveForward: Boolean,
-    onSimulateState: (ConnectionState) -> Unit,
-    onSetPairScenario: (FakePairScenario) -> Unit,
-    onSetOpenFailure: (Failure?) -> Unit,
-    onSetListFailure: (Failure?) -> Unit,
-) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("fake_controls_card"),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Simulated backend controls",
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                TextButton(onClick = { expanded = !expanded }) {
-                    Text(if (expanded) "Hide" else "Show")
-                }
-            }
-            if (expanded) {
-                Text(
-                    text = "Live connection state (requires an open forward)",
-                    style = MaterialTheme.typography.labelMedium,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        enabled = hasActiveForward,
-                        onClick = { onSimulateState(ConnectionState.Connecting) },
-                    ) { Text("Connecting") }
-                    OutlinedButton(
-                        enabled = hasActiveForward,
-                        onClick = { onSimulateState(ConnectionState.Direct) },
-                    ) { Text("Direct") }
-                    OutlinedButton(
-                        enabled = hasActiveForward,
-                        onClick = { onSimulateState(ConnectionState.Relayed) },
-                    ) { Text("Relayed") }
-                    OutlinedButton(
-                        enabled = hasActiveForward,
-                        onClick = { onSimulateState(ConnectionState.Failed(Failure.Revoked)) },
-                    ) { Text("Revoke service") }
-                    OutlinedButton(
-                        enabled = hasActiveForward,
-                        onClick = { onSimulateState(ConnectionState.Failed(Failure.DeviceRemoved)) },
-                    ) { Text("Remove device") }
-                }
-
-                HorizontalDivider()
-                Text(
-                    text = "Next open failure",
-                    style = MaterialTheme.typography.labelMedium,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val options = listOf(
-                        null to "None",
-                        Failure.PortInUse to "Port in use",
-                        Failure.Revoked to "Revoked",
-                        Failure.DeviceRemoved to "Device removed",
-                        Failure.Unavailable to "Unavailable",
-                        Failure.Busy to "Busy",
-                    )
-                    for ((failure, title) in options) {
-                        FilterChip(
-                            selected = controls.nextOpenFailure == failure,
-                            onClick = { onSetOpenFailure(failure) },
-                            label = { Text(title) },
-                        )
-                    }
-                }
-
-                HorizontalDivider()
-                Text(
-                    text = "Next pairing outcome",
-                    style = MaterialTheme.typography.labelMedium,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val pairOptions = listOf(
-                        FakePairScenario.Normal to "Normal",
-                        FakePairScenario.ExpiredOnScan to "Expired",
-                        FakePairScenario.ExpiredOnConfirm to "Expire on confirm",
-                        FakePairScenario.RemoteMismatch to "Remote mismatch",
-                        FakePairScenario.HostUnreachable to "Unreachable",
-                    )
-                    for ((scenario, title) in pairOptions) {
-                        FilterChip(
-                            selected = controls.pairScenario == scenario,
-                            onClick = { onSetPairScenario(scenario) },
-                            label = { Text(title) },
-                        )
-                    }
-                }
-
-                HorizontalDivider()
-                Text(
-                    text = "Next service list failure",
-                    style = MaterialTheme.typography.labelMedium,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val listOptions = listOf(
-                        null to "None",
-                        Failure.Unavailable to "Unavailable",
-                        Failure.DeviceRemoved to "Device removed",
-                        Failure.Busy to "Busy",
-                    )
-                    for ((failure, title) in listOptions) {
-                        FilterChip(
-                            selected = controls.nextListFailure == failure,
-                            onClick = { onSetListFailure(failure) },
-                            label = { Text(title) },
-                        )
-                    }
                 }
             }
         }

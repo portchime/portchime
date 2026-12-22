@@ -1,9 +1,6 @@
 package com.portchime.android
 
 import com.portchime.android.client.ClientValidation
-import com.portchime.android.fake.FakeControlState
-import com.portchime.android.fake.FakePairScenario
-import com.portchime.android.fake.FakePortchime
 import com.portchime.android.storage.FilePeerStore
 import com.portchime.android.storage.IdentityCheckResult
 import com.portchime.android.storage.IdentityLoadResult
@@ -116,7 +113,6 @@ data class AppUiState(
     val servicesState: ServicesUiState = ServicesUiState.Idle,
     val openingService: String? = null,
     val openError: ActionError? = null,
-    val fakeControls: FakeControlState? = null,
 )
 
 /**
@@ -137,9 +133,9 @@ class PortchimeController(
 
     private val lifecycleMutex = Mutex()
     private var stateCollectorJob: Job? = null
-    private var fakeControlsJob: Job? = null
     private var openJob: Job? = null
     private var pairJob: Job? = null
+    private var pairCancelJob: Job? = null
     private var servicesJob: Job? = null
 
     private var pairGeneration: Long = 0L
@@ -165,9 +161,9 @@ class PortchimeController(
 
     fun close() {
         stateCollectorJob?.cancel()
-        fakeControlsJob?.cancel()
         openJob?.cancel()
         pairJob?.cancel()
+        pairCancelJob?.cancel()
         servicesJob?.cancel()
     }
 
@@ -195,6 +191,7 @@ class PortchimeController(
         scope.launch {
             openJob?.cancelAndJoin()
             pairJob?.cancelAndJoin()
+            pairCancelJob?.join()
             servicesJob?.cancelAndJoin()
             lifecycleMutex.withLock {
                 val teardownFailure = withContext(ioDispatcher) {
@@ -304,8 +301,11 @@ class PortchimeController(
             return
         }
         val generation = ++pairGeneration
+        val priorCancel = pairCancelJob
         pairJob?.cancel()
         pairJob = scope.launch {
+            priorCancel?.join()
+            if (generation != pairGeneration) return@launch
             if (!ensureIdentityReadyForOperation()) return@launch
             _uiState.update { it.copy(pairState = PairUiState.Claiming) }
             try {
@@ -417,28 +417,30 @@ class PortchimeController(
     }
 
     fun cancelPairing() {
-        val hadPending = _uiState.value.forwardPhase == ForwardPhase.Idle &&
-            (_uiState.value.pairState is PairUiState.Claiming ||
-                _uiState.value.pairState is PairUiState.Comparing ||
-                _uiState.value.pairState is PairUiState.Confirming)
+        resetPairState()
+    }
+
+    /**
+     * Resets pairing UI state and cancels any pending comparison with the Mac so closing the
+     * pairing screen while the Mac is still waiting does not leave the comparison hanging.
+     */
+    fun resetPairState() {
+        val state = _uiState.value
+        val hadPending = state.forwardPhase == ForwardPhase.Idle &&
+            (state.pairState is PairUiState.Claiming ||
+                state.pairState is PairUiState.Comparing ||
+                state.pairState is PairUiState.Confirming)
         pairGeneration += 1
         pairJob?.cancel()
         pairJob = null
         _uiState.update { it.copy(pairState = PairUiState.Idle) }
         if (hadPending) {
-            scope.launch {
-                withContext(ioDispatcher) {
+            pairCancelJob = scope.launch {
+                withContext(NonCancellable + ioDispatcher) {
                     runCatching { client.stop() }
                 }
             }
         }
-    }
-
-    fun resetPairState() {
-        pairGeneration += 1
-        pairJob?.cancel()
-        pairJob = null
-        _uiState.update { it.copy(pairState = PairUiState.Idle) }
     }
 
     fun loadServices(host: String, route: Route) {
@@ -723,42 +725,6 @@ class PortchimeController(
         }
     }
 
-    // --- Fake backend simulation hooks (no-op when using real Rust client) ---
-
-    fun setFakePairScenario(scenario: FakePairScenario) {
-        (client as? FakePortchime)?.setPairScenario(scenario)
-    }
-
-    fun setFakeNextOpenFailure(failure: Failure?) {
-        (client as? FakePortchime)?.setNextOpenFailure(failure)
-    }
-
-    fun setFakeNextListFailure(failure: Failure?) {
-        (client as? FakePortchime)?.setNextListFailure(failure)
-    }
-
-    fun simulateConnectionState(next: ConnectionState) {
-        val fake = client as? FakePortchime ?: return
-        scope.launch {
-            withContext(ioDispatcher) {
-                fake.simulateConnectionState(next)
-            }
-        }
-    }
-
-    fun restoreSimulatedGrants(host: String) {
-        val fake = client as? FakePortchime ?: return
-        scope.launch {
-            withContext(ioDispatcher) {
-                fake.restoreSimulatedGrants(host)
-            }
-            val route = routeStore.getRoute(host)
-            if (route != null && _uiState.value.selectedHost == host) {
-                loadServices(host, route)
-            }
-        }
-    }
-
     private suspend fun stopClientLocked(): Boolean {
         _uiState.update {
             it.copy(
@@ -903,16 +869,6 @@ class PortchimeController(
                 }
                 if (stopService) {
                     serviceLauncher.stopForwardService()
-                }
-            }
-        }
-
-        fakeControlsJob?.cancel()
-        val fake = client as? FakePortchime
-        if (fake != null) {
-            fakeControlsJob = scope.launch {
-                fake.controls.collect { controls ->
-                    _uiState.update { it.copy(fakeControls = controls) }
                 }
             }
         }

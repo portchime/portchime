@@ -110,7 +110,7 @@ class FakePortchimeAndControllerTest {
 
     @Test
     fun pairingCoversMismatchExpiredAndSuccess() = runTest {
-        val (controller, _, _) = createController(this)
+        val (controller, fake, _) = createController(this)
         controller.initialize()
         advanceUntilIdle()
         assertEquals(IdentityStatus.Ready, controller.uiState.value.identityStatus)
@@ -133,7 +133,7 @@ class FakePortchimeAndControllerTest {
         assertTrue(controller.uiState.value.peers.isEmpty())
 
         // Remote mismatch (Mac declines during confirm(true))
-        controller.setFakePairScenario(FakePairScenario.RemoteMismatch)
+        fake.setPairScenario(FakePairScenario.RemoteMismatch)
         controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
         advanceUntilIdle()
         controller.confirmPairing(matches = true)
@@ -142,7 +142,7 @@ class FakePortchimeAndControllerTest {
         assertTrue(controller.uiState.value.peers.isEmpty())
 
         // Invitation expires while comparing
-        controller.setFakePairScenario(FakePairScenario.ExpiredOnConfirm)
+        fake.setPairScenario(FakePairScenario.ExpiredOnConfirm)
         controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
         advanceUntilIdle()
         controller.confirmPairing(matches = true)
@@ -150,7 +150,7 @@ class FakePortchimeAndControllerTest {
         assertEquals(Failure.Expired, (controller.uiState.value.pairState as PairUiState.Error).failure)
 
         // Successful pairing persists the host
-        controller.setFakePairScenario(FakePairScenario.Normal)
+        fake.setPairScenario(FakePairScenario.Normal)
         controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
         advanceUntilIdle()
         controller.confirmPairing(matches = true)
@@ -161,8 +161,30 @@ class FakePortchimeAndControllerTest {
     }
 
     @Test
+    fun resetPairStateCancelsPendingComparisonOnClient() = runTest {
+        val (controller, fake, _) = createController(this)
+        controller.initialize()
+        advanceUntilIdle()
+
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value.pairState is PairUiState.Comparing)
+
+        // Closing the pair screen calls resetPairState(), which must cancel the pending
+        // comparison on the client so the Mac stops waiting.
+        controller.resetPairState()
+        advanceUntilIdle()
+        assertEquals(PairUiState.Idle, controller.uiState.value.pairState)
+
+        val confirmAfterReset = runCatching { fake.confirm(true) }.exceptionOrNull()
+        assertTrue(confirmAfterReset is com.portchime.client.PortchimeException)
+        assertTrue(controller.uiState.value.peers.isEmpty())
+        controller.close()
+    }
+
+    @Test
     fun forwardLifecycleCoversAllStatesRevocationDeviceRemovalAndOpenFailure() = runTest {
-        val (controller, _, launcher) = createController(this)
+        val (controller, fake, launcher) = createController(this)
         controller.initialize()
         advanceUntilIdle()
 
@@ -179,7 +201,7 @@ class FakePortchimeAndControllerTest {
         assertTrue(loaded.services.any { it.name == "t3-code" })
 
         // Forward fails to open (port in use) -> foreground service is rolled back and stopped
-        controller.setFakeNextOpenFailure(Failure.PortInUse)
+        fake.setNextOpenFailure(Failure.PortInUse)
         controller.openForward("laptop", relay, "t3-code", "13773")
         advanceUntilIdle()
         assertNull(controller.uiState.value.activeForward)
@@ -195,17 +217,17 @@ class FakePortchimeAndControllerTest {
         assertEquals(ConnectionState.Relayed, controller.uiState.value.connectionState)
 
         // Transition across Connecting and Direct states without dropping active forward
-        controller.simulateConnectionState(ConnectionState.Connecting)
+        fake.simulateConnectionState(ConnectionState.Connecting)
         advanceUntilIdle()
         assertEquals(ConnectionState.Connecting, controller.uiState.value.connectionState)
         assertNotNull(controller.uiState.value.activeForward)
 
-        controller.simulateConnectionState(ConnectionState.Direct)
+        fake.simulateConnectionState(ConnectionState.Direct)
         advanceUntilIdle()
         assertEquals(ConnectionState.Direct, controller.uiState.value.connectionState)
 
         // Live service revocation stops forward and surfaces Revoked notice
-        controller.simulateConnectionState(ConnectionState.Failed(Failure.Revoked))
+        fake.simulateConnectionState(ConnectionState.Failed(Failure.Revoked))
         advanceUntilIdle()
         assertNull(controller.uiState.value.activeForward)
         assertEquals(ConnectionState.Failed(Failure.Revoked), controller.uiState.value.connectionState)
@@ -222,7 +244,7 @@ class FakePortchimeAndControllerTest {
         assertEquals(Forward("laptop", "web-preview", 18080), controller.uiState.value.activeForward)
 
         // Live device removal surfaces DeviceRemoved and blocks subsequent service list
-        controller.simulateConnectionState(ConnectionState.Failed(Failure.DeviceRemoved))
+        fake.simulateConnectionState(ConnectionState.Failed(Failure.DeviceRemoved))
         advanceUntilIdle()
         assertNull(controller.uiState.value.activeForward)
         assertEquals(Failure.DeviceRemoved, controller.uiState.value.lastTerminationNotice?.failure)

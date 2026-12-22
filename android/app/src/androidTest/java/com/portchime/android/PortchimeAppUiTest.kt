@@ -2,41 +2,99 @@ package com.portchime.android
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.portchime.android.fake.FakePortchime
+import com.portchime.android.storage.AndroidKeystoreCipher
+import com.portchime.android.storage.FilePeerStore
+import com.portchime.android.storage.KeystoreIdentityStore
+import com.portchime.android.storage.RoutePreferencesStore
+import com.portchime.android.ui.PortchimeRoot
+import com.portchime.android.ui.PortchimeTheme
+import com.portchime.client.Forward
+import org.junit.After
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class PortchimeAppUiTest {
     @get:Rule
-    val composeRule = createAndroidComposeRule<MainActivity>()
+    val composeRule = createComposeRule()
+
+    private lateinit var testDir: File
+    private lateinit var cipher: AndroidKeystoreCipher
+    private lateinit var controller: PortchimeController
+
+    @Before
+    fun setUp() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        testDir = File(context.cacheDir, "ui-test-${System.nanoTime()}").apply { mkdirs() }
+        cipher = AndroidKeystoreCipher("com.portchime.android.test.ui.wrap.v1").apply {
+            runCatching { deleteKey() }
+        }
+        val fake = FakePortchime(stepDelayMs = 25L)
+        controller = PortchimeController(
+            identityStore = KeystoreIdentityStore(File(testDir, "identity.bin"), cipher),
+            peerStore = FilePeerStore(File(testDir, "peers.tsv")),
+            routeStore = RoutePreferencesStore(File(testDir, "routes.properties")),
+            client = fake,
+            serviceLauncher = object : ForwardServiceLauncher {
+                override fun startForwardService(forward: Forward) = Unit
+                override fun stopForwardService() = Unit
+            },
+        )
+        controller.initialize()
+    }
+
+    @After
+    fun tearDown() {
+        controller.close()
+        runCatching { cipher.deleteKey() }
+        testDir.deleteRecursively()
+    }
 
     @Test
     fun pairCompareListOpenAndStopFlowWorksEndToEnd() {
-        // Wait for Keystore identity startup to finish.
+        composeRule.setContent {
+            PortchimeTheme {
+                PortchimeRoot(
+                    controller = controller,
+                    onRequestOpenForward = { host, route, service, portText ->
+                        controller.openForward(host, route, service, portText)
+                    },
+                    onOpenNotificationSettings = {},
+                )
+            }
+        }
+
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithTag("pair_mac_action").fetchSemanticsNodes().isNotEmpty()
         }
 
-        // Open pairing screen.
+        // Open pairing screen and enter expected Mac LAN IP.
         composeRule.onNodeWithTag("pair_mac_action").performClick()
+        composeRule.onNodeWithTag("pair_host_ip_input").performTextInput("192.168.1.42")
 
         // 1. Expired invitation surfaces an expired error.
-        composeRule.onNodeWithTag("fake_invite_expired").performClick()
+        composeRule.onNodeWithTag("pair_invitation_input").performTextInput("${FakePortchime.PREFIX_EXPIRED}sample")
+        composeRule.onNodeWithTag("pair_submit_button").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithTag("pair_error_card").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Invitation expired").assertIsDisplayed()
 
         // 2. Codes that do not match decline without saving.
-        composeRule.onNodeWithTag("fake_invite_valid").performClick()
+        composeRule.onNodeWithTag("pair_invitation_input").performTextInput("demo:laptop")
+        composeRule.onNodeWithTag("pair_submit_button").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithTag("comparison_code_text").fetchSemanticsNodes().isNotEmpty()
         }
@@ -46,7 +104,8 @@ class PortchimeAppUiTest {
         }
 
         // 3. Matching codes complete pairing and save the host.
-        composeRule.onNodeWithTag("fake_invite_valid").performClick()
+        composeRule.onNodeWithTag("pair_invitation_input").performTextInput("demo:laptop")
+        composeRule.onNodeWithTag("pair_submit_button").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithTag("codes_match_button").fetchSemanticsNodes().isNotEmpty()
         }
@@ -81,9 +140,5 @@ class PortchimeAppUiTest {
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithTag("active_forward_address").fetchSemanticsNodes().isEmpty()
         }
-
-        // Clean up the demo host so repeated test runs start cleanly.
-        val app = composeRule.activity.application as PortchimeApp
-        app.controller.removeLocalHost("laptop")
     }
 }

@@ -4,6 +4,11 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val rustRepoRoot = rootProject.file("..")
+val rustTargetDir = File(rustRepoRoot, "target/aarch64-linux-android/release")
+val rustArm64Lib = File(rustTargetDir, "libportchime_android.so")
+val stagedJniLibsDir = layout.buildDirectory.dir("generated/jniLibs")
+
 android {
     namespace = "com.portchime.android"
     compileSdk = 35
@@ -16,6 +21,24 @@ android {
         versionName = "0.1.0-alpha"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            java.srcDir(rootProject.file("../crates/portchime-android/java"))
+            jniLibs.srcDir(stagedJniLibsDir)
+        }
+        getByName("test") {
+            java.srcDir("src/testShared/java")
+        }
+        getByName("androidTest") {
+            java.srcDir("src/testShared/java")
+            java.srcDir(rootProject.file("../crates/portchime-android/androidTest"))
+        }
     }
 
     buildTypes {
@@ -47,6 +70,97 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+val buildRustAndroidArm64 = tasks.register<Exec>("buildRustAndroidArm64") {
+    description = "Builds the portchime-android arm64 Rust library with the android feature."
+    group = "build"
+    workingDir = rustRepoRoot
+
+    doFirst {
+        val sdkDir = android.sdkDirectory
+        val ndkVersion = "27.1.12297006"
+        val prebuiltRoot = File(sdkDir, "ndk/$ndkVersion/toolchains/llvm/prebuilt")
+        val hostPrebuilt = listOf("darwin-x86_64", "darwin-arm64", "linux-x86_64")
+            .map { File(prebuiltRoot, "$it/bin") }
+            .firstOrNull { File(it, "aarch64-linux-android29-clang").isFile }
+            ?: throw GradleException(
+                "Android NDK $ndkVersion clang toolchain not found under ${prebuiltRoot.absolutePath}. " +
+                    "Install NDK $ndkVersion (see crates/portchime-android/README.md).",
+            )
+
+        val clang = File(hostPrebuilt, "aarch64-linux-android29-clang").absolutePath
+        val ar = File(hostPrebuilt, "llvm-ar").absolutePath
+
+        val home = System.getProperty("user.home")
+        val cargoBin = File(home, ".cargo/bin")
+        val currentPath = System.getenv("PATH").orEmpty()
+        val combinedPath = if (cargoBin.isDirectory) {
+            "${cargoBin.absolutePath}${File.pathSeparator}$currentPath"
+        } else {
+            currentPath
+        }
+        val rustup = combinedPath
+            .split(File.pathSeparatorChar)
+            .map { File(it, "rustup") }
+            .firstOrNull { it.isFile && it.canExecute() }
+            ?: throw GradleException(
+                "rustup was not found on PATH or in ${cargoBin.absolutePath}. " +
+                    "Install rustup and toolchain 1.100.1 with target aarch64-linux-android " +
+                    "(see crates/portchime-android/README.md).",
+            )
+
+        environment("PATH", combinedPath)
+        environment("CC_aarch64_linux_android", clang)
+        environment("AR_aarch64_linux_android", ar)
+        environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang)
+
+        commandLine(
+            rustup.absolutePath,
+            "run",
+            "1.100.1",
+            "cargo",
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            "aarch64-linux-android",
+            "-p",
+            "portchime-android",
+            "--features",
+            "android",
+        )
+    }
+}
+
+val stageRustAndroidArm64 = tasks.register("stageRustAndroidArm64") {
+    description = "Verifies and stages libportchime_android.so for arm64-v8a packaging."
+    group = "build"
+    dependsOn(buildRustAndroidArm64)
+    outputs.dir(stagedJniLibsDir)
+    outputs.upToDateWhen { false }
+
+    doLast {
+        val destDir = stagedJniLibsDir.get().asFile.resolve("arm64-v8a")
+        val destFile = File(destDir, "libportchime_android.so")
+        if (!rustArm64Lib.isFile || rustArm64Lib.length() == 0L) {
+            destFile.delete()
+            throw GradleException(
+                "Missing native library: ${rustArm64Lib.absolutePath}. " +
+                    "Build portchime-android for aarch64-linux-android as documented in crates/portchime-android/README.md.",
+            )
+        }
+        destDir.mkdirs()
+        rustArm64Lib.copyTo(destFile, overwrite = true)
+    }
+}
+
+tasks.matching {
+    it.name == "mergeDebugJniLibFolders" ||
+        it.name == "mergeReleaseJniLibFolders" ||
+        it.name == "mergeDebugAndroidTestJniLibFolders"
+}.configureEach {
+    dependsOn(stageRustAndroidArm64)
 }
 
 dependencies {
