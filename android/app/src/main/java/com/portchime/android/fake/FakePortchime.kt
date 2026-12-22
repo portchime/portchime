@@ -51,10 +51,10 @@ class FakePortchime(
     val controls: StateFlow<FakeControlState> = _controls.asStateFlow()
 
     private var started = false
-    private var identityCopy: ByteArray? = null
     private var peerStore: PeerStore? = null
     private var pendingPair: PendingPair? = null
     private var activeForward: Forward? = null
+    private var nextStopFailure: Failure? = null
 
     private val hostServices = mutableMapOf<String, MutableList<String>>()
     private val revokedServices = mutableMapOf<String, MutableSet<String>>()
@@ -72,8 +72,6 @@ class FakePortchime(
             throw PortchimeException(Failure.InvalidInput, "Identity must be 32 non-zero bytes.")
         }
         mutex.withLock {
-            identityCopy?.fill(0)
-            identityCopy = identity.copyOf()
             peerStore = peers
             pendingPair = null
             activeForward = null
@@ -274,10 +272,19 @@ class FakePortchime(
 
     override suspend fun stop() {
         mutex.withLock {
+            val injectedStop = nextStopFailure
+            if (injectedStop != null) {
+                nextStopFailure = null
+                throw PortchimeException(injectedStop, "Simulated teardown failure.")
+            }
             pendingPair = null
             activeForward = null
             _state.value = ConnectionState.Offline
         }
+    }
+
+    fun setNextStopFailure(failure: Failure?) {
+        nextStopFailure = failure
     }
 
     // --- Interactive test & demo controls (fake mode only) ---

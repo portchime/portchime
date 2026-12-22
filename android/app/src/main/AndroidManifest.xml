@@ -40,8 +40,11 @@
         <!--
             Uses specialUse rather than dataSync because Android 15 caps dataSync
             at six hours per 24-hour window and a forward must stay open across
-            an active work session. Does not use connectedDevice because no
-            Bluetooth, NFC, USB, or CompanionDeviceManager peripheral is involved.
+            an active work session. Does not use connectedDevice because, while
+            Android mentions network-connected peripherals under connectedDevice,
+            that type requires CompanionDeviceManager or Bluetooth/USB/NFC
+            prerequisites that Portchime does not use. Note that Google Play
+            distribution requires Play Console review of the specialUse subtype.
         -->
         <service
             android:name=".service.ForwardForegroundService"

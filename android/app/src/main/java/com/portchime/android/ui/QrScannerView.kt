@@ -25,7 +25,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -107,21 +106,22 @@ fun QrScannerView(
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context) }
-    val executor = remember { Executors.newSingleThreadExecutor() }
-    val delivered = remember { AtomicBoolean(false) }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            executor.shutdown()
-        }
-    }
+    DisposableEffect(lifecycleOwner) {
+        val executor = Executors.newSingleThreadExecutor()
+        val delivered = AtomicBoolean(false)
+        val disposed = AtomicBoolean(false)
+        var boundProvider: ProcessCameraProvider? = null
+        var boundPreview: Preview? = null
+        var boundAnalysis: ImageAnalysis? = null
 
-    LaunchedEffect(lifecycleOwner) {
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener(
             {
+                if (disposed.get()) return@addListener
                 try {
                     val provider = providerFuture.get()
+                    if (disposed.get()) return@addListener
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
@@ -129,26 +129,45 @@ fun QrScannerView(
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                     val decoder = QrFrameDecoder { text ->
-                        if (delivered.compareAndSet(false, true)) {
+                        if (!disposed.get() && delivered.compareAndSet(false, true)) {
                             ContextCompat.getMainExecutor(context).execute {
-                                onScanned(text)
+                                if (!disposed.get()) {
+                                    onScanned(text)
+                                }
                             }
                         }
                     }
                     analysis.setAnalyzer(executor, decoder)
-                    provider.unbindAll()
                     provider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
                         analysis,
                     )
+                    boundProvider = provider
+                    boundPreview = preview
+                    boundAnalysis = analysis
                 } catch (_: Exception) {
-                    cameraError = "Could not open camera. Switch to manual invitation entry below."
+                    if (!disposed.get()) {
+                        cameraError = "Could not open camera. Switch to manual invitation entry below."
+                    }
                 }
             },
             ContextCompat.getMainExecutor(context),
         )
+
+        onDispose {
+            disposed.set(true)
+            boundAnalysis?.clearAnalyzer()
+            val toUnbind = listOfNotNull(boundPreview, boundAnalysis)
+            if (toUnbind.isNotEmpty()) {
+                runCatching { boundProvider?.unbind(*toUnbind.toTypedArray()) }
+            }
+            boundPreview = null
+            boundAnalysis = null
+            boundProvider = null
+            executor.shutdown()
+        }
     }
 
     Box(

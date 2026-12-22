@@ -14,9 +14,13 @@ import com.portchime.client.Route
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -38,8 +42,13 @@ class FakePortchimeAndControllerTest {
     private class RecordingServiceLauncher : ForwardServiceLauncher {
         val started = mutableListOf<Forward>()
         var stopCount = 0
+        var failNextStart = false
 
         override fun startForwardService(forward: Forward) {
+            if (failNextStart) {
+                failNextStart = false
+                throw IllegalStateException("Foreground service start disallowed")
+            }
             started.add(forward)
         }
 
@@ -83,9 +92,10 @@ class FakePortchimeAndControllerTest {
         testScope: TestScope,
         cipher: TestCipher = TestCipher(),
         launcher: RecordingServiceLauncher = RecordingServiceLauncher(),
+        stepDelayMs: Long = 0L,
     ): Triple<PortchimeController, FakePortchime, RecordingServiceLauncher> {
         val dispatcher = StandardTestDispatcher(testScope.testScheduler)
-        val fake = FakePortchime(stepDelayMs = 0L)
+        val fake = FakePortchime(stepDelayMs = stepDelayMs)
         val controller = PortchimeController(
             identityStore = KeystoreIdentityStore(File(tempFolder.root, "identity.bin"), cipher),
             peerStore = FilePeerStore(File(tempFolder.root, "peers.tsv")),
@@ -162,30 +172,33 @@ class FakePortchimeAndControllerTest {
         advanceUntilIdle()
 
         val relay = Route.Relay("https://relay.example.com")
+        controller.selectHost("laptop")
         controller.loadServices("laptop", relay)
         advanceUntilIdle()
         val loaded = controller.uiState.value.servicesState as ServicesUiState.Loaded
         assertTrue(loaded.services.any { it.name == "t3-code" })
 
-        // Forward fails to open (port in use) -> foreground service must not start
+        // Forward fails to open (port in use) -> foreground service is rolled back and stopped
         controller.setFakeNextOpenFailure(Failure.PortInUse)
         controller.openForward("laptop", relay, "t3-code", "13773")
         advanceUntilIdle()
         assertNull(controller.uiState.value.activeForward)
+        assertEquals(ForwardPhase.Idle, controller.uiState.value.forwardPhase)
         assertEquals(Failure.PortInUse, controller.uiState.value.openError?.failure)
-        assertTrue(launcher.started.isEmpty())
+        assertEquals(1, launcher.stopCount)
 
         // Open over relay succeeds and starts foreground service
         controller.openForward("laptop", relay, "t3-code", "13773")
         advanceUntilIdle()
         assertEquals(Forward("laptop", "t3-code", 13773), controller.uiState.value.activeForward)
+        assertEquals(ForwardPhase.Active, controller.uiState.value.forwardPhase)
         assertEquals(ConnectionState.Relayed, controller.uiState.value.connectionState)
-        assertEquals(1, launcher.started.size)
 
-        // Transition across Connecting and Direct states
+        // Transition across Connecting and Direct states without dropping active forward
         controller.simulateConnectionState(ConnectionState.Connecting)
         advanceUntilIdle()
         assertEquals(ConnectionState.Connecting, controller.uiState.value.connectionState)
+        assertNotNull(controller.uiState.value.activeForward)
 
         controller.simulateConnectionState(ConnectionState.Direct)
         advanceUntilIdle()
@@ -221,30 +234,181 @@ class FakePortchimeAndControllerTest {
     }
 
     @Test
-    fun deletedKeystoreKeyStopsStartupUntilExplicitReset() = runTest {
+    fun failedForegroundServiceStartAbortsBeforeOpeningClient() = runTest {
+        val launcher = RecordingServiceLauncher()
+        val (controller, fake, _) = createController(this, launcher = launcher)
+        controller.initialize()
+        advanceUntilIdle()
+
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+
+        launcher.failNextStart = true
+        controller.openForward("laptop", Route.Relay("https://relay.example.com"), "t3-code", "13773")
+        advanceUntilIdle()
+
+        assertNull(controller.uiState.value.activeForward)
+        assertEquals(ForwardPhase.Idle, controller.uiState.value.forwardPhase)
+        assertEquals(ConnectionState.Offline, fake.state.value)
+        assertEquals(Failure.Unavailable, controller.uiState.value.openError?.failure)
+        controller.close()
+    }
+
+    @Test
+    fun stopDuringDelayedOpenCancelsAndNeverPublishesActiveForward() = runTest {
+        val (controller, fake, launcher) = createController(this, stepDelayMs = 100L)
+        controller.initialize()
+        advanceUntilIdle()
+
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+
+        controller.openForward("laptop", Route.Relay("https://relay.example.com"), "t3-code", "13773")
+        advanceTimeBy(30L)
+        runCurrent()
+        assertEquals(ForwardPhase.Opening, controller.uiState.value.forwardPhase)
+
+        // Stop while client.open is still suspended in flight
+        val stopped = controller.stopForwardAndAwait()
+        advanceUntilIdle()
+
+        assertTrue(stopped)
+        assertNull(controller.uiState.value.activeForward)
+        assertEquals(ForwardPhase.Idle, controller.uiState.value.forwardPhase)
+        assertEquals(ConnectionState.Offline, fake.state.value)
+        assertTrue(launcher.stopCount >= 1)
+        controller.close()
+    }
+
+    @Test
+    fun failedClientStopSurfacesErrorAndPreservesActiveForward() = runTest {
+        val (controller, fake, launcher) = createController(this)
+        controller.initialize()
+        advanceUntilIdle()
+
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+
+        controller.openForward("laptop", Route.Relay("https://relay.example.com"), "t3-code", "13773")
+        advanceUntilIdle()
+        val stopsBefore = launcher.stopCount
+
+        fake.setNextStopFailure(Failure.Internal)
+        val firstAttempt = controller.stopForwardAndAwait()
+        assertFalse(firstAttempt)
+        assertNotNull(controller.uiState.value.activeForward)
+        assertNotNull(controller.uiState.value.stopError)
+        assertEquals(stopsBefore, launcher.stopCount)
+
+        // Retrying stop succeeds and clears error + foreground service
+        val retryAttempt = controller.stopForwardAndAwait()
+        assertTrue(retryAttempt)
+        assertNull(controller.uiState.value.activeForward)
+        assertNull(controller.uiState.value.stopError)
+        assertEquals(stopsBefore + 1, launcher.stopCount)
+        controller.close()
+    }
+
+    @Test
+    fun cancelledPairingAndHostSwitchDiscardStaleResponses() = runTest {
+        val (controller, _, _) = createController(this, stepDelayMs = 100L)
+        controller.initialize()
+        advanceUntilIdle()
+
+        // Start pairing and cancel before pair() completes
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceTimeBy(30L)
+        runCurrent()
+        controller.cancelPairing()
+        advanceUntilIdle()
+        assertEquals(PairUiState.Idle, controller.uiState.value.pairState)
+
+        // Pair two hosts so we can test host switching during a slow service list
+        controller.startPairing("demo:host-a", "host-a", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+        controller.startPairing("demo:host-b", "host-b", "192.168.1.43")
+        advanceUntilIdle()
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+
+        val relay = Route.Relay("https://relay.example.com")
+        controller.selectHost("host-a")
+        controller.loadServices("host-a", relay)
+        advanceTimeBy(30L)
+        runCurrent()
+
+        // Switch to host-b before host-a's response finishes
+        controller.selectHost("host-b")
+        advanceUntilIdle()
+        assertEquals("host-b", controller.uiState.value.selectedHost)
+        assertEquals(ServicesUiState.Idle, controller.uiState.value.servicesState)
+        controller.close()
+    }
+
+    @Test
+    fun midProcessKeystoreDeletionStopsActiveForwardAndBlocksOperations() = runTest {
+        val cipher = TestCipher()
+        val (controller, fake, launcher) = createController(this, cipher = cipher)
+        controller.initialize()
+        advanceUntilIdle()
+
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+
+        controller.openForward("laptop", Route.Relay("https://relay.example.com"), "t3-code", "13773")
+        advanceUntilIdle()
+        assertNotNull(controller.uiState.value.activeForward)
+
+        // Delete wrapping key while process is still alive and resume/check integrity
+        cipher.deleteKey()
+        controller.verifyIdentityIntegrity()
+        advanceUntilIdle()
+
+        assertTrue(controller.uiState.value.identityStatus is IdentityStatus.KeyUnavailable)
+        assertNull(controller.uiState.value.activeForward)
+        assertEquals(ConnectionState.Offline, fake.state.value)
+        assertTrue(launcher.stopCount >= 1)
+
+        // Explicit reset clears old peers and restores Ready state
+        controller.resetIdentityAndRestart()
+        advanceUntilIdle()
+        assertEquals(IdentityStatus.Ready, controller.uiState.value.identityStatus)
+        assertTrue(controller.uiState.value.peers.isEmpty())
+        controller.close()
+    }
+
+    @Test
+    fun corruptPeerStoreOffersRecoverableRetryInsteadOfForcedIdentityReset() = runTest {
         val cipher = TestCipher()
         val (first, _, _) = createController(this, cipher = cipher)
         first.initialize()
         advanceUntilIdle()
-        first.startPairing("demo:laptop", "laptop", "192.168.1.42")
-        advanceUntilIdle()
-        first.confirmPairing(true)
-        advanceUntilIdle()
-        assertEquals(1, first.uiState.value.peers.size)
         first.close()
 
-        // Simulate removed Android Keystore wrapping key on next app launch
-        cipher.deleteKey()
+        // Corrupt peers.tsv while keeping identity.bin and Keystore key valid
+        val peerFile = File(tempFolder.root, "peers.tsv")
+        peerFile.writeText("not-a-valid-line\n")
+
         val (second, _, _) = createController(this, cipher = cipher)
         second.initialize()
         advanceUntilIdle()
-        assertTrue(second.uiState.value.identityStatus is IdentityStatus.KeyUnavailable)
+        assertTrue(second.uiState.value.identityStatus is IdentityStatus.RecoverableError)
 
-        // Explicit reset clears old peers and creates a fresh working identity
-        second.resetIdentityAndRestart()
+        // Repairing the file and retrying recovers without destroying the identity
+        peerFile.delete()
+        second.retryInitialize()
         advanceUntilIdle()
         assertEquals(IdentityStatus.Ready, second.uiState.value.identityStatus)
-        assertTrue(second.uiState.value.peers.isEmpty())
         second.close()
     }
 }

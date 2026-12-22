@@ -36,6 +36,14 @@ class PortchimeException(
     message: String = failure.name,
 ) : Exception(message)
 
+/**
+ * State of the active forward.
+ *
+ * Recoverable path loss (such as sleep or switching networks) keeps the local
+ * loopback listener bound and reports [Connecting] while reconnecting.
+ * [Failed] is terminal and is emitted only after the client has closed the
+ * loopback listener. [Offline] is emitted when no forward is open or after [Portchime.stop].
+ */
 sealed interface ConnectionState {
     data object Offline : ConnectionState
     data object Connecting : ConnectionState

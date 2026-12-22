@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.portchime.android.ForwardPhase
 import com.portchime.android.MainActivity
 import com.portchime.android.PortchimeApp
 import com.portchime.android.PortchimeController
@@ -36,6 +37,7 @@ import kotlinx.coroutines.launch
 class ForwardForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
+    private var stopJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -46,19 +48,57 @@ class ForwardForegroundService : Service() {
         val controller = (application as PortchimeApp).controller
         when (intent?.action) {
             ACTION_STOP -> {
-                controller.stopForward()
-                stopSelfCleanly()
+                val active = controller.uiState.value.activeForward
+                if (active != null) {
+                    val stoppingNotification = buildForwardNotification(
+                        forward = active,
+                        state = controller.uiState.value.connectionState,
+                        phase = ForwardPhase.Stopping,
+                        stopError = null,
+                    )
+                    ServiceCompat.startForeground(
+                        this,
+                        FOREGROUND_NOTIFICATION_ID,
+                        stoppingNotification,
+                        foregroundServiceType(),
+                    )
+                }
+                stopJob?.cancel()
+                stopJob = serviceScope.launch {
+                    val stopped = controller.stopForwardAndAwait()
+                    if (stopped) {
+                        stopSelfCleanly()
+                    } else {
+                        val current = controller.uiState.value
+                        val stillActive = current.activeForward
+                        if (stillActive != null) {
+                            updateNotification(
+                                buildForwardNotification(
+                                    forward = stillActive,
+                                    state = current.connectionState,
+                                    phase = current.forwardPhase,
+                                    stopError = current.stopError,
+                                ),
+                            )
+                        } else {
+                            stopSelfCleanly()
+                        }
+                    }
+                }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val forward = controller.uiState.value.activeForward ?: forwardFromIntent(intent)
+                val uiState = controller.uiState.value
+                val forward = uiState.activeForward ?: forwardFromIntent(intent)
                 if (forward == null) {
                     stopSelfCleanly()
                     return START_NOT_STICKY
                 }
                 val notification = buildForwardNotification(
                     forward = forward,
-                    state = controller.uiState.value.connectionState,
+                    state = uiState.connectionState,
+                    phase = uiState.forwardPhase,
+                    stopError = uiState.stopError,
                 )
                 ServiceCompat.startForeground(
                     this,
@@ -78,12 +118,15 @@ class ForwardForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         val controller = (application as? PortchimeApp)?.controller
-        controller?.stopForward()
-        stopSelfCleanly()
+        serviceScope.launch {
+            controller?.stopForwardAndAwait()
+            stopSelfCleanly()
+        }
     }
 
     override fun onDestroy() {
         observerJob?.cancel()
+        stopJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -96,9 +139,16 @@ class ForwardForegroundService : Service() {
         observerJob = serviceScope.launch {
             controller.uiState.collect { uiState ->
                 val active = uiState.activeForward
-                if (active != null) {
+                if (active != null && uiState.forwardPhase != ForwardPhase.Idle) {
                     lastKnownForward = active
-                    updateNotification(buildForwardNotification(active, uiState.connectionState))
+                    updateNotification(
+                        buildForwardNotification(
+                            forward = active,
+                            state = uiState.connectionState,
+                            phase = uiState.forwardPhase,
+                            stopError = uiState.stopError,
+                        ),
+                    )
                     return@collect
                 }
                 when (val connection = uiState.connectionState) {
@@ -107,7 +157,9 @@ class ForwardForegroundService : Service() {
                         stopSelfCleanly()
                     }
                     ConnectionState.Offline -> {
-                        stopSelfCleanly()
+                        if (uiState.forwardPhase == ForwardPhase.Idle) {
+                            stopSelfCleanly()
+                        }
                     }
                     else -> Unit
                 }
@@ -142,7 +194,12 @@ class ForwardForegroundService : Service() {
         manager.createNotificationChannel(alertChannel)
     }
 
-    private fun buildForwardNotification(forward: Forward, state: ConnectionState): Notification {
+    private fun buildForwardNotification(
+        forward: Forward,
+        state: ConnectionState,
+        phase: ForwardPhase,
+        stopError: String?,
+    ): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
@@ -160,22 +217,35 @@ class ForwardForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val statusLabel = when (state) {
-            ConnectionState.Direct -> "Direct"
-            ConnectionState.Relayed -> "Relayed"
-            ConnectionState.Connecting -> "Connecting"
-            ConnectionState.Offline -> "Stopped"
-            is ConnectionState.Failed -> "Failed"
+        val statusLabel = when {
+            phase == ForwardPhase.Stopping -> "Stopping..."
+            stopError != null -> "Stop failed - retry"
+            phase == ForwardPhase.Opening -> "Connecting"
+            state == ConnectionState.Direct -> "Direct"
+            state == ConnectionState.Relayed -> "Relayed"
+            state == ConnectionState.Connecting -> "Connecting"
+            state == ConnectionState.Offline -> "Stopped"
+            state is ConnectionState.Failed -> "Failed"
+            else -> "Active"
         }
 
-        // Keep notification content free of keys, invitations, or remote addresses.
+        val publicNotification = NotificationCompat.Builder(this, CHANNEL_FORWARD)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText("Port forward active")
+            .setOngoing(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .build()
+
+        // Keep lock-screen notification redacted via VISIBILITY_PRIVATE and publicVersion.
         return NotificationCompat.Builder(this, CHANNEL_FORWARD)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("${forward.service} on ${forward.host} ($statusLabel)")
             .setContentText("127.0.0.1:${forward.port}")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setContentIntent(openAppIntent)
             .addAction(
@@ -207,11 +277,19 @@ class ForwardForegroundService : Service() {
             else -> "Forward stopped"
         }
         val body = PortchimeController.terminationMessage(forward.host, forward.service, reason)
+        val publicAlert = NotificationCompat.Builder(this, CHANNEL_ALERT)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText("Forward stopped")
+            .setAutoCancel(true)
+            .build()
         val alert = NotificationCompat.Builder(this, CHANNEL_ALERT)
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicAlert)
             .setAutoCancel(true)
             .setContentIntent(openAppIntent)
             .build()

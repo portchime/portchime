@@ -59,29 +59,31 @@ class KeystoreIdentityStoreTest {
         val cipher = InMemoryAesGcmCipher()
         val store = KeystoreIdentityStore(file, cipher)
 
-        val first = store.loadOrCreate() as IdentityLoadResult.Ready
+        val first = store.loadOrCreate(hasExistingPeers = false) as IdentityLoadResult.Ready
         assertTrue(first.createdNew)
         assertEquals(32, first.seed.size)
         assertTrue(file.exists())
+        assertEquals(IdentityCheckResult.Available, store.verifyAvailable())
 
-        val second = store.loadOrCreate() as IdentityLoadResult.Ready
+        val second = store.loadOrCreate(hasExistingPeers = false) as IdentityLoadResult.Ready
         assertFalse(second.createdNew)
         assertArrayEquals(first.seed, second.seed)
     }
 
     @Test
-    fun missingWrappingKeyRefusesSilentReplacement() {
+    fun missingWrappingKeyRefusesSilentReplacementAndIsDetectedByVerify() {
         val file = File(tempFolder.root, "identity.bin")
         val cipher = InMemoryAesGcmCipher()
         val store = KeystoreIdentityStore(file, cipher)
 
-        val created = store.loadOrCreate() as IdentityLoadResult.Ready
+        val created = store.loadOrCreate(hasExistingPeers = false) as IdentityLoadResult.Ready
         val originalBlob = file.readBytes()
 
         cipher.deleteKey()
 
-        val result = store.loadOrCreate()
-        assertTrue(result is IdentityLoadResult.Unavailable)
+        assertTrue(store.verifyAvailable() is IdentityCheckResult.KeyLost)
+        val result = store.loadOrCreate(hasExistingPeers = false)
+        assertTrue(result is IdentityLoadResult.KeyLost)
         assertArrayEquals(originalBlob, file.readBytes())
 
         val reset = store.resetAndCreate() as IdentityLoadResult.Ready
@@ -90,18 +92,37 @@ class KeystoreIdentityStoreTest {
     }
 
     @Test
+    fun missingIdentityFileWithExistingPeersOrKeyRefusesSilentCreation() {
+        val file = File(tempFolder.root, "identity.bin")
+        val cipher = InMemoryAesGcmCipher()
+        val store = KeystoreIdentityStore(file, cipher)
+
+        store.loadOrCreate(hasExistingPeers = false) as IdentityLoadResult.Ready
+        assertTrue(file.delete())
+
+        // Keystore key still exists while identity.bin is gone.
+        assertTrue(store.loadOrCreate(hasExistingPeers = false) is IdentityLoadResult.KeyLost)
+        assertFalse(file.exists())
+
+        // Even if the key is gone too, existing peers must block silent creation.
+        cipher.deleteKey()
+        assertTrue(store.loadOrCreate(hasExistingPeers = true) is IdentityLoadResult.KeyLost)
+        assertFalse(file.exists())
+    }
+
+    @Test
     fun tamperedCiphertextFailsAuthenticationWithoutReplacingFile() {
         val file = File(tempFolder.root, "identity.bin")
         val cipher = InMemoryAesGcmCipher()
         val store = KeystoreIdentityStore(file, cipher)
 
-        store.loadOrCreate() as IdentityLoadResult.Ready
+        store.loadOrCreate(hasExistingPeers = false) as IdentityLoadResult.Ready
         val tampered = file.readBytes()
         tampered[tampered.lastIndex] = (tampered[tampered.lastIndex].toInt() xor 0xFF).toByte()
         file.writeBytes(tampered)
 
-        val result = store.loadOrCreate()
-        assertTrue(result is IdentityLoadResult.Unavailable)
+        val result = store.loadOrCreate(hasExistingPeers = false)
+        assertTrue(result is IdentityLoadResult.KeyLost)
         assertArrayEquals(tampered, file.readBytes())
     }
 }

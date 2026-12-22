@@ -1,5 +1,7 @@
 package com.portchime.android.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -46,8 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.portchime.android.ActionError
 import com.portchime.android.AppUiState
+import com.portchime.android.ForwardPhase
 import com.portchime.android.IdentityStatus
 import com.portchime.android.PairUiState
 import com.portchime.android.PortchimeController
@@ -82,7 +83,8 @@ enum class Screen {
 @Composable
 fun PortchimeRoot(
     controller: PortchimeController,
-    onRequestNotificationPermission: () -> Unit,
+    onRequestOpenForward: (host: String, route: Route, service: String, portText: String) -> Unit,
+    onOpenNotificationSettings: () -> Unit,
 ) {
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
@@ -97,9 +99,24 @@ fun PortchimeRoot(
                 }
             }
         }
-        is IdentityStatus.KeyUnavailable -> {
-            IdentityUnavailableScreen(
+        is IdentityStatus.RecoverableError -> {
+            IdentityErrorScreen(
+                title = "Could not start Portchime",
                 reason = identity.reason,
+                allowRetry = true,
+                onRetry = controller::retryInitialize,
+                onResetIdentity = {
+                    controller.resetIdentityAndRestart()
+                    screen = Screen.Home
+                },
+            )
+        }
+        is IdentityStatus.KeyUnavailable -> {
+            IdentityErrorScreen(
+                title = "Client identity unavailable",
+                reason = identity.reason,
+                allowRetry = false,
+                onRetry = {},
                 onResetIdentity = {
                     controller.resetIdentityAndRestart()
                     screen = Screen.Home
@@ -121,6 +138,7 @@ fun PortchimeRoot(
                     onRemoveHost = controller::removeLocalHost,
                     onStopForward = controller::stopForward,
                     onDismissNotice = controller::dismissTerminationNotice,
+                    onDismissHomeError = controller::dismissHomeError,
                     onSimulateState = controller::simulateConnectionState,
                     onSetFakePairScenario = controller::setFakePairScenario,
                     onSetFakeOpenFailure = controller::setFakeNextOpenFailure,
@@ -128,7 +146,7 @@ fun PortchimeRoot(
                 )
                 Screen.Pair -> PairScreen(
                     pairState = uiState.pairState,
-                    hasActiveForward = uiState.activeForward != null,
+                    hasActiveForward = uiState.forwardPhase != ForwardPhase.Idle,
                     isFakeBackend = uiState.fakeControls != null,
                     onBack = {
                         controller.cancelPairing()
@@ -139,11 +157,8 @@ fun PortchimeRoot(
                         controller.startPairing(invitation, label, hostIp)
                     },
                     onConfirm = controller::confirmPairing,
-                    onOpenPairedHost = { label, hostIp ->
+                    onOpenPairedHost = { label ->
                         controller.selectHost(label)
-                        if (controller.savedRouteFor(label) == null && hostIp.isNotBlank()) {
-                            controller.saveRoutePreference(label, Route.Direct("$hostIp:4242"))
-                        }
                         controller.resetPairState()
                         screen = Screen.HostServices
                     },
@@ -165,10 +180,10 @@ fun PortchimeRoot(
                             },
                             onLoadServices = { route -> controller.loadServices(host, route) },
                             onOpenService = { route, service, portText ->
-                                onRequestNotificationPermission()
-                                controller.openForward(host, route, service, portText)
+                                onRequestOpenForward(host, route, service, portText)
                             },
                             onStopForward = controller::stopForward,
+                            onOpenNotificationSettings = onOpenNotificationSettings,
                             onPairAgain = {
                                 controller.resetPairState()
                                 screen = Screen.Pair
@@ -184,8 +199,11 @@ fun PortchimeRoot(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun IdentityUnavailableScreen(
+private fun IdentityErrorScreen(
+    title: String,
     reason: String,
+    allowRetry: Boolean,
+    onRetry: () -> Unit,
     onResetIdentity: () -> Unit,
 ) {
     var confirmReset by remember { mutableStateOf(false) }
@@ -210,7 +228,7 @@ private fun IdentityUnavailableScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "Client identity unavailable",
+                        text = title,
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                     )
@@ -221,18 +239,37 @@ private fun IdentityUnavailableScreen(
                     )
                 }
             }
-            Text(
-                text = "Portchime will not silently generate a replacement key. Resetting clears saved hosts on this phone so you can pair again with a new identity.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Button(
-                onClick = { confirmReset = true },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.error,
-                ),
-                modifier = Modifier.testTag("reset_identity_button"),
-            ) {
-                Text("Reset identity and pair again")
+            if (allowRetry) {
+                Button(
+                    onClick = onRetry,
+                    modifier = Modifier.testTag("retry_identity_button"),
+                ) {
+                    Text("Retry")
+                }
+                Text(
+                    text = "If storage or Keystore cannot be recovered, you can explicitly reset the identity and pair again.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedButton(
+                    onClick = { confirmReset = true },
+                    modifier = Modifier.testTag("reset_identity_button"),
+                ) {
+                    Text("Reset identity and pair again")
+                }
+            } else {
+                Text(
+                    text = "Portchime will not silently generate a replacement key. Resetting clears saved hosts on this phone so you can pair again with a new identity.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Button(
+                    onClick = { confirmReset = true },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
+                    modifier = Modifier.testTag("reset_identity_button"),
+                ) {
+                    Text("Reset identity and pair again")
+                }
             }
         }
     }
@@ -242,7 +279,7 @@ private fun IdentityUnavailableScreen(
             onDismissRequest = { confirmReset = false },
             title = { Text("Reset client identity?") },
             text = {
-                Text("This removes the broken identity and saved hosts on this phone. You will need to pair again with each Mac.")
+                Text("This removes the old identity and saved hosts on this phone. You will need to pair again with each Mac.")
             },
             confirmButton = {
                 Button(
@@ -275,6 +312,7 @@ private fun HomeScreen(
     onRemoveHost: (String) -> Unit,
     onStopForward: () -> Unit,
     onDismissNotice: () -> Unit,
+    onDismissHomeError: () -> Unit,
     onSimulateState: (ConnectionState) -> Unit,
     onSetFakePairScenario: (FakePairScenario) -> Unit,
     onSetFakeOpenFailure: (Failure?) -> Unit,
@@ -306,11 +344,26 @@ private fun HomeScreen(
                 Spacer(modifier = Modifier.height(4.dp))
                 ConnectionBannerCard(
                     activeForward = state.activeForward,
+                    forwardPhase = state.forwardPhase,
                     connectionState = state.connectionState,
+                    isStopping = state.isStopping,
+                    stopError = state.stopError,
                     terminationNotice = state.lastTerminationNotice,
                     onStopForward = onStopForward,
                     onDismissNotice = onDismissNotice,
                 )
+            }
+
+            if (state.homeError != null) {
+                item {
+                    ErrorCard(
+                        title = "Action failed",
+                        message = state.homeError,
+                        tag = "home_error_card",
+                        actionLabel = "Dismiss",
+                        onAction = onDismissHomeError,
+                    )
+                }
             }
 
             item {
@@ -361,7 +414,7 @@ private fun HomeScreen(
                 item {
                     FakeSimulationCard(
                         controls = state.fakeControls,
-                        hasActiveForward = state.activeForward != null,
+                        hasActiveForward = state.forwardPhase == ForwardPhase.Active,
                         onSimulateState = onSimulateState,
                         onSetPairScenario = onSetFakePairScenario,
                         onSetOpenFailure = onSetFakeOpenFailure,
@@ -378,7 +431,10 @@ private fun HomeScreen(
 @Composable
 private fun ConnectionBannerCard(
     activeForward: Forward?,
+    forwardPhase: ForwardPhase,
     connectionState: ConnectionState,
+    isStopping: Boolean,
+    stopError: String?,
     terminationNotice: TerminationNotice?,
     onStopForward: () -> Unit,
     onDismissNotice: () -> Unit,
@@ -413,28 +469,42 @@ private fun ConnectionBannerCard(
                 if (activeForward != null) {
                     val endpoint = "127.0.0.1:${activeForward.port}"
                     Text(
-                        text = "Local loopback address: $endpoint",
+                        text = when (forwardPhase) {
+                            ForwardPhase.Opening -> "Opening local loopback address: $endpoint"
+                            ForwardPhase.Stopping -> "Stopping forward on $endpoint..."
+                            else -> "Local loopback address: $endpoint"
+                        },
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.testTag("active_forward_address"),
                     )
+                    if (stopError != null) {
+                        Text(
+                            text = stopError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("stop_error_text"),
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
                                 val manager = context.getSystemService(ClipboardManager::class.java)
                                 manager?.setPrimaryClip(ClipData.newPlainText("Portchime address", endpoint))
                             },
+                            enabled = forwardPhase == ForwardPhase.Active,
                         ) {
                             Text("Copy address")
                         }
                         Button(
                             onClick = onStopForward,
+                            enabled = !isStopping,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.error,
                             ),
                             modifier = Modifier.testTag("stop_forward_button"),
                         ) {
-                            Text("Stop")
+                            Text(if (isStopping) "Stopping..." else "Stop")
                         }
                     }
                 } else {
@@ -595,12 +665,13 @@ private fun PairScreen(
     onStopForward: () -> Unit,
     onSubmitInvitation: (invitation: String, label: String, hostIp: String) -> Unit,
     onConfirm: (Boolean) -> Unit,
-    onOpenPairedHost: (label: String, hostIp: String) -> Unit,
+    onOpenPairedHost: (label: String) -> Unit,
     onTryAgain: () -> Unit,
 ) {
     var label by rememberSaveable { mutableStateOf("laptop") }
     var hostIp by rememberSaveable { mutableStateOf("192.168.1.42") }
-    var manualInvitation by rememberSaveable { mutableStateOf("") }
+    // Keep private invitation text out of saved instance state and clear it on submit/back.
+    var manualInvitation by remember { mutableStateOf("") }
     var useCamera by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
@@ -608,7 +679,12 @@ private fun PairScreen(
             TopAppBar(
                 title = { Text("Pair a Mac") },
                 navigationIcon = {
-                    TextButton(onClick = onBack) {
+                    TextButton(
+                        onClick = {
+                            manualInvitation = ""
+                            onBack()
+                        },
+                    ) {
                         Text("Back")
                     }
                 },
@@ -652,7 +728,10 @@ private fun PairScreen(
                         confirming = false,
                         onMatch = { onConfirm(true) },
                         onMismatch = { onConfirm(false) },
-                        onCancel = onBack,
+                        onCancel = {
+                            manualInvitation = ""
+                            onBack()
+                        },
                     )
                 }
                 is PairUiState.Confirming -> {
@@ -662,7 +741,10 @@ private fun PairScreen(
                         confirming = true,
                         onMatch = {},
                         onMismatch = {},
-                        onCancel = onBack,
+                        onCancel = {
+                            manualInvitation = ""
+                            onBack()
+                        },
                     )
                 }
                 is PairUiState.Paired -> {
@@ -680,11 +762,11 @@ private fun PairScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "No services are granted yet. Run 'portchime grant' on your Mac, then open this host to list and forward services.",
+                                text = "No services are granted yet. Run 'portchime grant' on your Mac, then configure the session route (Direct IP:port or Relay HTTPS URL) to list and forward services.",
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                             Button(
-                                onClick = { onOpenPairedHost(pairState.label, pairState.hostIp) },
+                                onClick = { onOpenPairedHost(pairState.label) },
                                 modifier = Modifier.testTag("open_paired_host_button"),
                             ) {
                                 Text("Open ${pairState.label}")
@@ -779,8 +861,10 @@ private fun PairScreen(
                         )
                         Button(
                             onClick = {
+                                val submitted = manualInvitation
+                                manualInvitation = ""
                                 onTryAgain()
-                                onSubmitInvitation(manualInvitation, label, hostIp)
+                                onSubmitInvitation(submitted, label, hostIp)
                             },
                             enabled = !hasActiveForward && manualInvitation.isNotBlank(),
                             modifier = Modifier.testTag("pair_submit_button"),
@@ -921,6 +1005,7 @@ private fun HostServicesScreen(
     onLoadServices: (Route) -> Unit,
     onOpenService: (Route, String, String) -> Unit,
     onStopForward: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     onPairAgain: () -> Unit,
     onRestoreFakeGrants: () -> Unit,
 ) {
@@ -928,10 +1013,10 @@ private fun HostServicesScreen(
         mutableStateOf(initialRoute is Route.Relay)
     }
     var directAddress by rememberSaveable(host) {
-        mutableStateOf((initialRoute as? Route.Direct)?.address ?: "192.168.1.42:4242")
+        mutableStateOf((initialRoute as? Route.Direct)?.address ?: "")
     }
     var relayUrl by rememberSaveable(host) {
-        mutableStateOf((initialRoute as? Route.Relay)?.url ?: "https://use1-1.relay.n0.iroh-canary.iroh.link.")
+        mutableStateOf((initialRoute as? Route.Relay)?.url ?: "")
     }
 
     val currentRoute = if (useRelay) {
@@ -939,6 +1024,7 @@ private fun HostServicesScreen(
     } else {
         Route.Direct(directAddress.trim())
     }
+    val lifecycleBusy = state.openingService != null || state.isStopping
 
     Scaffold(
         topBar = {
@@ -989,6 +1075,7 @@ private fun HostServicesScreen(
                                 value = directAddress,
                                 onValueChange = { directAddress = it },
                                 label = { Text("Mac session IP:port") },
+                                placeholder = { Text("192.168.1.42:4242 or [::1]:4242") },
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -998,7 +1085,8 @@ private fun HostServicesScreen(
                             OutlinedTextField(
                                 value = relayUrl,
                                 onValueChange = { relayUrl = it },
-                                label = { Text("Relay HTTPS URL") },
+                                label = { Text("Approved relay HTTPS URL") },
+                                placeholder = { Text("https://relay.example.com") },
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1026,10 +1114,25 @@ private fun HostServicesScreen(
                 item {
                     ConnectionBannerCard(
                         activeForward = state.activeForward,
+                        forwardPhase = state.forwardPhase,
                         connectionState = state.connectionState,
+                        isStopping = state.isStopping,
+                        stopError = state.stopError,
                         terminationNotice = null,
                         onStopForward = onStopForward,
                         onDismissNotice = {},
+                    )
+                }
+            }
+
+            if (state.notificationBlockedMessage != null) {
+                item {
+                    ErrorCard(
+                        title = "Notification permission required",
+                        message = state.notificationBlockedMessage,
+                        tag = "notification_blocked_card",
+                        actionLabel = "Open notification settings",
+                        onAction = onOpenNotificationSettings,
                     )
                 }
             }
@@ -1047,7 +1150,7 @@ private fun HostServicesScreen(
                 ServicesUiState.Idle -> {
                     item {
                         Text(
-                            text = "Choose Direct or Relay above and tap Load services.",
+                            text = "Enter your Mac's Direct session address or approved Relay URL above and tap Load services.",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
@@ -1091,14 +1194,16 @@ private fun HostServicesScreen(
                         }
                     } else {
                         items(services.services, key = { it.name }) { service ->
-                            val isOpen = state.activeForward?.host == host &&
+                            val isOpen = state.forwardPhase == ForwardPhase.Active &&
+                                state.activeForward?.host == host &&
                                 state.activeForward.service == service.name
-                            val isOpening = state.openingService == service.name
+                            val isOpeningThis = state.openingService == service.name
                             ServiceRowCard(
                                 serviceName = service.name,
                                 initialPort = savedPortFor(service.name),
                                 isOpen = isOpen,
-                                isOpening = isOpening,
+                                isOpeningThis = isOpeningThis,
+                                lifecycleBusy = lifecycleBusy,
                                 onOpen = { portText ->
                                     onOpenService(currentRoute, service.name, portText)
                                 },
@@ -1119,7 +1224,8 @@ private fun ServiceRowCard(
     serviceName: String,
     initialPort: Int,
     isOpen: Boolean,
-    isOpening: Boolean,
+    isOpeningThis: Boolean,
+    lifecycleBusy: Boolean,
     onOpen: (String) -> Unit,
     onStop: () -> Unit,
 ) {
@@ -1148,7 +1254,7 @@ private fun ServiceRowCard(
                     onValueChange = { portText = it.filter(Char::isDigit).take(5) },
                     label = { Text("127.0.0.1 port") },
                     singleLine = true,
-                    enabled = !isOpen && !isOpening,
+                    enabled = !isOpen && !lifecycleBusy,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier
                         .weight(1f)
@@ -1157,6 +1263,7 @@ private fun ServiceRowCard(
                 if (isOpen) {
                     Button(
                         onClick = onStop,
+                        enabled = !lifecycleBusy,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
                         ),
@@ -1167,10 +1274,10 @@ private fun ServiceRowCard(
                 } else {
                     Button(
                         onClick = { onOpen(portText) },
-                        enabled = !isOpening,
+                        enabled = !lifecycleBusy,
                         modifier = Modifier.testTag("service_open_$serviceName"),
                     ) {
-                        Text(if (isOpening) "Opening..." else "Open")
+                        Text(if (isOpeningThis) "Opening..." else "Open")
                     }
                 }
             }

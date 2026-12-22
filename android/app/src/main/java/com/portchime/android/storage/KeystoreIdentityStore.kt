@@ -1,14 +1,21 @@
 package com.portchime.android.storage
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Arrays
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -26,6 +33,9 @@ interface KeyWrappingCipher {
     fun encrypt(plaintext: ByteArray, aad: ByteArray): WrappedBytes
     fun decrypt(iv: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray
 }
+
+class KeyUnavailableException(message: String, cause: Throwable? = null) :
+    GeneralSecurityException(message, cause)
 
 class AndroidKeystoreCipher(
     private val alias: String = DEFAULT_KEY_ALIAS,
@@ -68,10 +78,16 @@ class AndroidKeystoreCipher(
 
     override fun decrypt(iv: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray {
         val key = requireKey()
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        cipher.updateAAD(aad)
-        return cipher.doFinal(ciphertext)
+        try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(ciphertext)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            throw KeyUnavailableException("Android Keystore wrapping key was permanently invalidated", e)
+        } catch (e: AEADBadTagException) {
+            throw KeyUnavailableException("Wrapped identity failed authentication", e)
+        }
     }
 
     private fun loadKeyStore(): KeyStore {
@@ -80,7 +96,7 @@ class AndroidKeystoreCipher(
 
     private fun requireKey(): SecretKey {
         val key = loadKeyStore().getKey(alias, null) as? SecretKey
-            ?: throw GeneralSecurityException("Keystore wrapping key missing")
+            ?: throw KeyUnavailableException("Keystore wrapping key missing")
         return key
     }
 
@@ -98,15 +114,22 @@ sealed interface IdentityLoadResult {
         val createdNew: Boolean,
     ) : IdentityLoadResult
 
-    data class Unavailable(val reason: String) : IdentityLoadResult
+    data class KeyLost(val reason: String) : IdentityLoadResult
+    data class TemporaryError(val reason: String) : IdentityLoadResult
+}
+
+sealed interface IdentityCheckResult {
+    data object Available : IdentityCheckResult
+    data class KeyLost(val reason: String) : IdentityCheckResult
+    data class TemporaryError(val reason: String) : IdentityCheckResult
 }
 
 /**
  * Persists the 32-byte client identity seed wrapped with an Android Keystore AES-256-GCM key.
  *
- * If a wrapped identity already exists on disk and cannot be unwrapped (for example, after the
- * Keystore key is deleted or invalidated), this store refuses to silently replace it so the app
- * can stop and require an explicit user reset before pairing again.
+ * Auto-creation happens only for a genuinely empty profile (no wrapped identity file, no existing
+ * Keystore wrapping key, and no saved peers). Missing files alongside existing state or lost
+ * Keystore keys stop the client and require an explicit reset.
  */
 class KeystoreIdentityStore(
     private val storageFile: File,
@@ -115,23 +138,51 @@ class KeystoreIdentityStore(
 ) {
     private val lock = Any()
 
-    fun loadOrCreate(): IdentityLoadResult = synchronized(lock) {
+    fun loadOrCreate(hasExistingPeers: Boolean = false): IdentityLoadResult = synchronized(lock) {
         if (storageFile.exists()) {
             return unwrapExisting()
+        }
+        val keyPresent = try {
+            cipher.keyExists()
+        } catch (_: Exception) {
+            return IdentityLoadResult.TemporaryError(
+                "Android Keystore is temporarily unavailable. Unlock your device and retry.",
+            )
+        }
+        if (keyPresent || hasExistingPeers) {
+            return IdentityLoadResult.KeyLost(
+                "Stored identity data is missing while existing pairing data or a Keystore key is present. Reset the identity and pair again.",
+            )
         }
         return createAndPersist()
     }
 
+    fun verifyAvailable(): IdentityCheckResult = synchronized(lock) {
+        if (!storageFile.exists()) {
+            return IdentityCheckResult.KeyLost(
+                "Stored identity file is missing. Portchime stopped to protect trust. Reset the identity and pair again.",
+            )
+        }
+        return when (val result = unwrapExisting()) {
+            is IdentityLoadResult.Ready -> {
+                Arrays.fill(result.seed, 0)
+                IdentityCheckResult.Available
+            }
+            is IdentityLoadResult.KeyLost -> IdentityCheckResult.KeyLost(result.reason)
+            is IdentityLoadResult.TemporaryError -> IdentityCheckResult.TemporaryError(result.reason)
+        }
+    }
+
     fun resetAndCreate(): IdentityLoadResult = synchronized(lock) {
         if (storageFile.exists() && !storageFile.delete()) {
-            return IdentityLoadResult.Unavailable(
+            return IdentityLoadResult.TemporaryError(
                 "Could not remove the old wrapped identity file from app storage.",
             )
         }
         try {
             cipher.deleteKey()
         } catch (_: Exception) {
-            return IdentityLoadResult.Unavailable(
+            return IdentityLoadResult.TemporaryError(
                 "Could not clear the old Android Keystore wrapping key.",
             )
         }
@@ -142,34 +193,48 @@ class KeystoreIdentityStore(
         val raw = try {
             storageFile.readBytes()
         } catch (_: IOException) {
-            return IdentityLoadResult.Unavailable(
-                "Could not read the stored identity file. Reset the identity to pair again.",
+            return IdentityLoadResult.TemporaryError(
+                "Could not read the stored identity file. Check device storage and retry.",
             )
         }
         val envelope = parseEnvelope(raw)
-            ?: return IdentityLoadResult.Unavailable(
+            ?: return IdentityLoadResult.KeyLost(
                 "Stored identity data is invalid. Reset the identity and pair again.",
             )
         val keyPresent = try {
             cipher.keyExists()
         } catch (_: Exception) {
-            false
+            return IdentityLoadResult.TemporaryError(
+                "Android Keystore is temporarily unavailable. Unlock your device and retry.",
+            )
         }
         if (!keyPresent) {
-            return IdentityLoadResult.Unavailable(
+            return IdentityLoadResult.KeyLost(
                 "The Android Keystore wrapping key is missing. Portchime stopped to protect trust. Reset the identity and pair again.",
             )
         }
         val seed = try {
             cipher.decrypt(envelope.iv, envelope.ciphertext, IDENTITY_AAD)
-        } catch (_: Exception) {
-            return IdentityLoadResult.Unavailable(
+        } catch (_: KeyUnavailableException) {
+            return IdentityLoadResult.KeyLost(
                 "Could not unwrap the stored identity with Android Keystore. Reset the identity and pair again.",
+            )
+        } catch (_: AEADBadTagException) {
+            return IdentityLoadResult.KeyLost(
+                "Stored identity failed authentication. Reset the identity and pair again.",
+            )
+        } catch (_: GeneralSecurityException) {
+            return IdentityLoadResult.KeyLost(
+                "Could not unwrap the stored identity with Android Keystore. Reset the identity and pair again.",
+            )
+        } catch (_: Exception) {
+            return IdentityLoadResult.TemporaryError(
+                "Android Keystore is temporarily unavailable. Unlock your device and retry.",
             )
         }
         if (seed.size != IDENTITY_SEED_BYTES || seed.all { it == 0.toByte() }) {
             Arrays.fill(seed, 0)
-            return IdentityLoadResult.Unavailable(
+            return IdentityLoadResult.KeyLost(
                 "Unwrapped identity failed validation. Reset the identity and pair again.",
             )
         }
@@ -184,9 +249,6 @@ class KeystoreIdentityStore(
                 random.nextBytes(seed)
             } while (seed.all { it == 0.toByte() })
 
-            if (cipher.keyExists()) {
-                cipher.deleteKey()
-            }
             cipher.generateKey()
             val wrapped = cipher.encrypt(seed, IDENTITY_AAD)
             val encoded = encodeEnvelope(wrapped)
@@ -194,7 +256,7 @@ class KeystoreIdentityStore(
             succeeded = true
             return IdentityLoadResult.Ready(seed = seed, createdNew = true)
         } catch (_: Exception) {
-            return IdentityLoadResult.Unavailable(
+            return IdentityLoadResult.TemporaryError(
                 "Could not create a Keystore-protected client identity on this device.",
             )
         } finally {
@@ -244,26 +306,51 @@ class KeystoreIdentityStore(
             return WrappedBytes(iv = iv, ciphertext = ciphertext)
         }
 
+        /**
+         * Writes bytes to a unique temporary file in the target directory, fsyncs the file,
+         * replaces the target atomically without unlinking the prior target first, and fsyncs
+         * the parent directory so the rename is durable.
+         */
         internal fun atomicWrite(target: File, bytes: ByteArray) {
-            val parent = target.parentFile
-            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            val parent = target.parentFile ?: File(".")
+            if (!parent.exists() && !parent.mkdirs()) {
                 throw IOException("Could not create storage directory")
             }
-            val temp = File(parent ?: File("."), "${target.name}.tmp")
-            FileOutputStream(temp).use { stream ->
-                stream.write(bytes)
-                stream.flush()
-                stream.fd.sync()
+            val temp = File.createTempFile(".${target.name}.", ".tmp", parent)
+            try {
+                FileOutputStream(temp).use { stream ->
+                    stream.write(bytes)
+                    stream.flush()
+                    stream.fd.sync()
+                }
+                try {
+                    Files.move(
+                        temp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        temp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+                syncDirectory(parent)
+            } catch (e: IOException) {
+                temp.delete()
+                throw e
             }
-            if (!temp.renameTo(target)) {
-                if (target.exists() && !target.delete()) {
-                    temp.delete()
-                    throw IOException("Could not replace existing file")
+        }
+
+        private fun syncDirectory(directory: File) {
+            try {
+                FileChannel.open(directory.toPath(), StandardOpenOption.READ).use { channel ->
+                    channel.force(true)
                 }
-                if (!temp.renameTo(target)) {
-                    temp.delete()
-                    throw IOException("Could not commit file")
-                }
+            } catch (_: IOException) {
+                // Best-effort on filesystems that disallow read-only directory channels.
             }
         }
     }

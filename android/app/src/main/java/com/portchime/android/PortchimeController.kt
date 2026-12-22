@@ -5,6 +5,7 @@ import com.portchime.android.fake.FakeControlState
 import com.portchime.android.fake.FakePairScenario
 import com.portchime.android.fake.FakePortchime
 import com.portchime.android.storage.FilePeerStore
+import com.portchime.android.storage.IdentityCheckResult
 import com.portchime.android.storage.IdentityLoadResult
 import com.portchime.android.storage.KeystoreIdentityStore
 import com.portchime.android.storage.RoutePreferencesStore
@@ -16,16 +17,21 @@ import com.portchime.client.Portchime
 import com.portchime.client.PortchimeException
 import com.portchime.client.Route
 import com.portchime.client.Service
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Arrays
 
@@ -37,7 +43,15 @@ interface ForwardServiceLauncher {
 sealed interface IdentityStatus {
     data object Loading : IdentityStatus
     data object Ready : IdentityStatus
+    data class RecoverableError(val reason: String) : IdentityStatus
     data class KeyUnavailable(val reason: String) : IdentityStatus
+}
+
+enum class ForwardPhase {
+    Idle,
+    Opening,
+    Active,
+    Stopping,
 }
 
 sealed interface PairUiState {
@@ -89,8 +103,13 @@ data class AppUiState(
     val peers: List<Peer> = emptyList(),
     val savedRoutes: Map<String, Route> = emptyMap(),
     val connectionState: ConnectionState = ConnectionState.Offline,
+    val forwardPhase: ForwardPhase = ForwardPhase.Idle,
     val activeForward: Forward? = null,
     val activeRoute: Route? = null,
+    val isStopping: Boolean = false,
+    val stopError: String? = null,
+    val homeError: String? = null,
+    val notificationBlockedMessage: String? = null,
     val lastTerminationNotice: TerminationNotice? = null,
     val pairState: PairUiState = PairUiState.Idle,
     val selectedHost: String? = null,
@@ -116,53 +135,135 @@ class PortchimeController(
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
+    private val lifecycleMutex = Mutex()
     private var stateCollectorJob: Job? = null
     private var fakeControlsJob: Job? = null
+    private var openJob: Job? = null
+    private var pairJob: Job? = null
+    private var servicesJob: Job? = null
+
+    private var pairGeneration: Long = 0L
+    private var servicesGeneration: Long = 0L
 
     fun initialize() {
         startObservers()
         scope.launch {
-            loadAndStartIdentity(reset = false)
+            lifecycleMutex.withLock {
+                loadAndStartIdentityLocked(reset = false)
+            }
+        }
+    }
+
+    fun retryInitialize() {
+        scope.launch {
+            lifecycleMutex.withLock {
+                _uiState.update { it.copy(identityStatus = IdentityStatus.Loading, homeError = null) }
+                loadAndStartIdentityLocked(reset = false)
+            }
         }
     }
 
     fun close() {
         stateCollectorJob?.cancel()
         fakeControlsJob?.cancel()
+        openJob?.cancel()
+        pairJob?.cancel()
+        servicesJob?.cancel()
+    }
+
+    /**
+     * Re-verifies that the wrapped identity and its Android Keystore key are still intact.
+     * On confirmed key loss, tears down active client state and requires explicit re-enrollment.
+     */
+    fun verifyIdentityIntegrity() {
+        if (_uiState.value.identityStatus != IdentityStatus.Ready) return
+        scope.launch {
+            val check = withContext(ioDispatcher) { identityStore.verifyAvailable() }
+            when (check) {
+                IdentityCheckResult.Available -> Unit
+                is IdentityCheckResult.KeyLost -> handleKeyLoss(check.reason)
+                is IdentityCheckResult.TemporaryError -> {
+                    _uiState.update {
+                        it.copy(identityStatus = IdentityStatus.RecoverableError(check.reason))
+                    }
+                }
+            }
+        }
     }
 
     fun resetIdentityAndRestart() {
         scope.launch {
-            withContext(ioDispatcher) {
-                runCatching { client.stop() }
-                peerStore.clear()
-                routeStore.clear()
+            openJob?.cancelAndJoin()
+            pairJob?.cancelAndJoin()
+            servicesJob?.cancelAndJoin()
+            lifecycleMutex.withLock {
+                val teardownFailure = withContext(ioDispatcher) {
+                    runCatching { client.stop() }.exceptionOrNull()
+                }
+                if (teardownFailure != null) {
+                    _uiState.update {
+                        it.copy(
+                            identityStatus = IdentityStatus.RecoverableError(
+                                "Could not stop the active client before resetting identity. Retry when ready.",
+                            ),
+                        )
+                    }
+                    return@withLock
+                }
+                serviceLauncher.stopForwardService()
+
+                val clearError = withContext(ioDispatcher) {
+                    runCatching {
+                        peerStore.clear()
+                        routeStore.clear()
+                    }.exceptionOrNull()
+                }
+                if (clearError != null) {
+                    _uiState.update {
+                        it.copy(
+                            identityStatus = IdentityStatus.RecoverableError(
+                                clearError.message ?: "Could not clear saved peers before resetting identity.",
+                            ),
+                        )
+                    }
+                    return@withLock
+                }
+
+                _uiState.update {
+                    it.copy(
+                        identityStatus = IdentityStatus.Loading,
+                        peers = emptyList(),
+                        savedRoutes = emptyMap(),
+                        forwardPhase = ForwardPhase.Idle,
+                        activeForward = null,
+                        activeRoute = null,
+                        isStopping = false,
+                        stopError = null,
+                        homeError = null,
+                        notificationBlockedMessage = null,
+                        lastTerminationNotice = null,
+                        pairState = PairUiState.Idle,
+                        selectedHost = null,
+                        servicesState = ServicesUiState.Idle,
+                        openingService = null,
+                        openError = null,
+                    )
+                }
+                loadAndStartIdentityLocked(reset = true)
             }
-            serviceLauncher.stopForwardService()
-            _uiState.update {
-                it.copy(
-                    identityStatus = IdentityStatus.Loading,
-                    peers = emptyList(),
-                    savedRoutes = emptyMap(),
-                    activeForward = null,
-                    activeRoute = null,
-                    lastTerminationNotice = null,
-                    pairState = PairUiState.Idle,
-                    selectedHost = null,
-                    servicesState = ServicesUiState.Idle,
-                    openError = null,
-                )
-            }
-            loadAndStartIdentity(reset = true)
         }
     }
 
     fun selectHost(host: String?) {
+        servicesGeneration += 1
+        servicesJob?.cancel()
+        servicesJob = null
         _uiState.update {
             it.copy(
                 selectedHost = host,
                 servicesState = ServicesUiState.Idle,
                 openError = null,
+                notificationBlockedMessage = null,
             )
         }
     }
@@ -180,10 +281,18 @@ class PortchimeController(
         }
     }
 
+    fun setNotificationBlockedMessage(message: String?) {
+        _uiState.update { it.copy(notificationBlockedMessage = message) }
+    }
+
+    fun dismissHomeError() {
+        _uiState.update { it.copy(homeError = null) }
+    }
+
     fun startPairing(invitation: String, label: String, hostIp: String) {
         val trimmedLabel = label.trim()
         val trimmedHostIp = hostIp.trim()
-        if (_uiState.value.activeForward != null) {
+        if (_uiState.value.forwardPhase != ForwardPhase.Idle) {
             _uiState.update {
                 it.copy(
                     pairState = PairUiState.Error(
@@ -194,11 +303,20 @@ class PortchimeController(
             }
             return
         }
-        scope.launch {
+        val generation = ++pairGeneration
+        pairJob?.cancel()
+        pairJob = scope.launch {
+            if (!ensureIdentityReadyForOperation()) return@launch
             _uiState.update { it.copy(pairState = PairUiState.Claiming) }
             try {
                 val code = withContext(ioDispatcher) {
                     client.pair(invitation = invitation, label = trimmedLabel, hostIp = trimmedHostIp)
+                }
+                if (generation != pairGeneration) {
+                    if (_uiState.value.forwardPhase == ForwardPhase.Idle) {
+                        withContext(NonCancellable + ioDispatcher) { runCatching { client.stop() } }
+                    }
+                    return@launch
                 }
                 _uiState.update {
                     it.copy(
@@ -209,7 +327,13 @@ class PortchimeController(
                         ),
                     )
                 }
+            } catch (e: CancellationException) {
+                if (_uiState.value.forwardPhase == ForwardPhase.Idle) {
+                    withContext(NonCancellable + ioDispatcher) { runCatching { client.stop() } }
+                }
+                throw e
             } catch (e: PortchimeException) {
+                if (generation != pairGeneration) return@launch
                 _uiState.update {
                     it.copy(
                         pairState = PairUiState.Error(
@@ -219,6 +343,7 @@ class PortchimeController(
                     )
                 }
             } catch (_: Exception) {
+                if (generation != pairGeneration) return@launch
                 _uiState.update {
                     it.copy(
                         pairState = PairUiState.Error(
@@ -233,7 +358,10 @@ class PortchimeController(
 
     fun confirmPairing(matches: Boolean) {
         val current = _uiState.value.pairState as? PairUiState.Comparing ?: return
-        scope.launch {
+        val generation = ++pairGeneration
+        pairJob?.cancel()
+        pairJob = scope.launch {
+            if (!ensureIdentityReadyForOperation()) return@launch
             _uiState.update {
                 it.copy(pairState = PairUiState.Confirming(label = current.label, code = current.code))
             }
@@ -241,6 +369,7 @@ class PortchimeController(
                 withContext(ioDispatcher) {
                     client.confirm(matches)
                 }
+                if (generation != pairGeneration) return@launch
                 if (!matches) {
                     _uiState.update {
                         it.copy(
@@ -261,7 +390,10 @@ class PortchimeController(
                         pairState = PairUiState.Paired(label = current.label, hostIp = current.hostIp),
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: PortchimeException) {
+                if (generation != pairGeneration) return@launch
                 _uiState.update {
                     it.copy(
                         pairState = PairUiState.Error(
@@ -271,6 +403,7 @@ class PortchimeController(
                     )
                 }
             } catch (_: Exception) {
+                if (generation != pairGeneration) return@launch
                 _uiState.update {
                     it.copy(
                         pairState = PairUiState.Error(
@@ -284,12 +417,15 @@ class PortchimeController(
     }
 
     fun cancelPairing() {
-        val shouldStop = _uiState.value.activeForward == null &&
+        val hadPending = _uiState.value.forwardPhase == ForwardPhase.Idle &&
             (_uiState.value.pairState is PairUiState.Claiming ||
                 _uiState.value.pairState is PairUiState.Comparing ||
                 _uiState.value.pairState is PairUiState.Confirming)
+        pairGeneration += 1
+        pairJob?.cancel()
+        pairJob = null
         _uiState.update { it.copy(pairState = PairUiState.Idle) }
-        if (shouldStop) {
+        if (hadPending) {
             scope.launch {
                 withContext(ioDispatcher) {
                     runCatching { client.stop() }
@@ -299,13 +435,16 @@ class PortchimeController(
     }
 
     fun resetPairState() {
+        pairGeneration += 1
+        pairJob?.cancel()
+        pairJob = null
         _uiState.update { it.copy(pairState = PairUiState.Idle) }
     }
 
     fun loadServices(host: String, route: Route) {
         if (!ClientValidation.isValidRoute(route)) {
             val message = when (route) {
-                is Route.Direct -> "Enter a numeric Mac IP and port (for example 192.168.1.42:4242)."
+                is Route.Direct -> "Enter a numeric Mac IP and port (for example 192.168.1.42:4242 or [::1]:4242)."
                 is Route.Relay -> "Enter an explicit https:// relay URL."
             }
             _uiState.update {
@@ -314,16 +453,27 @@ class PortchimeController(
             return
         }
         saveRoutePreference(host, route)
-        scope.launch {
+        val generation = ++servicesGeneration
+        servicesJob?.cancel()
+        servicesJob = scope.launch {
+            if (!ensureIdentityReadyForOperation()) return@launch
             _uiState.update { it.copy(servicesState = ServicesUiState.Loading, openError = null) }
             try {
                 val list = withContext(ioDispatcher) {
                     client.services(host, route)
                 }
+                if (generation != servicesGeneration || _uiState.value.selectedHost != host) {
+                    return@launch
+                }
                 _uiState.update {
                     it.copy(servicesState = ServicesUiState.Loaded(list))
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: PortchimeException) {
+                if (generation != servicesGeneration || _uiState.value.selectedHost != host) {
+                    return@launch
+                }
                 _uiState.update {
                     it.copy(
                         servicesState = ServicesUiState.Error(
@@ -333,6 +483,9 @@ class PortchimeController(
                     )
                 }
             } catch (_: Exception) {
+                if (generation != servicesGeneration || _uiState.value.selectedHost != host) {
+                    return@launch
+                }
                 _uiState.update {
                     it.copy(
                         servicesState = ServicesUiState.Error(
@@ -348,7 +501,7 @@ class PortchimeController(
     fun openForward(host: String, route: Route, service: String, portText: String) {
         if (!ClientValidation.isValidRoute(route)) {
             val message = when (route) {
-                is Route.Direct -> "Enter a numeric Mac IP and port (for example 192.168.1.42:4242)."
+                is Route.Direct -> "Enter a numeric Mac IP and port (for example 192.168.1.42:4242 or [::1]:4242)."
                 is Route.Relay -> "Enter an explicit https:// relay URL."
             }
             _uiState.update { it.copy(openError = ActionError(Failure.InvalidInput, message)) }
@@ -366,79 +519,155 @@ class PortchimeController(
             }
             return
         }
+        if (_uiState.value.openingService != null || _uiState.value.isStopping) {
+            return
+        }
 
         saveRoutePreference(host, route)
         routeStore.saveLocalPort(host, service, port)
 
-        scope.launch {
-            _uiState.update {
-                it.copy(
-                    openingService = service,
-                    openError = null,
-                    lastTerminationNotice = null,
-                )
-            }
-            try {
+        val pendingForward = Forward(host = host, service = service, port = port)
+        openJob = scope.launch {
+            lifecycleMutex.withLock {
+                if (!ensureIdentityReadyForOperation()) return@withLock
+
                 if (_uiState.value.activeForward != null) {
-                    withContext(ioDispatcher) { client.stop() }
-                    serviceLauncher.stopForwardService()
+                    val stoppedPrior = stopClientLocked()
+                    if (!stoppedPrior) {
+                        _uiState.update {
+                            it.copy(
+                                openError = ActionError(
+                                    Failure.Internal,
+                                    "Could not stop the previous forward before opening '$service'.",
+                                ),
+                            )
+                        }
+                        return@withLock
+                    }
                 }
-                val forward = withContext(ioDispatcher) {
-                    client.open(host = host, route = route, service = service, port = port)
-                }
+
                 _uiState.update {
                     it.copy(
-                        activeForward = forward,
+                        forwardPhase = ForwardPhase.Opening,
+                        activeForward = pendingForward,
                         activeRoute = route,
-                        openingService = null,
+                        connectionState = ConnectionState.Connecting,
+                        openingService = service,
                         openError = null,
+                        stopError = null,
+                        notificationBlockedMessage = null,
+                        lastTerminationNotice = null,
                     )
                 }
-                serviceLauncher.startForwardService(forward)
-            } catch (e: PortchimeException) {
-                _uiState.update {
-                    it.copy(
-                        activeForward = null,
-                        activeRoute = null,
-                        openingService = null,
-                        openError = ActionError(
-                            failure = e.failure,
-                            message = userMessage(e.failure, e.message),
-                        ),
-                    )
+
+                // Start the foreground service immediately from this visible user action so
+                // backgrounding the app during a slow relay dial cannot reject service startup.
+                try {
+                    serviceLauncher.startForwardService(pendingForward)
+                } catch (_: Exception) {
+                    _uiState.update {
+                        it.copy(
+                            forwardPhase = ForwardPhase.Idle,
+                            activeForward = null,
+                            activeRoute = null,
+                            connectionState = ConnectionState.Offline,
+                            openingService = null,
+                            openError = ActionError(
+                                Failure.Unavailable,
+                                "Could not start the foreground service needed to keep the forward running.",
+                            ),
+                        )
+                    }
+                    return@withLock
                 }
-                serviceLauncher.stopForwardService()
-            } catch (_: Exception) {
-                _uiState.update {
-                    it.copy(
-                        activeForward = null,
-                        activeRoute = null,
-                        openingService = null,
-                        openError = ActionError(
-                            failure = Failure.Internal,
-                            message = "Could not open forward for '$service'.",
-                        ),
-                    )
+
+                try {
+                    val forward = withContext(ioDispatcher) {
+                        client.open(host = host, route = route, service = service, port = port)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            forwardPhase = ForwardPhase.Active,
+                            activeForward = forward,
+                            activeRoute = route,
+                            connectionState = client.state.value,
+                            openingService = null,
+                            openError = null,
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        runCatching { client.stop() }
+                    }
+                    serviceLauncher.stopForwardService()
+                    _uiState.update {
+                        it.copy(
+                            forwardPhase = ForwardPhase.Idle,
+                            activeForward = null,
+                            activeRoute = null,
+                            connectionState = ConnectionState.Offline,
+                            openingService = null,
+                        )
+                    }
+                    throw e
+                } catch (e: PortchimeException) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        runCatching { client.stop() }
+                    }
+                    serviceLauncher.stopForwardService()
+                    _uiState.update {
+                        it.copy(
+                            forwardPhase = ForwardPhase.Idle,
+                            activeForward = null,
+                            activeRoute = null,
+                            connectionState = ConnectionState.Offline,
+                            openingService = null,
+                            openError = ActionError(
+                                failure = e.failure,
+                                message = userMessage(e.failure, e.message),
+                            ),
+                        )
+                    }
+                } catch (_: Exception) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        runCatching { client.stop() }
+                    }
+                    serviceLauncher.stopForwardService()
+                    _uiState.update {
+                        it.copy(
+                            forwardPhase = ForwardPhase.Idle,
+                            activeForward = null,
+                            activeRoute = null,
+                            connectionState = ConnectionState.Offline,
+                            openingService = null,
+                            openError = ActionError(
+                                failure = Failure.Internal,
+                                message = "Could not open forward for '$service'.",
+                            ),
+                        )
+                    }
                 }
-                serviceLauncher.stopForwardService()
             }
         }
     }
 
     fun stopForward() {
         scope.launch {
-            withContext(ioDispatcher) {
-                runCatching { client.stop() }
-            }
-            _uiState.update {
-                it.copy(
-                    activeForward = null,
-                    activeRoute = null,
-                    openingService = null,
-                    openError = null,
-                )
-            }
-            serviceLauncher.stopForwardService()
+            stopForwardAndAwait()
+        }
+    }
+
+    /**
+     * Cancels any in-flight open, awaits client teardown, and stops the foreground service only
+     * once the client confirms listener release. Returns false if teardown threw an error.
+     */
+    suspend fun stopForwardAndAwait(): Boolean {
+        val pendingOpen = openJob
+        if (pendingOpen != null && pendingOpen.isActive) {
+            pendingOpen.cancelAndJoin()
+        }
+        return lifecycleMutex.withLock {
+            stopClientLocked()
         }
     }
 
@@ -448,26 +677,48 @@ class PortchimeController(
 
     fun removeLocalHost(label: String) {
         scope.launch {
-            val active = _uiState.value.activeForward
-            if (active != null && active.host == label) {
-                withContext(ioDispatcher) { runCatching { client.stop() } }
-                serviceLauncher.stopForwardService()
+            val activeOpen = openJob
+            if (activeOpen != null && activeOpen.isActive && _uiState.value.activeForward?.host == label) {
+                activeOpen.cancelAndJoin()
             }
-            val peers = withContext(ioDispatcher) {
-                peerStore.remove(label)
-                routeStore.removeHost(label)
-                peerStore.load()
-            }
-            val routes = loadRoutesForPeers(peers)
-            _uiState.update {
-                it.copy(
-                    peers = peers,
-                    savedRoutes = routes,
-                    activeForward = if (it.activeForward?.host == label) null else it.activeForward,
-                    activeRoute = if (it.activeForward?.host == label) null else it.activeRoute,
-                    selectedHost = if (it.selectedHost == label) null else it.selectedHost,
-                    servicesState = if (it.selectedHost == label) ServicesUiState.Idle else it.servicesState,
-                )
+            lifecycleMutex.withLock {
+                val active = _uiState.value.activeForward
+                if (active != null && active.host == label) {
+                    if (!stopClientLocked()) {
+                        _uiState.update {
+                            it.copy(homeError = "Could not stop the active forward for '$label' before removing it.")
+                        }
+                        return@withLock
+                    }
+                }
+                val result = withContext(ioDispatcher) {
+                    runCatching {
+                        peerStore.remove(label)
+                        routeStore.removeHost(label)
+                        peerStore.load()
+                    }
+                }
+                result.onSuccess { peers ->
+                    val routes = loadRoutesForPeers(peers)
+                    val clearingSelected = _uiState.value.selectedHost == label
+                    if (clearingSelected) {
+                        servicesGeneration += 1
+                        servicesJob?.cancel()
+                    }
+                    _uiState.update {
+                        it.copy(
+                            peers = peers,
+                            savedRoutes = routes,
+                            homeError = null,
+                            selectedHost = if (clearingSelected) null else it.selectedHost,
+                            servicesState = if (clearingSelected) ServicesUiState.Idle else it.servicesState,
+                        )
+                    }
+                }.onFailure { error ->
+                    _uiState.update {
+                        it.copy(homeError = error.message ?: "Could not remove '$label' from storage.")
+                    }
+                }
             }
         }
     }
@@ -508,6 +759,92 @@ class PortchimeController(
         }
     }
 
+    private suspend fun stopClientLocked(): Boolean {
+        _uiState.update {
+            it.copy(
+                forwardPhase = if (it.activeForward != null) ForwardPhase.Stopping else ForwardPhase.Idle,
+                isStopping = true,
+                stopError = null,
+            )
+        }
+        return try {
+            withContext(ioDispatcher) {
+                client.stop()
+            }
+            _uiState.update {
+                it.copy(
+                    forwardPhase = ForwardPhase.Idle,
+                    activeForward = null,
+                    activeRoute = null,
+                    connectionState = ConnectionState.Offline,
+                    openingService = null,
+                    isStopping = false,
+                    stopError = null,
+                    openError = null,
+                )
+            }
+            serviceLauncher.stopForwardService()
+            true
+        } catch (e: PortchimeException) {
+            _uiState.update {
+                it.copy(
+                    forwardPhase = if (it.activeForward != null) ForwardPhase.Active else ForwardPhase.Idle,
+                    isStopping = false,
+                    stopError = userMessage(e.failure, e.message) + " Tap Stop to retry.",
+                )
+            }
+            false
+        } catch (_: Exception) {
+            _uiState.update {
+                it.copy(
+                    forwardPhase = if (it.activeForward != null) ForwardPhase.Active else ForwardPhase.Idle,
+                    isStopping = false,
+                    stopError = "Could not confirm that the local listener stopped. Tap Stop to retry.",
+                )
+            }
+            false
+        }
+    }
+
+    private suspend fun ensureIdentityReadyForOperation(): Boolean {
+        val check = withContext(ioDispatcher) { identityStore.verifyAvailable() }
+        return when (check) {
+            IdentityCheckResult.Available -> true
+            is IdentityCheckResult.KeyLost -> {
+                handleKeyLoss(check.reason)
+                false
+            }
+            is IdentityCheckResult.TemporaryError -> {
+                _uiState.update {
+                    it.copy(identityStatus = IdentityStatus.RecoverableError(check.reason))
+                }
+                false
+            }
+        }
+    }
+
+    private suspend fun handleKeyLoss(reason: String) {
+        openJob?.cancel()
+        pairJob?.cancel()
+        servicesJob?.cancel()
+        withContext(NonCancellable + ioDispatcher) {
+            runCatching { client.stop() }
+        }
+        serviceLauncher.stopForwardService()
+        _uiState.update {
+            it.copy(
+                identityStatus = IdentityStatus.KeyUnavailable(reason),
+                forwardPhase = ForwardPhase.Idle,
+                activeForward = null,
+                activeRoute = null,
+                connectionState = ConnectionState.Offline,
+                openingService = null,
+                isStopping = false,
+                pairState = PairUiState.Idle,
+            )
+        }
+    }
+
     private fun startObservers() {
         stateCollectorJob?.cancel()
         stateCollectorJob = scope.launch {
@@ -530,22 +867,38 @@ class PortchimeController(
                             }
                             current.copy(
                                 connectionState = nextState,
+                                forwardPhase = ForwardPhase.Idle,
                                 activeForward = null,
                                 activeRoute = null,
+                                openingService = null,
+                                isStopping = false,
                                 lastTerminationNotice = notice,
                             )
                         }
                         ConnectionState.Offline -> {
-                            if (current.activeForward != null) {
-                                stopService = true
+                            // Ignore the initial Offline value while openForward is still running
+                            // or while stopClientLocked is explicitly coordinating teardown.
+                            if (current.forwardPhase == ForwardPhase.Opening ||
+                                current.forwardPhase == ForwardPhase.Stopping
+                            ) {
+                                current
+                            } else {
+                                if (current.activeForward != null) {
+                                    stopService = true
+                                }
+                                current.copy(
+                                    connectionState = nextState,
+                                    forwardPhase = ForwardPhase.Idle,
+                                    activeForward = null,
+                                    activeRoute = null,
+                                )
                             }
-                            current.copy(
-                                connectionState = nextState,
-                                activeForward = null,
-                                activeRoute = null,
-                            )
                         }
-                        else -> current.copy(connectionState = nextState)
+                        ConnectionState.Connecting,
+                        ConnectionState.Direct,
+                        ConnectionState.Relayed -> {
+                            current.copy(connectionState = nextState)
+                        }
                     }
                 }
                 if (stopService) {
@@ -565,15 +918,30 @@ class PortchimeController(
         }
     }
 
-    private suspend fun loadAndStartIdentity(reset: Boolean) {
+    private suspend fun loadAndStartIdentityLocked(reset: Boolean) {
         val result = withContext(ioDispatcher) {
-            if (reset) identityStore.resetAndCreate() else identityStore.loadOrCreate()
+            if (reset) {
+                identityStore.resetAndCreate()
+            } else {
+                identityStore.loadOrCreate(hasExistingPeers = peerStore.hasPersistedState())
+            }
         }
         when (result) {
-            is IdentityLoadResult.Unavailable -> {
+            is IdentityLoadResult.KeyLost -> {
                 _uiState.update {
                     it.copy(
                         identityStatus = IdentityStatus.KeyUnavailable(result.reason),
+                        forwardPhase = ForwardPhase.Idle,
+                        activeForward = null,
+                        activeRoute = null,
+                    )
+                }
+            }
+            is IdentityLoadResult.TemporaryError -> {
+                _uiState.update {
+                    it.copy(
+                        identityStatus = IdentityStatus.RecoverableError(result.reason),
+                        forwardPhase = ForwardPhase.Idle,
                         activeForward = null,
                         activeRoute = null,
                     )
@@ -597,7 +965,7 @@ class PortchimeController(
                 } catch (e: PortchimeException) {
                     _uiState.update {
                         it.copy(
-                            identityStatus = IdentityStatus.KeyUnavailable(
+                            identityStatus = IdentityStatus.RecoverableError(
                                 userMessage(e.failure, e.message),
                             ),
                         )
@@ -605,8 +973,8 @@ class PortchimeController(
                 } catch (_: Exception) {
                     _uiState.update {
                         it.copy(
-                            identityStatus = IdentityStatus.KeyUnavailable(
-                                "Could not initialize the Portchime client.",
+                            identityStatus = IdentityStatus.RecoverableError(
+                                "Could not initialize the Portchime client. Retry to try again.",
                             ),
                         )
                     }

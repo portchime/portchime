@@ -24,6 +24,18 @@ class FilePeerStore(
         readLocked()
     }
 
+    fun hasPersistedState(): Boolean = synchronized(lock) {
+        if (!storageFile.exists()) {
+            return false
+        }
+        try {
+            readLocked().isNotEmpty()
+        } catch (_: PortchimeException) {
+            // An unreadable or malformed peer file still represents existing profile state.
+            true
+        }
+    }
+
     override fun save(peer: Peer) = synchronized(lock) {
         if (!ClientValidation.isValidHostLabel(peer.label)) {
             throw PortchimeException(
