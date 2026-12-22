@@ -76,7 +76,7 @@ enum HostCommand {
         #[arg(long, value_parser = desktop_cli::address)]
         session: Option<std::net::SocketAddr>,
         #[cfg(feature = "desktop")]
-        /// Also accept paired devices through this relay (e.g. https://relay.example)
+        /// Connect to this HTTPS relay in the background (see status for availability)
         #[arg(long, requires = "session")]
         relay: Option<iroh::RelayUrl>,
         #[cfg(target_os = "macos")]
@@ -264,7 +264,7 @@ fn main() -> ExitCode {
         if error.use_stderr() && std::env::args_os().skip(1).any(|arg| {
             matches!(
                 arg.to_str().and_then(|s| s.split('=').next()),
-                Some("grant" | "identity" | "open" | "list" | "--route" | "--session" | "--listen")
+                Some("grant" | "identity" | "open" | "list" | "--route" | "--session" | "--relay" | "--listen")
             )
         }) {
             eprintln!("error: invalid desktop arguments. See 'portchime --help'.");

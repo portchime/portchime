@@ -2,6 +2,9 @@
 
 #[cfg(feature = "host")]
 pub(crate) mod pairing;
+#[cfg(feature = "relay-tests")]
+#[doc(hidden)]
+pub mod relay_tests;
 
 use std::any::Any;
 use std::net::SocketAddr;
@@ -26,18 +29,22 @@ pub(crate) const STREAM_LIMIT: u32 = 32;
 const MAX_HANDSHAKES: usize = 8;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
 const RELAY_PROBE_LIMIT: Duration = Duration::from_secs(3);
+// A fresh dial on a hotspot has to finish DNS, TLS, and relay registration
+// before a retry discards that work and starts over.
+const RELAY_CONNECT_LIMIT: Duration = Duration::from_secs(10);
 
-/// Direct connections use one local UDP socket. Relay connections use only
-/// the specified HTTPS listener and trust root, with no IP transport.
+/// Direct sessions use one local UDP socket. Only the two relay routes
+/// contact an HTTPS relay.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Route {
     Direct(SocketAddr),
+    /// Uses only the specified HTTPS listener and trust root, with no UDP socket.
     Relay {
         address: SocketAddr,
         root: CertificateDer<'static>,
     },
-    /// Connects through this relay and moves to a direct path when one works.
+    /// Uses a single HTTPS relay and can switch to a direct path.
     /// Without a local address, all traffic stays on the relay.
     Anywhere {
         bind: Option<SocketAddr>,
@@ -89,7 +96,7 @@ pub struct Endpoint {
 }
 
 enum Purpose {
-    Session,
+    Session(CaTlsConfig),
     #[cfg(feature = "host")]
     PairingHost,
     #[cfg(feature = "host")]
@@ -115,6 +122,16 @@ pub(crate) fn valid_ip(addr: SocketAddr) -> bool {
         && !addr.ip().is_multicast()
         && !matches!(addr, SocketAddr::V4(v4) if v4.ip().is_broadcast())
         && !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
+}
+
+pub(crate) fn valid_relay(relay: &iroh::RelayUrl) -> bool {
+    relay.scheme() == "https"
+        && relay.host().is_some()
+        && relay.port() != Some(0)
+        && relay.username().is_empty()
+        && relay.password().is_none()
+        && relay.query().is_none()
+        && relay.fragment().is_none()
 }
 
 // A burst can delay new handshakes but cannot terminate an invitation or
@@ -158,29 +175,29 @@ impl Restricted {
             .max_concurrent_uni_streams(0u32.into())
             .datagram_receive_buffer_size(None)
             .datagram_send_buffer_size(0);
-        let alpns = match purpose {
-            Purpose::Session => vec![SESSION.to_vec()],
-            #[cfg(feature = "host")]
-            Purpose::PairingHost => vec![pairing::ALPN.to_vec()],
-            #[cfg(feature = "host")]
-            Purpose::PairingClient => vec![],
-        };
         // A caller can drop the runtime before a queued refusal reaches the
         // network. Bound that silent interval without timing out a comparison
         // while both devices are alive and waiting for operator input.
         #[cfg(feature = "host")]
         let transport = match purpose {
-            Purpose::Session => transport,
+            Purpose::Session(_) => transport,
             Purpose::PairingHost | Purpose::PairingClient => transport
                 .max_idle_timeout(Some(iroh::endpoint::VarInt::from_u32(10_000).into()))
                 .keep_alive_interval(Duration::from_secs(2))
                 .default_path_keep_alive_interval(Duration::from_secs(2)),
         };
+        let (alpns, roots) = match purpose {
+            Purpose::Session(roots) => (vec![SESSION.to_vec()], roots),
+            #[cfg(feature = "host")]
+            Purpose::PairingHost => (vec![pairing::ALPN.to_vec()], CaTlsConfig::default()),
+            #[cfg(feature = "host")]
+            Purpose::PairingClient => (vec![], CaTlsConfig::default()),
+        };
         let transport = transport.build();
         // Iroh's captive portal check sends HTTP to port 80, even when
         // the configured relay uses HTTPS on another port.
         let mut report = iroh::NetReportConfig::minimal();
-        report.https_probes = true;
+        report.https_probes = !matches!(route, Route::Direct(_));
         let builder = iroh::Endpoint::builder(presets::Empty)
             .net_report_config(report)
             // A downstream crate can enable Iroh's portmapper feature.
@@ -229,17 +246,15 @@ impl Restricted {
                 }
                 (inner, TransportAddr::Relay(url))
             }
-            Route::Anywhere { bind, relay } if bind.is_none_or(valid_ip) => {
+            Route::Anywhere { bind, relay } if bind.is_none_or(valid_ip) && valid_relay(&relay) => {
                 let config = RelayConfig::new(relay.clone(), None);
-                let mut builder = builder.relay_mode(RelayMode::Custom(config.into()));
+                let mut builder = builder
+                    .relay_mode(RelayMode::Custom(config.into()))
+                    .ca_tls_config(roots);
                 if let Some(addr) = bind {
                     builder = builder.bind_addr(addr).map_err(|_| Error::InvalidRoute)?;
                 }
                 let inner = builder.bind().await.map_err(|_| Error::Bind)?;
-                if timeout(HANDSHAKE_LIMIT, inner.online()).await.is_err() {
-                    inner.close().await;
-                    return Err(Error::RelayUnavailable);
-                }
                 (inner, TransportAddr::Relay(relay))
             }
             _ => return Err(Error::InvalidRoute),
@@ -339,18 +354,45 @@ impl Restricted {
     }
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "relay-tests"))]
 pub(crate) struct Sessions {
     socket: Arc<Restricted>,
     budget: HandshakeBudget,
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "relay-tests"))]
+pub(crate) struct RelayStatus(std::sync::Weak<Restricted>);
+
+#[cfg(any(feature = "desktop", feature = "relay-tests"))]
+impl RelayStatus {
+    pub fn connected(&self) -> bool {
+        self.0.upgrade().is_some_and(|socket| {
+            socket
+                .inner
+                .home_relay_status()
+                .get()
+                .iter()
+                .any(|relay| relay.is_connected())
+        })
+    }
+}
+
+#[cfg(any(feature = "desktop", feature = "relay-tests"))]
 impl Sessions {
+    #[cfg(feature = "desktop")]
     pub async fn bind(
         key: SecretKey,
         address: SocketAddr,
         relay: Option<iroh::RelayUrl>,
+    ) -> Result<Self, Error> {
+        Self::bind_with_roots(key, address, relay, CaTlsConfig::default()).await
+    }
+
+    async fn bind_with_roots(
+        key: SecretKey,
+        address: SocketAddr,
+        relay: Option<iroh::RelayUrl>,
+        roots: CaTlsConfig,
     ) -> Result<Self, Error> {
         let route = match relay {
             None => Route::Direct(address),
@@ -359,7 +401,7 @@ impl Sessions {
                 relay,
             },
         };
-        let socket = Restricted::bind(key, route, Purpose::Session).await?;
+        let socket = Restricted::bind(key, route, Purpose::Session(roots)).await?;
         if socket.inner.bound_sockets() != [address] {
             socket.close().await;
             return Err(Error::Bind);
@@ -371,6 +413,13 @@ impl Sessions {
                 refill: tokio::time::Instant::now() + Duration::from_secs(1),
             },
         })
+    }
+
+    pub fn relay_status(&self) -> Option<RelayStatus> {
+        self.socket
+            .address
+            .is_relay()
+            .then(|| RelayStatus(Arc::downgrade(&self.socket)))
     }
 
     // Stream credit stays at zero until the policy owner admits this key.
@@ -389,7 +438,7 @@ impl Sessions {
         let _ = timeout(Duration::from_millis(500), self.socket.close()).await;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "desktop"))]
     pub(crate) fn client(&self) -> SessionClient {
         SessionClient(Arc::downgrade(&self.socket))
     }
@@ -430,7 +479,27 @@ impl SessionClient {
 impl Endpoint {
     /// Binds one explicit route. The peer key must come from a trusted source.
     pub async fn bind(key: SecretKey, peer: EndpointId, route: Route) -> Result<Self, Error> {
-        let socket = Restricted::bind(key, route, Purpose::Session).await?;
+        Self::bind_with_roots(key, peer, route, CaTlsConfig::default()).await
+    }
+
+    async fn bind_with_roots(
+        key: SecretKey,
+        peer: EndpointId,
+        route: Route,
+        roots: CaTlsConfig,
+    ) -> Result<Self, Error> {
+        // A dial has only a relay URL for the peer, even when a local UDP
+        // socket is available. The host can accept direct sessions immediately.
+        let wait_for_relay = matches!(route, Route::Anywhere { .. });
+        let socket = Restricted::bind(key, route, Purpose::Session(roots)).await?;
+        if wait_for_relay
+            && timeout(RELAY_CONNECT_LIMIT, socket.inner.online())
+                .await
+                .is_err()
+        {
+            socket.close().await;
+            return Err(Error::RelayUnavailable);
+        }
         Ok(Self { peer, socket })
     }
 
@@ -641,6 +710,64 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn anywhere_requires_an_https_relay() {
+        for url in [
+            "http://127.0.0.1/",
+            "ws://127.0.0.1/",
+            "https://127.0.0.1:0/",
+            "https://name@127.0.0.1/",
+            "https://127.0.0.1/?query",
+            "https://127.0.0.1/#fragment",
+        ] {
+            let route = Route::Anywhere {
+                bind: None,
+                relay: url.parse().unwrap(),
+            };
+            let result =
+                Endpoint::bind(SecretKey::generate(), SecretKey::generate().public(), route).await;
+            assert!(matches!(result, Err(Error::InvalidRoute)));
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn direct_sessions_have_no_relay_or_address_lookup() {
+        let addr = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+        let udp = std::net::UdpSocket::bind(addr)
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let key = SecretKey::generate();
+        let client = Endpoint::bind(SecretKey::generate(), key.public(), Route::Direct(addr))
+            .await
+            .unwrap();
+        let mut host = Sessions::bind(key, udp, None).await.unwrap();
+        assert!(host.relay_status().is_none());
+        let (outgoing, incoming) = timeout(HANDSHAKE_LIMIT, async {
+            tokio::join!(client.connect(TransportAddr::Ip(udp)), host.accept())
+        })
+        .await
+        .unwrap();
+        let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
+        for connection in [&outgoing, &incoming] {
+            assert!(
+                connection
+                    .paths()
+                    .iter()
+                    .any(|path| path.is_ip() && path.is_selected())
+            );
+            assert!(connection.paths().iter().all(|path| !path.is_relay()));
+        }
+        for endpoint in [&host.socket.inner, &client.socket.inner] {
+            assert!(endpoint.address_lookup().unwrap().is_empty());
+            assert!(endpoint.home_relay_status().get().is_empty());
+            assert!(endpoint.addr().relay_urls().next().is_none());
+            assert_eq!(endpoint.bound_sockets().len(), 1);
+        }
+        tokio::join!(host.close(), client.close());
     }
 
     #[tokio::test]

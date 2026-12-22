@@ -4,7 +4,7 @@ use super::*;
 use crate::forward::StopLimits;
 use crate::policy::STOPPED;
 use crate::state::{STALE, UNCONFIGURED, UNCONFIRMED, WRONG_BINDING};
-use crate::transport::Sessions;
+use crate::transport::{RelayStatus, Sessions, valid_relay};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::thread;
@@ -29,6 +29,7 @@ pub(super) struct Listener {
     endpoint: crate::transport::SessionClient,
     #[cfg(test)]
     pub(super) runtime: tokio::runtime::Handle,
+    relay: Option<RelayStatus>,
     forwards: HashMap<SocketAddr, Forward>,
     cancel: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -137,12 +138,16 @@ impl Host {
         self.enable_sessions_inner(address, None, StopLimits::PRODUCTION)
     }
 
-    /// Also accepts paired devices through a relay, which sees no session contents.
+    /// Starts direct sessions immediately. The host connects to the HTTPS
+    /// relay in the background and retries if it goes offline.
     pub fn enable_sessions_via(
         &mut self,
         address: SocketAddr,
         relay: iroh::RelayUrl,
     ) -> Result<()> {
+        if !valid_relay(&relay) {
+            return Err("specify an HTTPS relay URL without credentials, a query, or a fragment");
+        }
         self.enable_sessions_inner(address, Some(relay), StopLimits::PRODUCTION)
     }
 
@@ -185,21 +190,22 @@ impl Host {
                     let client = (listener.client(), tokio::runtime::Handle::current());
                     #[cfg(not(test))]
                     let client = ();
-                    if ready.send(client).is_ok() {
+                    if ready.send((listener.relay_status(), client)).is_ok() {
                         crate::forward::desktop::run(listener, policy, stop, limits).await;
                     }
                 });
             })
             .map_err(|_| "could not start session runtime")?;
-        let Ok(_client) = started.recv() else {
+        let Ok((relay, _client)) = started.recv() else {
             let _ = worker.join();
-            return Err("requested session address or relay unavailable");
+            return Err("requested session address unavailable");
         };
         self.sessions = Some(Listener {
             #[cfg(test)]
             endpoint: _client.0,
             #[cfg(test)]
             runtime: _client.1,
+            relay,
             forwards: HashMap::new(),
             cancel: Some(cancel),
             worker: Some(worker),
@@ -314,6 +320,13 @@ impl Host {
                     "Host running ({} services). {transport}\n",
                     self.services.len()
                 );
+                if let Some(relay) = self.sessions.as_ref().and_then(|s| s.relay.as_ref()) {
+                    result.push_str(if relay.connected() {
+                        "Relay connected.\n"
+                    } else {
+                        "Relay offline.\n"
+                    });
+                }
                 if self.unapplied() {
                     result.push_str(UNAPPLIED);
                     result.push('\n');
@@ -434,4 +447,81 @@ pub fn report(dir: &Path) -> Result<String> {
 
 pub fn identity(dir: &Path) -> Result<[u8; 32]> {
     Ok(*ClientProfile::open(dir, false)?.key.public().as_bytes())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn offline_relay_does_not_block_direct_sessions_or_status() {
+    use crate::transport::{Endpoint, Route};
+    use iroh::{SecretKey, TransportAddr};
+    use std::net::{TcpListener, UdpSocket};
+
+    let root = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let dir = paths::directory(&root.path().join("profile"), true).unwrap();
+    let db = paths::database(&dir, true).unwrap();
+    paths::create_database(&db).unwrap();
+    let key = SecretKey::generate();
+    let peer = SecretKey::generate();
+    let mut state = State::open(&db).unwrap();
+    state
+        .initialize(
+            &dir,
+            Path::new(UNCONFIGURED),
+            &Profile {
+                id: "a".repeat(32),
+                public_key: *key.public().as_bytes(),
+            },
+        )
+        .unwrap();
+    state.prepare_unconfigured().unwrap();
+    state.save_peer(peer.public().as_bytes(), "phone").unwrap();
+    drop(state);
+    let open = || {
+        Host::open_profile(
+            &dir,
+            None,
+            |_| identity::Identity::from_bytes(&key.to_bytes()),
+            catalog,
+        )
+        .unwrap()
+    };
+    let local = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    let udp = UdpSocket::bind(local).unwrap().local_addr().unwrap();
+    let stalled = TcpListener::bind(local).unwrap();
+    let relay = stalled.local_addr().unwrap();
+    let mut host = open();
+    assert!(
+        host.enable_sessions_via(udp, format!("http://{relay}").parse().unwrap())
+            .is_err()
+    );
+    host.enable_sessions(udp).unwrap();
+    let (mut stream, _other) = UnixStream::pair().unwrap();
+    let status = |host: &mut Host, stream: &mut UnixStream| {
+        String::from_utf8(host.execute(REPORT, stream).unwrap()).unwrap()
+    };
+    let direct = status(&mut host, &mut stream);
+    assert!(!direct.contains("Relay"));
+    assert!(direct.contains("phone (Disconnected)"));
+    drop(host);
+
+    let mut host = open();
+    host.enable_sessions_via(udp, format!("https://{relay}").parse().unwrap())
+        .unwrap();
+    let client = Endpoint::bind(peer, key.public(), Route::Direct(local))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let conn = client.connect(TransportAddr::Ip(udp)).await.unwrap();
+        let _stream = conn.open_bi().await.unwrap();
+        let report = status(&mut host, &mut stream);
+        assert!(report.contains("Relay offline.\n"));
+        assert!(report.contains("phone (Direct)"));
+        assert!(!report.contains(&relay.to_string()));
+    })
+    .await
+    .unwrap();
+    client.close().await;
 }

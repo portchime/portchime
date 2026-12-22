@@ -2,18 +2,18 @@
 mod support;
 
 use iroh::endpoint::presets;
-use iroh::{Endpoint as Bare, EndpointAddr, RelayMode, SecretKey};
+use iroh::{Endpoint as Bare, EndpointAddr, RelayMode, SecretKey, TransportAddr};
 use iroh_relay::server::{self, CertConfig, RelayUrls, Server, TlsConfig};
 use iroh_relay::{RelayConfig, tls::CaTlsConfig};
-use portchime::transport::{Endpoint, Error, Route};
+use portchime::transport::{Endpoint, Error, Route, relay_tests};
 use rustls::NamedGroup;
 use rustls::crypto::SupportedKxGroup;
 use rustls::pki_types::CertificateDer;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 use support::*;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -25,16 +25,38 @@ struct Relay {
 
 impl Relay {
     async fn start(groups: Vec<&'static dyn SupportedKxGroup>) -> Self {
+        let (root, config) = Self::certificate(groups);
+        Self::serve(
+            TcpListener::bind(local()).unwrap(),
+            root,
+            config,
+            server::AllowAll,
+        )
+        .await
+    }
+
+    fn certificate(
+        groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> (CertificateDer<'static>, rustls::ServerConfig) {
         let (mut roots, keys) = server::testing::self_signed_tls_certs_and_config();
         let config = rustls::ServerConfig::builder_with_provider(provider(groups))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(keys.cert_resolver);
-        let listener = TcpListener::bind(local()).unwrap();
+        (roots.remove(0), config)
+    }
+
+    async fn serve(
+        listener: TcpListener,
+        root: CertificateDer<'static>,
+        config: rustls::ServerConfig,
+        access: impl server::AccessControl,
+    ) -> Self {
         let address = listener.local_addr().unwrap();
         let mut relay = server::RelayConfig::new(local());
         let url = format!("https://{address}/").parse().unwrap();
+        relay.access = Arc::new(access);
         relay.relay_urls = Some(RelayUrls::new([url]).unwrap());
         relay.tls = Some(
             TlsConfig::from_https_listener(
@@ -51,8 +73,12 @@ impl Relay {
         Self {
             server,
             address,
-            root: roots.remove(0),
+            root,
         }
+    }
+
+    fn fixture(&self) -> relay_tests::Relay {
+        relay_tests::Relay::new(self.address, self.root.clone()).unwrap()
     }
 
     fn route(&self) -> Route {
@@ -204,4 +230,204 @@ async fn relay_failure_does_not_probe_cleartext_http() {
         _ = tokio::time::sleep(DEADLINE) => panic!("relay diagnosis timed out"),
     }
     relay.server.shutdown().await.unwrap();
+}
+
+fn udp_address() -> SocketAddr {
+    UdpSocket::bind(local()).unwrap().local_addr().unwrap()
+}
+
+async fn wait_for_relay(host: &relay_tests::Host, connected: bool) {
+    while host.connected() != connected {
+        sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn anywhere_host_accepts_direct_while_offline_and_recovers_twice() {
+    // Iroh waits 20 to 26 seconds between network reports when it has
+    // never seen a working relay. A later outage uses its reconnect loop.
+    timeout(Duration::from_secs(60), async {
+        let (root, config) = Relay::certificate(vec![HYBRID]);
+        let offline = tokio::net::TcpListener::bind(local()).await.unwrap();
+        let address = offline.local_addr().unwrap();
+        let fixture = relay_tests::Relay::new(address, root.clone()).unwrap();
+        let host_key = SecretKey::generate();
+        let client_key = SecretKey::generate();
+        let (host_id, client_id) = (host_key.public(), client_key.public());
+        let udp = udp_address();
+        let mut host = timeout(
+            Duration::from_secs(2),
+            fixture.host(host_key, client_id, udp),
+        )
+        .await
+        .expect("host waited for the relay")
+        .unwrap();
+        assert!(!host.connected());
+        // Refuse the initial HTTPS probe, even if the relay is fast to start later.
+        drop(offline.accept().await.unwrap());
+        let direct = Endpoint::bind(client_key.clone(), host_id, Route::Direct(local()))
+            .await
+            .unwrap();
+        let (outgoing, incoming) =
+            tokio::join!(direct.connect(TransportAddr::Ip(udp)), host.accept());
+        let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
+        check_peer(&incoming, client_id, false);
+        echo(&outgoing, &incoming).await;
+        assert!(!host.connected());
+        tokio::join!(direct.close(), async { incoming.closed().await });
+
+        // Leave the relay down past Iroh's initial network report, so the
+        // retry has to discover a relay that has never been available.
+        sleep(Duration::from_secs(5)).await;
+        assert!(!host.connected());
+        let start = Instant::now();
+        let relay = Relay::serve(
+            offline.into_std().unwrap(),
+            root.clone(),
+            config.clone(),
+            server::AllowAll,
+        )
+        .await;
+        wait_for_relay(&host, true).await;
+        let client = fixture.client(client_key, host_id, None).await.unwrap();
+        let (outgoing, incoming) = tokio::join!(client.connect(client.address()), host.accept());
+        let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
+        check_peer(&outgoing, host_id, true);
+        check_peer(&incoming, client_id, true);
+        echo(&outgoing, &incoming).await;
+        eprintln!("first relay start to echo: {:?}", start.elapsed());
+
+        relay.server.shutdown().await.unwrap();
+        wait_for_relay(&host, false).await;
+        let start = Instant::now();
+        let relay = Relay::serve(
+            TcpListener::bind(address).unwrap(),
+            root,
+            config,
+            server::AllowAll,
+        )
+        .await;
+        wait_for_relay(&host, true).await;
+        // Keep both endpoints and the original peer connection alive.
+        echo(&outgoing, &incoming).await;
+        check_peer(&incoming, client_id, true);
+        eprintln!("relay restart to echo: {:?}", start.elapsed());
+        tokio::join!(client.close(), host.close());
+        relay.server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn anywhere_moves_from_relay_to_direct() {
+    timeout(DEADLINE, async {
+        let relay = Relay::start(vec![HYBRID]).await;
+        assert_eq!(relay.tls_group().await, NamedGroup::X25519MLKEM768);
+        let fixture = relay.fixture();
+        let (a, b) = (SecretKey::generate(), SecretKey::generate());
+        let (client_id, host_id) = (a.public(), b.public());
+        let mut host = fixture.host(b, client_id, udp_address()).await.unwrap();
+        wait_for_relay(&host, true).await;
+        let client = fixture.client(a, host_id, Some(local())).await.unwrap();
+        // The client gets just the relay URL. Both peers have to learn the
+        // direct addresses over this connection.
+        let start = Instant::now();
+        let (outgoing, incoming) = tokio::join!(client.connect(client.address()), host.accept());
+        let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
+        assert!(
+            outgoing
+                .paths()
+                .iter()
+                .any(|path| path.is_relay() && path.stats().udp_tx.bytes > 0)
+        );
+        for conn in [&outgoing, &incoming] {
+            conn.paths_stream()
+                .wait_any(|p| p.is_selected() && p.is_ip())
+                .await
+                .unwrap();
+        }
+        eprintln!("relay dial to selected direct path: {:?}", start.elapsed());
+        check_peer(&outgoing, host_id, false);
+        check_peer(&incoming, client_id, false);
+        relay.server.shutdown().await.unwrap();
+        wait_for_relay(&host, false).await;
+        echo(&outgoing, &incoming).await;
+        tokio::join!(client.close(), host.close());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn anywhere_waits_for_slow_registration() {
+    #[derive(Debug)]
+    struct Slow;
+    impl server::AccessControl for Slow {
+        async fn on_connect(&self, _: &server::ClientRequest) -> server::Access {
+            sleep(Duration::from_secs(5)).await;
+            server::Access::Allow
+        }
+    }
+
+    timeout(DEADLINE, async {
+        let (root, config) = Relay::certificate(vec![HYBRID]);
+        let relay = Relay::serve(TcpListener::bind(local()).unwrap(), root, config, Slow).await;
+        let start = Instant::now();
+        let client = relay
+            .fixture()
+            .client(SecretKey::generate(), SecretKey::generate().public(), None)
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        client.close().await;
+        relay.server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn test_roots_are_limited_to_loopback() {
+    let root = Relay::certificate(vec![HYBRID]).0;
+    for addr in [
+        "192.0.2.1:443",
+        "[2001:db8::1]:443",
+        "0.0.0.0:443",
+        "127.0.0.1:0",
+    ] {
+        assert!(matches!(
+            relay_tests::Relay::new(addr.parse().unwrap(), root.clone()),
+            Err(Error::InvalidRoute)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn anywhere_rejects_classical_tls_and_untrusted_certificates() {
+    timeout(Duration::from_secs(14), async {
+        let classical = Relay::start(vec![CLASSICAL]).await;
+        let hybrid = Relay::start(vec![HYBRID]).await;
+        assert_eq!(classical.tls_group().await, NamedGroup::X25519);
+        assert_eq!(hybrid.tls_group().await, NamedGroup::X25519MLKEM768);
+        let peer = SecretKey::generate().public();
+        let fixture = classical.fixture();
+        let wrong = relay_tests::Relay::new(hybrid.address, classical.root.clone()).unwrap();
+        let default = Route::Anywhere {
+            bind: None,
+            relay: hybrid.server.https_url().unwrap(),
+        };
+        let (classical_result, untrusted_result, default_result) = tokio::join!(
+            fixture.client(SecretKey::generate(), peer, Some(local())),
+            wrong.client(SecretKey::generate(), peer, None),
+            Endpoint::bind(SecretKey::generate(), peer, default),
+        );
+        for result in [classical_result, untrusted_result, default_result] {
+            assert!(matches!(result, Err(Error::RelayUnavailable)));
+        }
+        classical.server.shutdown().await.unwrap();
+        hybrid.server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }

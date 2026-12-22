@@ -188,13 +188,24 @@ impl Policy {
         let owner = self.lock()?;
         let mut report = String::new();
         for device in owner.state.status()? {
-            let direct = owner.sessions.values().any(|c| {
-                c.remote_id().as_bytes() == &device.peer
-                    && c.paths()
-                        .iter()
-                        .any(|path| path.is_selected() && path.is_ip())
-            });
-            let path = if direct { "Direct" } else { "Disconnected" };
+            // Separate forwards to the same device can select different paths.
+            let (mut direct, mut relayed) = (false, false);
+            for connection in owner
+                .sessions
+                .values()
+                .filter(|c| c.remote_id().as_bytes() == &device.peer && c.close_reason().is_none())
+            {
+                for path in connection.paths().iter().filter(|path| path.is_selected()) {
+                    direct |= path.is_ip();
+                    relayed |= path.is_relay();
+                }
+            }
+            let path = match (direct, relayed) {
+                (true, true) => "Direct and relayed",
+                (true, false) => "Direct",
+                (false, true) => "Relayed",
+                (false, false) => "Disconnected",
+            };
             writeln!(
                 report,
                 "{} ({path}), {} grants",
