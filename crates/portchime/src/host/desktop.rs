@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::forward::StopLimits;
-use crate::policy::{STOPPED, WRONG_KEY};
+use crate::policy::STOPPED;
 use crate::state::{STALE, UNCONFIGURED, UNCONFIRMED, WRONG_BINDING};
 use crate::transport::Sessions;
 use std::collections::HashMap;
@@ -11,7 +11,8 @@ use std::thread;
 use tokio::sync::oneshot;
 
 pub(super) const PREVIEW: u8 = 6;
-const GRANT: u8 = 7;
+// Never reuse 7. An older CLI sends it with a client key and expects the host
+// to compare that key before approving the grant.
 const REVOKE: u8 = 8;
 const UNPAIR: u8 = 9;
 const APPLY: u8 = 10;
@@ -287,7 +288,6 @@ impl Host {
             Err(STALE) => (1, &[][..]),
             Err(STOPPED) => (2, &[][..]),
             Err(UNAPPLIED | CONFLICT) => (3, &[][..]),
-            Err(WRONG_KEY) => (5, &[][..]),
             Err(UNCONFIRMED) => (6, &[][..]),
             _ => (4, &[][..]),
         };
@@ -339,23 +339,21 @@ impl Host {
                 if self.unapplied() {
                     return Err(UNAPPLIED);
                 }
-                if op == PREVIEW {
-                    let (token, target, revision) = policy.preview(&label, &name)?;
-                    let mut bytes = token.to_vec();
-                    bytes.extend(revision.to_be_bytes());
-                    bytes.extend(target.to_string().bytes());
-                    Ok(bytes)
-                } else {
-                    let mut token = [0; 16];
-                    let mut key = [0; 32];
-                    stream.read_exact(&mut token).map_err(|_| INTERRUPTED)?;
-                    if op == ALLOW {
-                        policy.allow(&label, &name, token)?;
-                        return Ok(Vec::new());
+                match op {
+                    PREVIEW => {
+                        let (token, target, revision) = policy.preview(&label, &name)?;
+                        let mut bytes = token.to_vec();
+                        bytes.extend(revision.to_be_bytes());
+                        bytes.extend(target.to_string().bytes());
+                        Ok(bytes)
                     }
-                    stream.read_exact(&mut key).map_err(|_| INTERRUPTED)?;
-                    policy.grant(&label, &name, token, key)?;
-                    Ok(Vec::new())
+                    ALLOW => {
+                        let mut token = [0; 16];
+                        stream.read_exact(&mut token).map_err(|_| INTERRUPTED)?;
+                        policy.allow(&label, &name, token)?;
+                        Ok(Vec::new())
+                    }
+                    _ => Err(INVALID),
                 }
             }
         }
@@ -397,7 +395,6 @@ fn call(directory: &Path, op: u8, names: &[&str], proof: &[u8]) -> Result<Vec<u8
         1 => Err(STALE),
         2 => Err(STOPPED),
         3 => Err(UNAPPLIED),
-        5 => Err(WRONG_KEY),
         6 => Err(UNCONFIRMED),
         _ => Err(INTERRUPTED),
     }
@@ -412,12 +409,6 @@ pub fn preview(dir: &Path, label: &str, name: &str) -> Result<([u8; 16], SocketA
         .and_then(|s| s.parse().ok())
         .ok_or(INTERRUPTED)?;
     Ok((*token, target, i64::from_be_bytes(*revision)))
-}
-
-pub fn grant(dir: &Path, label: &str, name: &str, token: [u8; 16], key: [u8; 32]) -> Result<()> {
-    let mut proof = token.to_vec();
-    proof.extend(key);
-    call(dir, GRANT, &[label, name], &proof).map(drop)
 }
 
 /// Approves the exact preview behind this single-use token.

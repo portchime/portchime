@@ -398,16 +398,7 @@ async fn apply_rejects_stale_confirmations_and_never_resurrects_retired_handles(
         denied(&connection, code).await;
         fs::write(&config, &original).unwrap();
         desktop::apply(d.dir()).unwrap();
-        assert!(
-            desktop::grant(
-                d.dir(),
-                "phone",
-                "code",
-                stale,
-                *d.lab.client.key.public().as_bytes()
-            )
-            .is_err()
-        );
+        assert!(desktop::allow(d.dir(), "phone", "code", stale).is_err());
         denied(&connection, code).await;
         let changed = d.grant(&connection, "code").await;
         assert!(changed.service == code.service && changed.grant != code.grant);
@@ -427,6 +418,26 @@ async fn apply_rejects_stale_confirmations_and_never_resurrects_retired_handles(
     .unwrap();
 }
 
+// An older CLI sends request 7 with a key that it expects the host to compare.
+#[tokio::test]
+async fn a_grant_request_that_carries_a_key_is_refused() {
+    timeout(LIMIT, async {
+        let d = Desktop::new().await;
+        let token = desktop::preview(d.dir(), "phone", "code").unwrap().0;
+        let mut request = b"\x07\x05phone\x04code".to_vec();
+        request.extend(token);
+        request.extend(d.lab.client.key.public().as_bytes());
+        let mut stream = admin(d.dir()).unwrap();
+        stream.write_all(&request).unwrap();
+        let mut reply = [0; 5];
+        stream.read_exact(&mut reply).unwrap();
+        assert_ne!(reply[0], 0);
+        assert!(list(&d.connect().await, None).await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn pending_retry_and_old_grant_prompt_cannot_undo_unpair_or_revoke() {
     timeout(LIMIT, async {
@@ -435,16 +446,7 @@ async fn pending_retry_and_old_grant_prompt_cannot_undo_unpair_or_revoke() {
         let code = d.grant(&connection, "code").await;
         let token = desktop::preview(d.dir(), "phone", "code").unwrap().0;
         desktop::revoke(d.dir(), "phone", "code").unwrap();
-        assert!(
-            desktop::grant(
-                d.dir(),
-                "phone",
-                "code",
-                token,
-                *d.lab.client.key.public().as_bytes()
-            )
-            .is_err()
-        );
+        assert!(desktop::allow(d.dir(), "phone", "code", token).is_err());
         denied(&connection, code).await;
         let (host, guest) = d.lab.codes().await;
         assert_eq!(desktop::unpair(d.dir(), "phone"), Ok(true));
@@ -587,7 +589,7 @@ mod profile {
         let peer = unconfigured(root.path(), "peer");
         let mut host = open(&device, Some(&path)).unwrap();
         confirm(&host, &peer, "peer");
-        grant(&host, &peer, "peer");
+        grant(&host, "peer");
         sessions(&mut host);
         host.pairing.state.fail_revoke_commit();
         let policy = std::sync::Arc::downgrade(&host.pairing.state);
@@ -641,7 +643,7 @@ mod profile {
             let here = sessions(&mut host);
             let there = sessions(&mut remote);
             remote.activate_first(&path).unwrap();
-            let web = grant(&remote, &device, "device");
+            let web = grant(&remote, "device");
             let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
             host.start_forward(peer.key.public(), there, web, listen).await.unwrap();
             let mut app = TcpStream::connect(listen).await.unwrap();
@@ -701,12 +703,10 @@ mod profile {
             .unwrap();
     }
 
-    fn grant(host: &Host, peer: &Device, label: &str) -> Open {
+    fn grant(host: &Host, label: &str) -> Open {
         let policy = &host.pairing.state;
         let (token, _, _) = policy.preview(label, "web").unwrap();
-        policy
-            .grant(label, "web", token, *peer.key.public().as_bytes())
-            .unwrap()
+        policy.allow(label, "web", token).unwrap()
     }
 
     async fn exchange(local: &mut TcpStream, remote: &mut TcpStream, marker: u8) {
@@ -732,7 +732,7 @@ mod profile {
             let path = root.path().join("web.yml");
             write_config(&path, target.local_addr().unwrap());
             second.activate_first(&path).unwrap();
-            let web = grant(&second, &a, "home");
+            let web = grant(&second, "home");
             let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
             let peer = b.key.public();
             let resume = hold_runtime(&first);
@@ -790,7 +790,7 @@ mod profile {
             let remote = root.path().join("remote.yml");
             write_config(&remote, target.local_addr().unwrap());
             second.activate_first(&remote).unwrap();
-            let remote_web = grant(&second, &a, "home");
+            let remote_web = grant(&second, "home");
             let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
             first
                 .start_forward(b.key.public(), there, remote_web, listen)
@@ -821,7 +821,7 @@ mod profile {
             );
             write_config(&path, local.local_addr().unwrap());
             first.apply_catalog(None).unwrap();
-            let web = grant(&first, &b, "office");
+            let web = grant(&first, "office");
             assert_eq!(first.pairing.state.preview("office", "web").unwrap().2, 2);
             let mut active = Active::open(&incoming, web, &local).await;
             active.exchange(b"before", b"ok").await;

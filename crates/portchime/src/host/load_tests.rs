@@ -179,7 +179,7 @@ impl Lab {
     async fn grant(&self, connection: &Connection) -> Open {
         let (token, target, _) = desktop::preview(&self.directory, "phone", "code").unwrap();
         assert!(target == self.listener.local_addr().unwrap());
-        desktop::grant(&self.directory, "phone", "code", token, self.peer).unwrap();
+        desktop::allow(&self.directory, "phone", "code", token).unwrap();
         advertised(connection).await.expect("missing grant")
     }
 
@@ -676,7 +676,7 @@ async fn retiring_session_preserves_healthy_sibling_live_revoke_and_fifth_contro
 
         for name in ["web", "code"] {
             let (token, _, _) = desktop::preview(&directory, "phone", name).unwrap();
-            desktop::grant(&directory, "phone", name, token, peer).unwrap();
+            desktop::allow(&directory, "phone", name, token).unwrap();
         }
 
         let mut conns = Vec::new();
@@ -853,7 +853,7 @@ async fn pending_dial_stop_refunds_and_local_revoke_consumes_stop_budget() {
         state.save_peer(&peer, "phone").unwrap();
         let policy = Arc::new(Policy::new(state));
         let (token, _, _) = policy.preview("phone", "code").unwrap();
-        let mut selector = policy.grant("phone", "code", token, peer).unwrap();
+        let mut selector = policy.allow("phone", "code", token).unwrap();
 
         let route_addr = UdpSocket::bind(LOCAL).unwrap().local_addr().unwrap();
         let sessions = Sessions::bind(key, route_addr, None).await.unwrap();
@@ -901,7 +901,7 @@ async fn pending_dial_stop_refunds_and_local_revoke_consumes_stop_budget() {
             held_rx.push(rx);
             if i + 1 < LIMITS.retire_at {
                 let (token, _, _) = policy.preview("phone", "code").unwrap();
-                selector = policy.grant("phone", "code", token, peer).unwrap();
+                selector = policy.allow("phone", "code", token).unwrap();
             }
         }
 
@@ -993,7 +993,7 @@ async fn client_forward_run_drains_healthy_sibling_frees_fixed_port_and_keeps_se
             .unwrap();
         for name in ["web", "code"] {
             let (token, _, _) = desktop::preview(&directory, "phone", name).unwrap();
-            desktop::grant(&directory, "phone", name, token, peer).unwrap();
+            desktop::allow(&directory, "phone", name, token).unwrap();
         }
 
         let conn_web = endpoint.connect(TransportAddr::Ip(route)).await.unwrap();
@@ -1253,7 +1253,7 @@ async fn retiring_preserves_final_transfer_behind_paused_tcp_reader_in_both_dire
             .await
             .unwrap();
         let (token, _, _) = desktop::preview(&directory, "phone", "web").unwrap();
-        desktop::grant(&directory, "phone", "web", token, peer).unwrap();
+        desktop::allow(&directory, "phone", "web", token).unwrap();
 
         // Direction 1: Host retires and sends ApplicationClosed(2) while the
         // client's local TCP application is PAUSED reading a 1 MiB reply.
@@ -1567,7 +1567,7 @@ async fn retired_session_reports_session_limit_at_full_peer_capacity_while_prese
             .await
             .unwrap();
         let (token, _, _) = desktop::preview(&directory, "phone", "web").unwrap();
-        desktop::grant(&directory, "phone", "web", token, peer).unwrap();
+        desktop::allow(&directory, "phone", "web", token).unwrap();
 
         // Session 1: retiring forwarding session served by client Forward::run.
         // The client keeps the production limits, so only the host retires.

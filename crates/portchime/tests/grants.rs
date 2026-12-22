@@ -104,10 +104,12 @@ async fn protected_profiles_recheck_consent_on_apply_revoke_restart_and_unpair()
     tokio::try_join!(a.confirm(true), b.confirm(true)).unwrap();
     let list = || client::list(&device, "laptop", ip.into(), route);
     assert!(list().await.unwrap().is_empty());
-    let key = desktop::identity(&device).unwrap();
     let preview = || desktop::preview(&server, "phone", "code").unwrap().0;
-    let grant = |token| desktop::grant(&server, "phone", "code", token, key);
-    assert!(desktop::grant(&server, "phone", "code", preview(), [0; 32]).is_err());
+    let grant = |token| desktop::allow(&server, "phone", "code", token);
+    // Previewing again replaces the pending approval.
+    let replaced = preview();
+    preview();
+    assert!(grant(replaced).is_err());
     grant(preview()).unwrap();
     let first = list().await.unwrap()[0].0;
     let pending = preview();

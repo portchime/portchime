@@ -14,8 +14,6 @@ use crate::protocol::session::{Status, page};
 use crate::state::{Catalog, PEER_CONFLICT, Preview, Result, STALE, State};
 
 pub(crate) const STOPPED: &str = "profile stopped. Check storage, restart without --session, verify status, and repeat the change before serving";
-pub(crate) const WRONG_KEY: &str =
-    "client key does not match the paired device. Check the client's identity display";
 const TEARDOWN: Duration = Duration::from_millis(1500);
 const HOST_LIMIT: usize = 128;
 const PEER_LIMIT: usize = 32;
@@ -121,19 +119,6 @@ impl Policy {
         Ok((token, preview.target, preview.revision))
     }
 
-    pub fn grant(&self, label: &str, name: &str, token: [u8; 16], key: Key) -> Result<Open> {
-        self.change(|owner| {
-            let (issued, preview) = owner.pending.take().ok_or(STALE)?;
-            if token != issued {
-                return Err(STALE);
-            }
-            if key != preview.peer {
-                return Err(WRONG_KEY);
-            }
-            owner.state.grant(label, name, preview)
-        })
-    }
-
     /// The owner approved this exact preview. Pairing already verified the device.
     pub fn allow(&self, label: &str, name: &str, token: [u8; 16]) -> Result<Open> {
         self.change(|owner| {
@@ -179,7 +164,7 @@ impl Policy {
         let mut owner = self.lock()?;
         let result = write(&mut owner);
         owner.pending = None;
-        if matches!(result, Err(STALE | WRONG_KEY)) {
+        if matches!(result, Err(STALE)) {
             return result;
         }
         if result.is_err() || owner.invalidate().is_err() {
@@ -457,7 +442,7 @@ mod tests {
         state.save_peer(&peer, "phone").unwrap();
         let policy = Arc::new(Policy::new(state));
         let (token, target, _) = policy.preview("phone", "code").unwrap();
-        let selector = policy.grant("phone", "code", token, peer).unwrap();
+        let selector = policy.allow("phone", "code", token).unwrap();
         // Keep the registration alive independently of the cancellation
         // signal. A fast real socket close could otherwise hide an early ACK.
         let (cancel, cancelled) = oneshot::channel();
