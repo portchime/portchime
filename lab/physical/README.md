@@ -54,7 +54,9 @@ The host and client each run one command in a private foreground terminal. The [
 
 ## Test Through a Relay
 
-The relay run follows the trial for the remote alpha in one pass. It starts on a shared network, because v1 pairing needs a direct connection, and then the client leaves that network.
+The relay run takes synthetic services through the same steps as the trial for the remote alpha, so that a forwarding problem shows up before a real application is involved. **It does not run T3 Code, so a pass is not evidence that T3 Code recovered.** The owner still has to check T3 Code itself on the second network, after sleep, and after a change of network, using the signed build and the original `open` command.
+
+The run starts on a shared network, because v1 pairing needs a direct connection, and then the client leaves that network.
 
 1. Add the same `--relay` URL to both commands and leave out the benchmark options, because the speed comparison needs a direct link. Note that a public relay can see both IP addresses, the device IDs, and the amount and timing of traffic. The harness uses throwaway keys and synthetic data.
 
@@ -65,12 +67,14 @@ The relay run follows the trial for the remote alpha in one pass. It starts on a
    ```
 
 2. Pair as described above. The client then asks to be moved. Connect it to the other network (e.g. a phone hotspot), type `ready` on the client, and wait for `Waiting for code on the host.` Only then type `ready` on the host and approve `code` and `web`.
-3. With both services open, the client asks for five minutes of sleep and then for a change of network. Do each one and type `ready` once the computer is back online. The client allows 60 seconds from that point for the original command to answer again. The proposed target is 30 seconds, so compare it with `recovery_s` in the client report.
+3. With both services open, the client asks for five minutes of sleep and then for a change of network. Do each one and type `ready` once the computer is back online. The client allows 60 seconds from that point for `web` to answer through the original command, and then checks `code`. The `answered_s` entry in the client report is the time from typing `ready` to that answer. It leaves out any reconnecting that happened before then, so it cannot be compared with a recovery target.
 4. The harness revokes `code` while `web` stays open, restarts the host, and checks that the same command recovers and that `code` is still blocked. Approve `code` once more to finish.
 
 The client opens both services with one `open --also` command because a relay delivers only to the newest connection from each device. As such, the harness runs no other client command while that one is open. The transfers are 1 MiB rather than 64 MiB because iroh limits its public relays.
 
-The `pauses` entries in the client report record how long the computer slept (`slept_s`) and whether its local address changed (`address_changed`), without the address itself. Check them before accepting the result, because answering a prompt does not prove that the step was done. The `paths` list in the host report shows whether each check used a direct or relayed path.
+The `pauses` entries in the client report record how long the computer slept (`slept_s`) and whether its local address changed (`address_changed`), without the address itself. The client asks once more if it slept for less than four minutes or kept the same address after a move. If the step still cannot be confirmed, the run continues and ends as `unverified` on the client. Note that two networks can happen to assign the same address, and the report cannot tell that apart from a skipped step. **Read the client's result for these steps**, because the host cannot observe them.
+
+The host requires a relayed path at each check. The client leaves out `--bind` with a relay, so a direct path would mean that the run tested something else.
 
 ## Timing and Recovery
 
@@ -86,7 +90,7 @@ The `pauses` entries in the client report record how long the computer slept (`s
 | Pairing and denial | The initial list is empty. Granting only `code` leaves `web` unavailable. The client finds no `web` in its list and refuses to open it (`client_rejected_unlisted_web`). The host observes zero `web` accepts. An occupied local port is refused. |
 | Active traffic | A masked WebSocket echo and persistent HTTP request succeed. The host reports the selected path with one active stream for each service. A run without `--relay` requires a direct path. Applying an unchanged catalog removes no grants. |
 | Revoke | The host observes TCP teardown when the local command returns, within two seconds including process startup. Only then does the client attempt a new masked frame. The target receives no further bytes. A new request through the original listener reaches the host, which refuses Open (`retained_session_denied`, recorded in a direct run). In a relay run the same command also carries `web`, so the check is that the request closes and the command keeps running. A second HTTP exchange succeeds on the original socket at both ends. |
-| Restart and replacement | The previous HTTP connection ends. The `web` command from before the restart answers again on the same port without being restarted (`recovery_s`). Only `web` remains authorized, and a new command can reuse the port. Regranting `code` changes its grant ID. The [Rust tests](../../crates/portchime/src/host/grant_tests.rs) separately send stale and unauthorized Open requests to the host. |
+| Restart and replacement | The previous HTTP connection ends. The `web` command from before the restart answers again on the same port without being restarted (`answered_s`). Only `web` remains authorized, and a new command can reuse the port. Regranting `code` changes its grant ID. The [Rust tests](../../crates/portchime/src/host/grant_tests.rs) separately send stale and unauthorized Open requests to the host. |
 | Forwarding and unpair | Both half-closes, concurrent traffic during a paused download, and byte checks pass. Unpair closes both live services, denies the client another list, and leaves no peer or grant in the host database. A complete direct run expects three `code` accepts and at least 11 `web` accepts (51 with the comparison). An attempt cut off by the restart adds one and is counted in `interrupted_probes`. |
 
 Schema 4 reports identify the base commit separately from the source tree in a transfer archive. The source fingerprint covers the test inputs, while the binary digest identifies the executable used. A modified checkout reports a null tree ID and `modified_inputs` set to true because its base commit alone cannot identify the changes.
@@ -103,6 +107,7 @@ The host measures revocation locally because subtracting timestamps on different
 | --- | --- |
 | `passed` (exit 0) | All selected checks passed. |
 | `below_threshold` (exit 2) | The functional and integrity checks passed. At least one median transfer rate was below 50% of direct TCP. Keep the samples so the two directions can be analyzed independently. |
+| `unverified` (exit 3) | Every check passed, but the client could not confirm the sleep, the move, or the change of network. Do not count the run toward the trial. |
 | `failed` (exit 1) | Check the failing stage and failure category. A timeout or incorrect byte is a failure even when other transfers worked. |
 | `interrupted` (exit 130) or `running` | The run is incomplete. A hard stop can leave the last checkpoint and prevent cleanup. |
 

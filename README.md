@@ -2,7 +2,9 @@
 
 Portchime is a Rust command-line utility that lets one Mac open individual services on another Mac over an encrypted connection, whether both are on the same network or far apart.
 
-Each service stays on its loopback address, and the owner decides which paired device can open which service. For example, a laptop can use T3 Code running on a desktop Mac without that port being exposed to the network. The application still needs its own login because Portchime controls who can reach a service, not what they can do there.
+The owner decides which paired device can open which service. For example, a laptop can use T3 Code running on a desktop Mac while T3 Code itself listens only on that Mac's loopback address.
+
+Portchime controls who can reach a service through Portchime, and nothing else. Set each application to listen only on loopback (`127.0.0.1` or `::1`), because one that listens on every interface can still be reached from the network directly. Each application also needs its own login. Note that a grant covers an address and port, so whichever program is listening there is the one that gets shared.
 
 **This is an alpha release, and its security has not been independently reviewed.** Do not rely on Portchime to protect sensitive services yet. See [Known Limits](#known-limits) before using it.
 
@@ -57,20 +59,30 @@ Pairing needs both Macs on the same network, because an invitation can only be u
 
 ### 1. Start the Host
 
-1. On the host, create a configuration and edit `portchime.yaml` so that it contains only the services to share (see [Service Configuration](#service-configuration)).
+1. On the host, create a sample configuration.
 
    ```sh
    portchime init
+   ```
+
+2. Edit `portchime.yaml` so that it contains only the services to share (see [Service Configuration](#service-configuration)). The sample enables a service called `web` and leaves `code` commented out, so replace its contents with the following for this example, and then check the file.
+
+   ```yaml
+   services:
+     code: "127.0.0.1:3773"
+   ```
+
+   ```sh
    portchime config check
    ```
 
-2. Create the host profile, which stores the host's private key in the macOS Keychain. This is only needed once. Run the host commands from the same directory each time, because the profile is tied to this configuration file.
+3. Create the host profile, which stores the host's private key in the macOS Keychain. This is only needed once. Run the host commands from the same directory each time, because the profile is tied to this configuration file.
 
    ```sh
    portchime host setup
    ```
 
-3. Start the host and leave it running in this terminal. `en0` is usually the Wi-Fi interface. If macOS asks whether Portchime can accept incoming connections, allow it so that the client can reach the host.
+4. Start the host and leave it running in this terminal. `en0` is usually the Wi-Fi interface. If macOS asks whether Portchime can accept incoming connections, allow it so that the client can reach the host.
 
    ```sh
    HOST_IP=$(ipconfig getifaddr en0)
@@ -132,28 +144,37 @@ If the connection drops, `open` prints `Connection lost. Reconnecting.` and keep
 
 A relay is a server that both Macs connect to when neither can reach the other directly. Nothing contacts a relay unless one is given on the command line.
 
-1. On the host, choose a relay and add it to `host run`. This example uses one of the [public relays](https://docs.iroh.computer/concepts/relays) run by the iroh project, which are free, shared, and limited in speed. The iroh project recommends them for development and testing only and does not guarantee that they stay up. A private iroh relay also works if it has a publicly trusted certificate and supports `X25519MLKEM768`.
+1. On the client, press Ctrl-C to stop any `open` command from the previous steps, because the new one uses the same local port.
+2. On the host, choose a relay, stop the running host, and start it again with the relay. This example uses one of the [public relays](https://docs.iroh.computer/concepts/relays) run by the iroh project, which are free, shared, and limited in speed. The iroh project recommends them for development and testing only and does not guarantee that they stay up. A private iroh relay also works if it has a publicly trusted certificate and supports `X25519MLKEM768`.
 
    ```sh
+   portchime host stop
    portchime host run --session "$HOST_IP:43773" --relay https://use1-1.relay.n0.iroh.link./
    ```
 
    In another terminal, `portchime status` should include `Relay connected.`
 
-2. On the client, use the same relay as the route. Leave out `--bind`, because that address stops working when the client moves to another network.
+3. On the client, use the same relay as the route. Leave out `--bind`, because that address stops working when the client moves to another network.
 
    ```sh
    RELAY=https://use1-1.relay.n0.iroh.link./
    portchime open studio code --route "$RELAY" --listen 127.0.0.1:13773
    ```
 
-3. To use more than one service, add `--also` to the same command rather than starting a second one. A relay only delivers to the newest connection from each device, so a second `open` would cut off the first.
+4. To use more than one service, add each one to `portchime.yaml` and grant it first. For example, after adding `web: "127.0.0.1:8080"` under `services`, run the following on the host. Existing grants stay in place because `code` did not change.
+
+   ```sh
+   portchime config apply
+   portchime grant laptop web
+   ```
+
+5. On the client, stop the running `open` and start one command that carries both services. **Use a single `open` for each device with a relay**, because a relay only delivers to the newest connection from each device and a second command would take over from the first. The `--also` option adds a service on its own local port.
 
    ```sh
    portchime open studio code --route "$RELAY" --listen 127.0.0.1:13773 --also web=127.0.0.1:18080
    ```
 
-A relay cannot read what passes through it. However, it can see both IP addresses, the device IDs, the protocol name, and the time and amount of traffic. Note that running `list` through a relay pauses an open forward until the list finishes.
+A relay cannot read what passes through it. However, it can see both IP addresses, the device IDs, the protocol name, and the time and amount of traffic. For the same reason that a second `open` is a problem, running `list` through a relay interrupts an open forward until the list finishes, so run it before opening a service.
 
 ## Removing Access
 
@@ -172,7 +193,7 @@ Note that Portchime cannot undo what an application already did or end a login t
 
 - **Security** - No one outside the project has reviewed the pairing, encryption, or revocation.
 - **One direction for each pairing** - The client can open the host's services, and not the other way around. For the reverse, pair again with the roles swapped and give the new profiles their own directory with `--profile` (e.g. `--profile "$HOME/.portchime-reverse"`).
-- **Four forwards per device** - Each device can run four `open` commands at once. A fifth prints `Listening.` and then refuses traffic.
+- **Four forwards per device** - Without a relay, each device can run four `open` commands at once. A fifth prints `Listening.` and then refuses traffic. With a relay, use one `open` command and add services with `--also`.
 - **Slow transfers on the public relays** - iroh limits their speed. A 2 MiB download took 17 seconds in one test, so the first load of a web application can take a while. Traffic between two different private networks normally stays on the relay.
 - **Paused downloads** - If an application stops reading for more than a minute, the transfer can end early with an error. Start it again to get the whole file.
 - **Sleep** - The host has to stay awake. A client reconnects after it wakes.

@@ -48,6 +48,8 @@ PEER_IO = 180
 OPERATOR = 3600
 # The forward has to answer again within this time after the client resumes.
 RECOVERY = 60
+# The operator is asked for five minutes. Brief wakes during sleep do not count.
+SLEPT = 240
 # iroh limits its public relays to roughly 1 Mbit/s.
 RELAY_SIZE = 1 << 20
 FUNCTIONAL_DOWNLOAD = 120
@@ -583,6 +585,10 @@ def response(marker, size):
 
 def reply(sock, phase, data=b""):
     expect(sock, b"GET /" + phase + b"/")
+    answer(sock, data)
+
+
+def answer(sock, data=b""):
     marker = receive(sock, 32)
     require(re.fullmatch(rb"[a-f0-9]{32}", marker), "invalid_http_marker")
     expect(sock, b" HTTP/1.1\r\nHost: fixture.invalid\r\n\r\n")
@@ -674,7 +680,9 @@ def active(args):
         status = cli(args, "status")
         path = re.search(rb"^phone \((Direct|Relayed)\)", status, re.MULTILINE)
         if path and all(name + b" (0 opening, 1 active)" in status for name in (b"code", b"web")):
-            require(args.relay or path[1] == b"Direct", "expected_direct_path")
+            # The client omits --bind with a relay, so it has no direct path to use.
+            expected = b"Relayed" if args.relay else b"Direct"
+            require(path[1] == expected, "unexpected_path")
             return path[1].decode().lower()
         require(time.monotonic() < deadline, "expected_two_active_forwards")
         time.sleep(0.5)
@@ -731,16 +739,40 @@ def local_address():
         return probe.getsockname()[0]
 
 
-def pause(report, name, instruction):
+def pause(args, report, name, instruction):
     # The monotonic clock on macOS and Linux stops during sleep and the wall
     # clock does not, so the difference shows whether the computer slept.
     address, wall, awake = local_address(), time.time(), time.monotonic()
-    confirm(report, instruction, question=b"when it is back online or press Enter to stop")
+    lines = [instruction]
+    for _ in range(2):
+        confirm(report, *lines, question=b"when it is back online or press Enter to stop")
+        slept = round(max(0, time.time() - wall - (time.monotonic() - awake)))
+        changed = local_address() not in (None, address)
+        verified = slept >= SLEPT if name == "sleep" else changed
+        if verified or args.rehearsal:
+            break
+        lines = [
+            b"The computer did not sleep for long enough."
+            if name == "sleep"
+            else b"The local address did not change.",
+            b"Repeat the step, or continue and the run will end as unverified.",
+            instruction,
+        ]
     report.data["pauses"][name] = {
-        "slept_s": round(max(0, time.time() - wall - (time.monotonic() - awake))),
-        "address_changed": local_address() != address,
+        "slept_s": slept,
+        "address_changed": changed,
+        "verified": verified,
     }
     report.save()
+
+
+def probe(address, phase):
+    with dial(address) as sock:
+        sock.settimeout(10)
+        http(sock, phase)
+        sock.sendall(b"received")
+        sock.shutdown(socket.SHUT_WR)
+        require(sock.recv(1) == b"", "expected_probe_eof")
 
 
 def recover(address, phase, report):
@@ -749,33 +781,64 @@ def recover(address, phase, report):
     start = time.monotonic()
     while True:
         try:
-            with dial(address) as sock:
-                sock.settimeout(10)
-                http(sock, phase)
-                sock.sendall(b"received")
-                sock.shutdown(socket.SHUT_WR)
-                require(sock.recv(1) == b"", "expected_probe_eof")
-            break
+            probe(address, phase)
+            recovered = True
         except (OSError, CheckFailed):
-            require(time.monotonic() - start < RECOVERY, "forward_did_not_recover")
-            time.sleep(0.5)
-    report.data["recovery_s"][phase.decode()] = round(time.monotonic() - start, 2)
+            recovered = False
+        elapsed = time.monotonic() - start
+        require(elapsed < RECOVERY, "forward_did_not_recover")
+        if recovered:
+            break
+        time.sleep(0.5)
+    report.data["answered_s"][phase.decode()] = round(elapsed, 2)
     report.save()
 
 
-def resume(server, phase, report, limit=PEER_IO):
-    # A connection cut off during recovery can reach the target without a full
-    # request. Only a complete exchange counts, and the client retries until then.
+def serve_probe(server, phases, report, limit):
+    """Answer one probe and return its phase, or None if it was cut off."""
+    with accept(server, "web", report, limit) as sock:
+        sock.settimeout(10)
+        try:
+            expect(sock, b"GET /")
+            phase = b""
+            while (byte := receive(sock, 1)) != b"/":
+                phase += byte
+                require(len(phase) <= 16, "invalid_probe")
+            require(phase in phases, "unexpected_probe")
+            answer(sock)
+            expect(sock, b"received")
+            return phase
+        except (OSError, CheckFailed) as error:
+            if str(error) == "unexpected_probe":
+                raise
+            report.data["interrupted_probes"] = report.data.get("interrupted_probes", 0) + 1
+            return None
+
+
+def resume(server, phase, report, limit=PEER_IO, *, done=()):
+    # A reset can hide the end of a completed probe from the client, which then
+    # repeats it. Answer phases already done until the next one arrives.
     deadline = time.monotonic() + limit
     while True:
-        with accept(server, "web", report, max(0.1, deadline - time.monotonic())) as probe:
-            probe.settimeout(10)
-            try:
-                reply(probe, phase)
-                expect(probe, b"received")
-                return
-            except (OSError, CheckFailed):
-                report.data["interrupted_probes"] = report.data.get("interrupted_probes", 0) + 1
+        remaining = max(0.1, deadline - time.monotonic())
+        if serve_probe(server, (phase, *done), report, remaining) == phase:
+            return
+
+
+def echo_code(code, web, phase, report):
+    # The other service has to work again too. Its connection also shows that
+    # the client saw the end of the probe.
+    deadline = time.monotonic() + PEER_IO
+    while True:
+        remaining = max(0, deadline - time.monotonic())
+        ready = select.select([code, web], [], [], remaining)[0]
+        require(ready, "peer_timeout")
+        if code in ready:
+            break
+        serve_probe(web, (phase,), report, IO)
+    with accept(code, "code", report) as ws:
+        websocket(ws, True)
+        closed(ws)
 
 
 def local_save(role):
@@ -905,8 +968,11 @@ def first_session(args, report, code, web):
         report.stage("pauses")
         # These connections stay open so that the pauses can interrupt them.
         with live(args, report, code, web):
+            done = []
             for phase in PAUSES:
-                resume(web, phase, report, OPERATOR)
+                resume(web, phase, report, OPERATOR, done=done)
+                echo_code(code, web, phase, report)
+                done.append(phase)
     report.stage("live_forwards")
     with live(args, report, code, web) as (ws, http_sock):
         require(b"Removed 0 grants" in cli(args, "config", "apply"), "unexpected_apply")
@@ -965,8 +1031,8 @@ def second_session(args, report, code, web):
     require(b"  web (" in status and b"  code (" not in status, "revocation_not_durable")
     # The first exchange uses the command from before the restart. The second
     # follows the client's denial check and uses a new command on the same port.
-    for phase in (b"restarted", b"reopened"):
-        resume(web.socket, phase, report)
+    resume(web.socket, b"restarted", report)
+    resume(web.socket, b"reopened", report, done=[b"restarted"])
     quiet(code, web.socket)
     report.stage("regrant_code", only_web_after_restart=True)
     grant(args, "code", code, report)
@@ -998,8 +1064,10 @@ def second_session(args, report, code, web):
             require(cli(args, "unpair", "phone").startswith(b"Unpaired."), "unpair_failed")
             closed(ws)
             closed(original)
-            # Keep the host available for the client's final negative check.
-            require(not select.select([code], [], [], 3)[0], "extra_code_accept")
+            # Nothing can signal the client's final negative check after unpair.
+            # Allow for closing its forward and connecting again.
+            wait = 30 if args.relay else 10
+            require(not select.select([code], [], [], wait)[0], "extra_code_accept")
             require(b"phone (" not in cli(args, "status"), "peer_retained")
             require(
                 web.accepts == 7 + (throughput.ACCEPTS if args.benchmark else 0), "extra_web_accept"
@@ -1081,8 +1149,10 @@ def client_session(args, report, current, code_addr, web_addr):
             report.stage("pauses")
             with exchanges(code_addr, web_addr):
                 for phase, instruction in PAUSES.items():
-                    pause(report, phase.decode(), instruction)
+                    pause(args, report, phase.decode(), instruction)
                     recover(web_addr, phase, report)
+                    with dial(code_addr) as ws:
+                        websocket(ws, False)
             report.stage("live_forwards")
         with exchanges(code_addr, web_addr) as (ws, original):
             report.stage("revoke_code", websocket_echo=True)
@@ -1141,7 +1211,7 @@ def client_recovery(args, report, old, code_addr, web_addr):
     require(remaining == {"web": old["web"]}, "restart_restored_grant")
     refused(args, "code")
     with forward(args, web=web_addr):
-        recover(web_addr, b"reopened", report)
+        probe(web_addr, b"reopened")
     report.stage("regrant_code", only_web_after_restart=True, fixed_ports_reused=True)
     fresh = await_grant(args, remaining, "code")
     require(
@@ -1177,11 +1247,13 @@ def client_recovery(args, report, old, code_addr, web_addr):
 
 
 def run_client(args, report):
-    report.data.update(pauses={}, recovery_s={})
+    report.data.update(pauses={}, answered_s={})
     pair_devices(args, report)
     if args.relay:
         report.stage("move_client")
-        pause(report, "move", b"Move this computer to the other network (e.g. a phone hotspot).")
+        pause(
+            args, report, "move", b"Move this computer to the other network (e.g. a phone hotspot)."
+        )
     require(not listing(args), "expected_zero_grants")
     report.stage("grant_code", initial_grants=0)
     initial = await_grant(args, {}, "code")
@@ -1260,6 +1332,10 @@ def operate(args, report):
         return report.data["status"]
     result = report.data.get("benchmark", report.data.get("client_medians"))
     report.stage("complete")
+    if not args.rehearsal and not all(
+        entry["verified"] for entry in report.data.get("pauses", {}).values()
+    ):
+        return "unverified"
     return "below_threshold" if result and not result["passed"] else "passed"
 
 
@@ -1317,7 +1393,9 @@ def main():
                 "Check both reports for local saves. Never repeat a pending approval.\n" + message
             )
         write_progress(message)
-        return {"passed": 0, "below_threshold": 2, "interrupted": 130}.get(result, 1)
+        return {"passed": 0, "below_threshold": 2, "unverified": 3, "interrupted": 130}.get(
+            result, 1
+        )
 
 
 if __name__ == "__main__":

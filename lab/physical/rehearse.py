@@ -189,10 +189,14 @@ def exercise(args, root):
                 client.wait_for(b"Move this computer")
                 client.wait_for(b"Type ready when it is back online")
                 client.enter(b"ready")
+            # A grant before the client's first list would look like an initial grant.
+            stage = "client list"
+            deadline = time.monotonic() + 45
+            while b"Waiting for code" not in client.redirected:
+                require(not client.child.stdout.closed, "Client stopped before its list")
+                client.pump(deadline)
+            if args.relay:
                 host.wait_for(b"Type ready once the client is waiting")
-                while b"Waiting for code" not in client.redirected:
-                    require(not client.child.stdout.closed, "Client stopped after the move")
-                    client.pump(time.monotonic() + 45)
                 host.enter(b"ready")
             for index in range(1, 4):
                 stage = f"grant {index}"
@@ -220,10 +224,10 @@ def exercise(args, root):
                 and (args.relay or guest["retained_session_denied"]),
                 "Missing denial evidence",
             )
-            recovered = {"restarted", "reopened"}
+            recovered = {"restarted"}
             if args.relay:
                 recovered |= {phase.decode() for phase in PAUSES}
-            require(guest["recovery_s"].keys() == recovered, "Missing recovery evidence")
+            require(guest["answered_s"].keys() == recovered, "Missing recovery evidence")
             require(
                 set(server["paths"]) == {"relayed" if args.relay else "direct"},
                 "Unexpected network path",

@@ -172,7 +172,7 @@ class OperatorTests(unittest.TestCase):
             (None, "Direct", 1, "direct"),
             (None, "Relayed", 1, None),
             ("https://relay.invalid", "Relayed", 1, "relayed"),
-            ("https://relay.invalid", "Direct", 1, "direct"),
+            ("https://relay.invalid", "Direct", 1, None),
             ("https://relay.invalid", "Disconnected", 1, None),
             ("https://relay.invalid", "Relayed", 2, None),
         ):
@@ -192,7 +192,7 @@ class OperatorTests(unittest.TestCase):
 
     def test_an_interrupted_probe_cannot_stand_in_for_recovery(self):
         _, report = self.report("client")
-        report.data.update(target_accepts={"web": 0}, recovery_s={})
+        report.data.update(target_accepts={"web": 0}, answered_s={})
         with socket.create_server((run.LOCAL, 0)) as target:
             with socket.create_connection(target.getsockname()) as partial:
                 partial.sendall(b"GET /sleep/")
@@ -202,11 +202,62 @@ class OperatorTests(unittest.TestCase):
                 host.result(10)
         self.assertEqual(report.data["target_accepts"], {"web": 2})
         self.assertEqual(report.data["interrupted_probes"], 1)
-        self.assertEqual(list(report.data["recovery_s"]), ["sleep"])
+        self.assertEqual(list(report.data["answered_s"]), ["sleep"])
+
+    def test_a_step_that_did_not_happen_is_repeated_once_and_then_unverified(self):
+        args, report = self.report("client")
+        args.rehearsal = False
+        report.data["pauses"] = {}
+        for name in ("sleep", "switch"):
+            with (
+                self.subTest(name=name),
+                patch.object(run, "confirm") as confirm,
+                patch.object(run, "local_address", return_value="10.1.2.3"),
+            ):
+                run.pause(args, report, name, b"")
+            self.assertEqual(confirm.call_count, 2)
+            self.assertFalse(report.data["pauses"][name]["verified"])
+
+    def test_the_host_answers_a_repeat_of_a_completed_probe(self):
+        _, report = self.report("host")
+        report.data.update(target_accepts={"code": 0, "web": 0}, answered_s={})
+        with (
+            socket.create_server((run.LOCAL, 0)) as code,
+            socket.create_server((run.LOCAL, 0)) as web,
+            ThreadPoolExecutor(1) as pool,
+        ):
+
+            def host():
+                run.resume(web, b"sleep", report, 10)
+                run.echo_code(code, web, b"sleep", report)
+                run.resume(web, b"switch", report, 10, done=[b"sleep"])
+
+            result = pool.submit(host)
+            # The client can miss the end of a probe that the host counted.
+            for _ in range(2):
+                run.recover(web.getsockname(), b"sleep", report)
+            with socket.create_connection(code.getsockname()) as ws:
+                run.websocket(ws, False)
+            for phase in (b"sleep", b"switch"):
+                run.recover(web.getsockname(), phase, report)
+            result.result(10)
+        self.assertEqual(report.data["target_accepts"], {"code": 1, "web": 4})
+        self.assertNotIn("interrupted_probes", report.data)
+
+    def test_a_late_success_does_not_count_as_recovery(self):
+        _, report = self.report("client")
+        report.data["answered_s"] = {}
+        with (
+            patch.object(run, "probe"),
+            patch.object(run.time, "monotonic", side_effect=[0, run.RECOVERY + 1]),
+            self.assertRaisesRegex(run.CheckFailed, "forward_did_not_recover"),
+        ):
+            run.recover(None, b"switch", report)
+        self.assertEqual(report.data["answered_s"], {})
 
     def test_recovery_has_a_deadline(self):
         _, report = self.report("client")
-        report.data["recovery_s"] = {}
+        report.data["answered_s"] = {}
         with (
             patch.object(run, "RECOVERY", 0.05),
             patch.object(run, "dial", side_effect=ConnectionRefusedError),
@@ -214,10 +265,10 @@ class OperatorTests(unittest.TestCase):
             self.assertRaisesRegex(run.CheckFailed, "forward_did_not_recover"),
         ):
             run.recover(None, b"switch", report)
-        self.assertEqual(report.data["recovery_s"], {})
+        self.assertEqual(report.data["answered_s"], {})
 
     def test_a_pause_records_sleep_and_an_address_change_without_the_address(self):
-        _, report = self.report("client")
+        args, report = self.report("client")
         report.data["pauses"] = {}
         with (
             patch.object(run, "confirm"),
@@ -225,9 +276,11 @@ class OperatorTests(unittest.TestCase):
             patch.object(run.time, "time", side_effect=[1000, 1310]),
             patch.object(run.time, "monotonic", side_effect=[50, 60] + [61] * 9),
         ):
-            run.pause(report, "sleep", b"private-marker")
+            args.rehearsal = False
+            run.pause(args, report, "sleep", b"private-marker")
         self.assertEqual(
-            report.data["pauses"], {"sleep": {"slept_s": 300, "address_changed": True}}
+            report.data["pauses"],
+            {"sleep": {"slept_s": 300, "address_changed": True, "verified": True}},
         )
         saved = report.stream.getvalue()
         for value in ("10.1.2.3", "172.20.10.2", "private-marker"):
