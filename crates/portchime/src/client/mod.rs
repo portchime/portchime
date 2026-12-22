@@ -1,12 +1,11 @@
 //! Sessions pinned to the host key in a protected client profile.
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
@@ -15,9 +14,11 @@ use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{EndpointId, SecretKey, TransportAddr};
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{
+    Instant, Interval, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at,
+};
 
 use crate::forward::{self, Error, Listener, Open};
 use crate::protocol::session::{self, FULL, FrameError, ListReply, Status, UNPAIRED};
@@ -35,6 +36,7 @@ const RELAY_OFFLINE: &str =
 const HOST_FULL: &str =
     "too many sessions from this device. Close another forward or try again in 30 seconds";
 const SHARED_RELAY: &str = "another forward from this profile is using a relay. Stop it, then open both services in one command with --also";
+const UNLOCKABLE: &str = "could not lock the relay for this profile. Check the --profile directory";
 const INVALID: &str = "invalid service list";
 const INTERRUPTED: &str = "session interrupted. Check the route and start a new session";
 const LISTENER: &str = "loopback listener interrupted";
@@ -45,9 +47,11 @@ const FIRST_DELAY: Duration = Duration::from_millis(250);
 // The last failed attempt, the wait after it, and a successful one have to fit
 // in the 30 seconds that a forward may take once the network is back.
 const LONGEST_DELAY: Duration = Duration::from_secs(5);
-const ATTEMPT: Duration = Duration::from_secs(15);
+// Registering with the relay can take 10 seconds of this on a slow network.
+const ATTEMPT: Duration = Duration::from_secs(20);
 const PROBE: Duration = Duration::from_secs(5);
 const DRAIN: Duration = Duration::from_secs(10);
+const CLOSE: Duration = Duration::from_secs(1);
 
 /// Where to look for the paired host. The pinned key decides whether it is the host.
 #[derive(Clone)]
@@ -89,11 +93,12 @@ impl Session {
     // The host frees this session's place at once if the notice arrives. When
     // the route is gone, waiting for an acknowledgement only delays the rest.
     async fn close(self) {
-        let _ = timeout(Duration::from_secs(1), self.endpoint.close()).await;
+        let _ = timeout(CLOSE, self.endpoint.close()).await;
     }
 
-    /// Whether a network change took this session's local address away. A relay
-    /// session has none to lose, because Iroh replaces its connection.
+    /// Whether a network change took a direct session's local address away. A
+    /// relayed session continues without one, because Iroh reconnects to the
+    /// relay. It gets a current address for a direct path when it is replaced.
     fn moved(&self) -> bool {
         match self.endpoint.address() {
             TransportAddr::Ip(local) => !available(local.ip()),
@@ -167,18 +172,20 @@ impl Dialer {
                 transport::Error::RelayUnavailable => RELAY_OFFLINE,
                 _ => "could not bind client endpoint. Check --bind",
             })?;
-        let connection = endpoint
-            .connect(address)
-            .await
-            .map_err(|error| match error {
-                transport::Error::InvalidRoute => BAD_ROUTE,
-                _ => "could not connect to the paired host. Check the route and pairing",
-            })?;
-        Ok(Session {
-            endpoint,
-            connection,
-            host: self.host,
-        })
+        match endpoint.connect(address).await {
+            Ok(connection) => Ok(Session {
+                endpoint,
+                connection,
+                host: self.host,
+            }),
+            Err(error) => {
+                let _ = timeout(CLOSE, endpoint.close()).await;
+                Err(match error {
+                    transport::Error::InvalidRoute => BAD_ROUTE,
+                    _ => "could not connect to the paired host. Check the route and pairing",
+                })
+            }
+        }
     }
 
     pub async fn reconnect(&self) -> Result<Session> {
@@ -238,9 +245,12 @@ fn relay_lock(directory: &Path) -> Result<File> {
         .mode(0o600)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(directory.join("relay.lock"))
-        .map_err(|_| "could not lock the relay for this profile. Check the --profile directory")?;
-    file.try_lock().map_err(|_| SHARED_RELAY)?;
-    Ok(file)
+        .map_err(|_| UNLOCKABLE)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(SHARED_RELAY),
+        Err(TryLockError::Error(_)) => Err(UNLOCKABLE),
+    }
 }
 
 /// Prints the events of the `open` command.
@@ -313,7 +323,68 @@ fn wall_clock() -> SystemTime {
     SystemTime::now()
 }
 
-type Port = (Open, Arc<Listener>);
+/// One service's local listener. It outlives the sessions that serve it.
+struct Port {
+    selector: Open,
+    listener: Listener,
+    retry: Retry,
+}
+
+impl Port {
+    fn new((selector, listener): (Open, Listener)) -> Self {
+        Self {
+            selector,
+            listener,
+            retry: Retry::default(),
+        }
+    }
+
+    async fn accept(&mut self) -> Result<TcpStream> {
+        self.retry.accept(|| self.listener.accept()).await
+    }
+}
+
+/// How often a listener has failed in a row. The count and the pause have to
+/// survive cancellation, because activity on another port or in a transfer
+/// restarts the wait for all of them.
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+    after: Option<Instant>,
+}
+
+impl Retry {
+    const PAUSE: Duration = Duration::from_millis(100);
+    const LIMIT: u32 = 300;
+
+    /// A shortage of file descriptors or memory leaves the connection queued,
+    /// so retrying at once would spin. Most shortages end, and a broken
+    /// listener never does.
+    async fn accept<T, F: Future<Output = std::io::Result<T>>>(
+        &mut self,
+        mut next: impl FnMut() -> F,
+    ) -> Result<T> {
+        loop {
+            if let Some(after) = self.after {
+                sleep_until(after).await;
+                self.after = None;
+            }
+            match next().await {
+                Ok(socket) => {
+                    self.failures = 0;
+                    return Ok(socket);
+                }
+                Err(error) if error.kind() == ErrorKind::ConnectionAborted => {}
+                Err(_) if self.failures < Self::LIMIT => {
+                    self.failures += 1;
+                    self.after = Some(Instant::now() + Self::PAUSE);
+                }
+                Err(_) => return Err(LISTENER),
+            }
+        }
+    }
+}
+
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 enum End {
@@ -335,10 +406,7 @@ pub(crate) async fn keep<D: Future<Output = Result<Session>>>(
     stop: impl Future,
     report: impl Fn(Event),
 ) -> Result<()> {
-    let mut ports: Vec<Port> = services
-        .into_iter()
-        .map(|(selector, listener)| (selector, Arc::new(listener)))
-        .collect();
+    let mut ports: Vec<Port> = services.into_iter().map(Port::new).collect();
     let mut stop = pin!(stop);
     let mut wake = Wake::new();
     let mut delay = FIRST_DELAY;
@@ -385,6 +453,13 @@ async fn serve(
     let mut relayed = is_relayed(connection).unwrap_or_default();
     report(Event::Connected { relayed });
     let mut probe: Option<Boxed<'_, bool>> = None;
+    let suspect = Notify::new();
+    let watched = |event| {
+        if event == Event::Failed(Error::TimedOut) {
+            suspect.notify_one();
+        }
+        report(event);
+    };
     let (halt, halted) = oneshot::channel::<()>();
     let mut running = pin!(run(
         connection,
@@ -392,7 +467,7 @@ async fn serve(
         ports,
         Some(DRAIN),
         halted,
-        report
+        watched
     ));
     let end = loop {
         tokio::select! {
@@ -414,6 +489,11 @@ async fn serve(
                     relayed = now;
                     report(Event::Connected { relayed });
                 }
+            }
+            // The host answers every Open within ten seconds, even if the
+            // service does not. A session that crashed with the host is silent.
+            () = suspect.notified(), if probe.is_none() => {
+                probe = Some(Box::pin(responds(connection)));
             }
             alive = async { probe.as_mut().unwrap().await }, if probe.is_some() => {
                 probe = None;
@@ -476,7 +556,7 @@ async fn run(
                             report(Event::Failed(error));
                             if error == Error::Denied {
                                 let open = ports.len();
-                                ports.retain(|(id, _)| *id != selector);
+                                ports.retain(|port| port.selector != selector);
                                 if ports.is_empty() {
                                     break Err(DENIED);
                                 }
@@ -553,17 +633,18 @@ async fn reconnect<D: Future<Output = Result<Session>>>(
                 if retry {
                     report(Event::Connecting);
                 }
-                let attempt = async {
-                    let next = dial().await?;
-                    match catalog(&next.connection).await {
-                        Ok(entries) => Ok((next, entries)),
-                        Err(error) => {
-                            next.close().await;
-                            Err(error)
-                        }
+                let deadline = Instant::now() + ATTEMPT;
+                let next = timeout_at(deadline, dial()).await;
+                let next = next.unwrap_or(Err(INTERRUPTED))?;
+                let entries = timeout_at(deadline, catalog(&next.connection)).await;
+                match entries.unwrap_or(Err(INTERRUPTED)) {
+                    Ok(entries) => Ok((next, entries)),
+                    // Otherwise the host keeps a place for this session.
+                    Err(error) => {
+                        next.close().await;
+                        Err(error)
                     }
-                };
-                timeout(ATTEMPT, attempt).await.unwrap_or(Err(INTERRUPTED))
+                }
             };
             let mut attempt = pin!(attempt);
             let result = loop {
@@ -577,7 +658,9 @@ async fn reconnect<D: Future<Output = Result<Session>>>(
             };
             match result {
                 Some(Ok(next)) => break next,
-                Some(Err(error @ (DENIED | REMOVED | BAD_ROUTE))) => return Err(error),
+                // A host that cannot read its grants also refuses to list them.
+                // Only a list without the grant means that it is gone.
+                Some(Err(error @ (REMOVED | BAD_ROUTE))) => return Err(error),
                 Some(Err(_)) => {
                     report(Event::Offline);
                     *delay = (*delay * 2).min(LONGEST_DELAY);
@@ -587,13 +670,13 @@ async fn reconnect<D: Future<Output = Result<Session>>>(
             }
         }
     };
-    let granted = |port: &Port| entries.iter().any(|(id, _)| *id == port.0);
+    let granted = |port: &Port| entries.iter().any(|(id, _)| *id == port.selector);
     if !ports.iter().any(granted) {
         next.close().await;
         return Err(DENIED);
     }
-    for (selector, _) in ports.extract_if(.., |port| !granted(port)) {
-        report(Event::Revoked(selector));
+    for port in ports.extract_if(.., |port| !granted(port)) {
+        report(Event::Revoked(port.selector));
     }
     Ok(Some(next))
 }
@@ -607,16 +690,20 @@ async fn first<F: Future + Unpin>(futures: &mut [F]) -> F::Output {
 }
 
 /// Resolves with the next application connection on any port.
-async fn accept_any(ports: &[Port]) -> (Open, Result<TcpStream>) {
-    let next = |(selector, port): &Port| {
-        let (selector, port) = (*selector, port.clone());
-        Box::pin(async move { (selector, accept(|| port.accept()).await) })
-    };
-    first(&mut ports.iter().map(next).collect::<Vec<_>>()).await
+async fn accept_any(ports: &mut [Port]) -> (Open, Result<TcpStream>) {
+    let ready = ports
+        .iter_mut()
+        .enumerate()
+        .map(|(index, port)| Box::pin(async move { (index, port.selector, port.accept().await) }));
+    let (index, selector, result) = first(&mut ready.collect::<Vec<_>>()).await;
+    // The lowest index wins when several are ready. Put this port last, so
+    // that a busy application cannot keep the others waiting.
+    ports.rotate_left(index + 1);
+    (selector, result)
 }
 
 /// Closes every new application connection. Returns only if a listener breaks.
-async fn refuse(ports: &[Port]) -> &'static str {
+async fn refuse(ports: &mut [Port]) -> &'static str {
     loop {
         if let (_, Err(error)) = accept_any(ports).await {
             return error;
@@ -624,30 +711,17 @@ async fn refuse(ports: &[Port]) -> &'static str {
     }
 }
 
-/// A shortage of file descriptors or memory leaves the connection queued, so
-/// retrying at once would spin. Most shortages end, and a broken listener
-/// never does.
-async fn accept<T, F: Future<Output = std::io::Result<T>>>(
-    mut next: impl FnMut() -> F,
-) -> Result<T> {
-    const PAUSE: Duration = Duration::from_millis(100);
-    let mut failures = 0;
-    loop {
-        match next().await {
-            Ok(socket) => return Ok(socket),
-            Err(error) if error.kind() == ErrorKind::ConnectionAborted => {}
-            Err(_) if failures < 300 => {
-                failures += 1;
-                sleep(PAUSE).await;
-            }
-            Err(_) => return Err(LISTENER),
-        }
-    }
-}
-
 /// Any reply shows that the host still has the session.
 async fn answers(connection: &Connection) -> bool {
     matches!(timeout(PROBE, next_page(connection, None)).await, Ok(Ok(_)))
+}
+
+/// Like `answers`, but any packet from the host counts too. A large transfer
+/// through a slow relay can delay the reply on a session that works.
+async fn responds(connection: &Connection) -> bool {
+    let received = || connection.stats().udp_rx.datagrams;
+    let before = received();
+    answers(connection).await || received() > before
 }
 
 fn closed_with(connection: &Connection, code: u32) -> bool {
@@ -700,7 +774,7 @@ impl Forward {
         stop: impl Future,
         report: impl Fn(Error),
     ) -> Result<()> {
-        let mut ports = vec![(self.selector, Arc::new(listener))];
+        let mut ports = vec![Port::new((self.selector, listener))];
         let report = |event| {
             if let Event::Failed(error) = event {
                 report(error);
@@ -1034,21 +1108,113 @@ pub(crate) mod tests {
             Err(ErrorKind::ConnectionAborted.into()),
             Err(shortage()),
         ];
+        let mut retry = Retry::default();
         let started = Instant::now();
-        let socket = accept(|| std::future::ready(results.pop().unwrap())).await;
-        assert_eq!(socket, Ok(7));
+        let next = || std::future::ready(results.pop().unwrap());
+        assert_eq!(retry.accept(next).await, Ok(7));
         assert!(started.elapsed() >= Duration::from_millis(200));
+        assert_eq!(retry.failures, 0);
 
+        // Activity elsewhere cancels the wait again and again.
         let mut attempts = 0;
-        let broken = accept(|| {
+        let mut broken = || {
             attempts += 1;
             std::future::ready(Err::<(), _>(ErrorKind::InvalidInput.into()))
-        });
-        assert!(timeout(Duration::from_secs(1), broken).await.is_err());
+        };
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            let wait = retry.accept(&mut broken);
+            assert!(timeout(Duration::from_millis(10), wait).await.is_err());
+        }
+        let failures = retry.failures;
+        retry.failures = Retry::LIMIT;
+        assert_eq!(retry.accept(&mut broken).await, Err(LISTENER));
         assert!(
-            (5..15).contains(&attempts),
-            "{attempts} attempts in a second"
+            (5..15).contains(&failures),
+            "{failures} failures in a second"
         );
+        assert_eq!(attempts, failures + 1);
+    }
+
+    #[tokio::test]
+    async fn a_busy_port_does_not_keep_the_others_waiting() {
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let mut ports: Vec<_> = (1..=3)
+            .map(|id| Port::new((entry(id).0, Listener::bind(any).unwrap())))
+            .collect();
+        let mut applications = Vec::new();
+        for port in &ports {
+            for _ in 0..4 {
+                let address = port.listener.local_addr().unwrap();
+                applications.push(TcpStream::connect(address).await.unwrap());
+            }
+        }
+        // Every port has a queue, and each of them is served in turn.
+        for _ in 0..4 {
+            let mut served = Vec::new();
+            for _ in 0..3 {
+                let (selector, socket) = accept_any(&mut ports).await;
+                socket.unwrap();
+                assert!(!served.contains(&selector.service));
+                served.push(selector.service);
+            }
+        }
+    }
+
+    /// The host's endpoint has to outlive the connection it returns.
+    async fn connected() -> (Session, Endpoint, Connection) {
+        let (a, b) = (SecretKey::generate(), SecretKey::generate());
+        let peer = a.public();
+        let route = Route::Direct("127.0.0.1:0".parse().unwrap());
+        let host = Endpoint::bind(a, b.public(), route.clone()).await.unwrap();
+        let endpoint = Endpoint::bind(b, peer, route).await.unwrap();
+        let (caller, server) = tokio::join!(endpoint.connect(host.address()), host.accept());
+        let session = Session {
+            endpoint,
+            connection: caller.unwrap(),
+            host: peer,
+        };
+        (session, host, server.unwrap())
+    }
+
+    // The host refuses List when it cannot read its grants. A revoked grant is
+    // simply absent from the list.
+    #[tokio::test]
+    async fn a_refused_list_does_not_end_the_forward() {
+        let (session, _first, lost) = connected().await;
+        let (refusing, _second, refuses) = connected().await;
+        let (working, _third, lists) = connected().await;
+        let next = std::cell::RefCell::new(vec![working, refusing]);
+        let dial = || std::future::ready(Ok(next.borrow_mut().pop().unwrap()));
+        let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let events = std::cell::RefCell::new(Vec::new());
+        let report = |event| events.borrow_mut().push(event);
+        let host = async {
+            lost.close(1u32.into(), b"stopped");
+            reply(&refuses, None, Status::Denied.encode().to_vec()).await;
+            reply(&lists, None, session::page(&[entry(1)])).await;
+            while events.borrow().last() != Some(&Event::Connected { relayed: false }) {
+                sleep(Duration::from_millis(5)).await;
+            }
+            stop.send(()).unwrap();
+        };
+        let services = vec![(entry(1).0, listener)];
+        let (result, ()) = tokio::join!(keep(session, services, dial, stopped, report), host);
+        assert_eq!(result, Ok(()));
+        assert!(events.borrow().contains(&Event::Offline));
+    }
+
+    #[tokio::test]
+    async fn a_slow_host_still_responds_and_a_missing_one_does_not() {
+        let (session, _host, server) = connected().await;
+        let caller = &session.connection;
+        // It acknowledges the request and never replies to it.
+        assert!(!answers(caller).await);
+        assert!(responds(caller).await);
+        server.close(0u32.into(), b"");
+        caller.closed().await;
+        assert!(!responds(caller).await);
     }
 
     #[test]

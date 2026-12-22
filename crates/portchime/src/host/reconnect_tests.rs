@@ -488,6 +488,30 @@ async fn waking_replaces_a_dead_session_before_it_times_out_and_keeps_a_live_one
     .unwrap();
 }
 
+// Without a sleep or a new address, only a failed request shows the loss.
+#[tokio::test]
+async fn a_timed_out_request_replaces_a_silent_session() {
+    timeout(Duration::from_secs(60), async {
+        let (d, code, _) = granted().await;
+        let cable = Cable::new(d.route).await;
+        let kept = Kept::new(&d, cable.address, &[code]).await;
+        let (mut app, _server) = reach(kept.ports[0], &d.code).await;
+        cable.cut(true);
+        let cut = Instant::now();
+        let _request = TcpStream::connect(kept.ports[0]).await.unwrap();
+        expect_closed(&mut app).await;
+        let noticed = cut.elapsed();
+        assert_eq!(kept.count(Event::Failed(Error::TimedOut)), 1);
+        assert!(noticed < Duration::from_secs(20), "{noticed:?}");
+        cable.cut(false);
+        reach(kept.ports[0], &d.code).await;
+        eprintln!("noticed a silent loss after {noticed:?}");
+        kept.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 // A long transfer keeps a retired session open. The port must not go silent.
 #[tokio::test]
 async fn a_long_transfer_cannot_hold_the_port_on_a_retired_session() {

@@ -222,6 +222,33 @@ async fn revoking_one_of_two_relayed_services_leaves_the_other_through_a_reconne
 }
 
 #[tokio::test]
+async fn a_crashed_host_is_replaced_within_the_recovery_target() {
+    timeout(Duration::from_secs(60), async {
+        let relay = Relay::start(vec![HYBRID]).await;
+        let fixture = relay.fixture();
+        let lab = Lab::new().await;
+        let host = lab.host(&fixture).await;
+        let forwards = lab.open(relay.fixture());
+        let web = forwards.ports[1];
+        reach(web, &lab.web).await;
+        host.crash().await;
+        let back = Instant::now();
+        let host = lab.host(&fixture).await;
+        // Applications can wait longer for a reply than `reach` does.
+        let _request = TcpStream::connect(web).await.unwrap();
+        reach(web, &lab.web).await;
+        let recovered = back.elapsed();
+        eprintln!("host crash: recovered in {recovered:?}");
+        assert!(recovered < Duration::from_secs(25), "{recovered:?}");
+        assert_eq!(forwards.sessions(), 2);
+        host.stop().await;
+        relay.server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 #[ignore = "takes about three minutes"]
 async fn measure_recovery_after_a_relay_outage() {
     let (root, config) = Relay::certificate(vec![HYBRID]);

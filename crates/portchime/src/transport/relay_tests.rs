@@ -161,6 +161,12 @@ pub mod desktop {
             self.policy.status().unwrap()
         }
 
+        /// Disappears without closing its sessions, like a crashed computer.
+        pub async fn crash(self) {
+            self.task.abort();
+            let _ = self.task.await;
+        }
+
         pub async fn stop(self) {
             self.stop.send(()).unwrap();
             self.task.await.unwrap();
