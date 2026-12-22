@@ -1,11 +1,16 @@
 //! Sessions pinned to the host key in a protected client profile.
 
 use std::collections::HashSet;
+#[cfg(feature = "desktop")]
 use std::fs::{File, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
+#[cfg(feature = "desktop")]
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+#[cfg(feature = "desktop")]
 use std::path::Path;
 use std::pin::{Pin, pin};
+#[cfg(feature = "desktop")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
@@ -13,6 +18,7 @@ use std::time::{Duration, SystemTime};
 use iroh::endpoint::{Connection, ConnectionError};
 use iroh::{EndpointId, SecretKey, TransportAddr};
 use tokio::net::TcpStream;
+#[cfg(feature = "desktop")]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
@@ -35,7 +41,9 @@ const RELAY_OFFLINE: &str =
     "could not reach the relay. Check its address and this computer's network connection";
 const HOST_FULL: &str =
     "too many sessions from this device. Close another forward or try again in 30 seconds";
+#[cfg(feature = "desktop")]
 const SHARED_RELAY: &str = "another forward from this profile is using a relay. Stop it, then open both services in one command with --also";
+#[cfg(feature = "desktop")]
 const UNLOCKABLE: &str = "could not lock the relay for this profile. Check the --profile directory";
 const INVALID: &str = "invalid service list";
 const INTERRUPTED: &str = "session interrupted. Check the route and start a new session";
@@ -136,6 +144,7 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
+    #[cfg(feature = "desktop")]
     fn load(directory: &Path, label: &str, bind: IpAddr, reach: Reach) -> Result<Self> {
         if let Reach::Direct(route) = reach
             && (bind.is_ipv4() != route.is_ipv4() || bind.is_loopback() != route.ip().is_loopback())
@@ -212,7 +221,7 @@ impl Dialer {
 
 /// Whether an interface on this computer still has the address.
 fn available(address: IpAddr) -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "desktop"))]
     if tests::GONE.get() == Some(address) {
         return false;
     }
@@ -236,6 +245,7 @@ fn source(remote: SocketAddr) -> Option<IpAddr> {
 /// A relay delivers only to the newest connection with a given device key, so
 /// two forwards would keep disconnecting each other. The system releases this
 /// lock when the process ends, however it ends.
+#[cfg(feature = "desktop")]
 fn relay_lock(directory: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -254,6 +264,7 @@ fn relay_lock(directory: &Path) -> Result<File> {
 }
 
 /// Prints the events of the `open` command.
+#[cfg(feature = "desktop")]
 fn console(names: Vec<(Open, String)>) -> impl Fn(Event) {
     let online = AtomicBool::new(true);
     move |event| {
@@ -264,6 +275,7 @@ fn console(names: Vec<(Open, String)>) -> impl Fn(Event) {
 }
 
 /// Scripts match these lines.
+#[cfg(feature = "desktop")]
 fn line(event: Event, online: &AtomicBool, names: &[(Open, String)]) -> Option<String> {
     Some(match event {
         Event::Connected { .. } if !online.swap(true, Ordering::Relaxed) => "Reconnected.".into(),
@@ -317,9 +329,9 @@ impl Wake {
 }
 
 fn wall_clock() -> SystemTime {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "desktop"))]
     return SystemTime::now() + tests::SLEPT.get();
-    #[cfg(not(test))]
+    #[cfg(not(all(test, feature = "desktop")))]
     SystemTime::now()
 }
 
@@ -742,14 +754,14 @@ fn is_relayed(connection: &Connection) -> Option<bool> {
 
 /// One service on a connection that the test controls. The port closes when
 /// the session reaches its limit.
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 pub(crate) struct Forward {
     connection: Connection,
     host: EndpointId,
     selector: Open,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 impl Forward {
     pub(crate) async fn prepare(
         connection: Connection,
@@ -861,6 +873,7 @@ async fn pages(connection: &Connection) -> Result<Vec<(Open, String)>> {
 }
 
 /// Returns only the services advertised to this client on the supplied route.
+#[cfg(feature = "desktop")]
 pub async fn list(
     directory: &Path,
     label: &str,
@@ -877,6 +890,7 @@ pub async fn list(
 /// Runs a fixed loopback listener for each service until interrupted, over one
 /// session that reconnects when it is lost. Each name selects a grant once, at
 /// the start.
+#[cfg(feature = "desktop")]
 pub async fn open(
     directory: &Path,
     label: &str,
@@ -913,7 +927,7 @@ pub async fn open(
     keep(session, forwards, dial, stop.recv(), console(names)).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 pub(crate) mod tests {
     use super::*;
     use iroh::SecretKey;
