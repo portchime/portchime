@@ -9,7 +9,9 @@ licenses="$PWD/ci/licenses.py"
 
 package=(cargo package --locked -p portchime --target-dir "$work/target")
 if [[ -z ${CI:-} ]]; then
-    package+=(--allow-dirty)
+    # Skip the extra debug build locally. The release install below always
+    # verifies that the extracted archive builds with its own lockfile.
+    package+=(--allow-dirty --no-verify)
 fi
 "${package[@]}"
 
@@ -76,10 +78,14 @@ tar -xzf "$crate" -C source --strip-components=1
 (cd source && python3 "$licenses") > notices
 diff -u source/THIRD-PARTY.txt notices
 install=(cargo install --locked --path source --root "$work/install" --target-dir "$work/build")
+creator=
 target=${1:-}
 if [[ -n $target ]]; then
     shift
     install+=(--target "$target")
+fi
+if [[ $target == aarch64-apple-darwin ]]; then
+    install+=(--features desktop)
 fi
 "${install[@]}"
 executable="$work/install/bin/portchime"
@@ -94,11 +100,53 @@ if [[ -n $asset ]]; then
     executable="$work/$asset"
 fi
 
+check_macos_libraries() {
+    # Library validation stays enabled when the executable is signed.
+    otool -L "$1" | tee "$work/libraries"
+    awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { bad = 1 }
+         END { exit (bad || NR < 2) }' "$work/libraries" || {
+        echo "Expected only macOS system libraries in $1" >&2
+        exit 1
+    }
+}
+
+if [[ $target == aarch64-apple-darwin ]]; then
+    check_macos_libraries "$executable"
+    if [[ ${1:-} == --trial ]]; then
+        shift
+        # Give the Keychain check a different code hash while keeping the
+        # same source, dependency builds, profile format, and desktop features.
+        cargo rustc --locked --release --manifest-path source/Cargo.toml --features desktop \
+            --bin portchime --target "$target" --target-dir "$work/build" -- -C opt-level=2
+        creator="$work/build/$target/release/portchime"
+        check_macos_libraries "$creator"
+        if cmp -s "$creator" "$executable"; then
+            echo "The trial requires two distinct builds" >&2
+            exit 1
+        fi
+    fi
+fi
+
 # An optional runner allows testing a cross-compiled binary locally.
 cli=("$@" "$executable")
 "${cli[@]}" --version | diff -u - <(echo "portchime ${name#portchime-}")
 "${cli[@]}" --licenses > LICENSES.txt
-test -s LICENSES.txt
+{
+    cat source/THIRD-PARTY.txt
+    printf '\nmusl (Linux only)\n\n'
+    cat source/MUSL-COPYRIGHT
+    printf '\n'
+    cat source/LICENSE
+} | cmp - LICENSES.txt
+if [[ $target == aarch64-apple-darwin ]]; then
+    "${cli[@]}" pair --help > /dev/null
+    "${cli[@]}" open --help > /dev/null
+    "${cli[@]}" host run --help > host-help
+    grep -q -- '--relay' host-help
+elif "${cli[@]}" host --help > /dev/null 2>&1; then
+    echo "The offline CLI unexpectedly includes the host" >&2
+    exit 1
+fi
 "${cli[@]}" init
 test -f portchime.yaml
 "${cli[@]}" config check
@@ -131,5 +179,8 @@ done
 
 if [[ -n $asset ]]; then
     mkdir -p "$dist"
+    if [[ -n $creator ]]; then
+        mv "$creator" "$dist/portchime-profile-creator"
+    fi
     mv "$executable" LICENSES.txt "$dist/"
 fi
