@@ -175,6 +175,7 @@ fun PortchimeRoot(
                                 onRequestOpenForward(host, route, service, portText)
                             },
                             onStopForward = controller::stopForward,
+                            onDismissNotice = controller::dismissTerminationNotice,
                             onOpenNotificationSettings = onOpenNotificationSettings,
                             onPairAgain = {
                                 controller.resetPairState()
@@ -491,36 +492,47 @@ private fun ConnectionBannerCard(
         }
 
         if (terminationNotice != null) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("termination_notice_card"),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = when (terminationNotice.failure) {
-                            Failure.Revoked -> "Service access revoked"
-                            Failure.DeviceRemoved -> "Phone removed from host"
-                            else -> "Forward stopped"
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                    Text(
-                        text = terminationNotice.message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                    TextButton(onClick = onDismissNotice) {
-                        Text("Dismiss")
-                    }
-                }
+            TerminationNoticeCard(
+                notice = terminationNotice,
+                onDismiss = onDismissNotice,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TerminationNoticeCard(
+    notice: TerminationNotice,
+    onDismiss: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("termination_notice_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = when (notice.failure) {
+                    Failure.Revoked -> "Service access revoked"
+                    Failure.DeviceRemoved -> "Phone removed from host"
+                    else -> "Forward stopped"
+                },
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Text(
+                text = notice.message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            TextButton(onClick = onDismiss) {
+                Text("Dismiss")
             }
         }
     }
@@ -954,6 +966,7 @@ private fun HostServicesScreen(
     onLoadServices: (Route) -> Unit,
     onOpenService: (Route, String, String) -> Unit,
     onStopForward: () -> Unit,
+    onDismissNotice: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onPairAgain: () -> Unit,
 ) {
@@ -1064,6 +1077,16 @@ private fun HostServicesScreen(
                         terminationNotice = null,
                         onStopForward = onStopForward,
                         onDismissNotice = {},
+                    )
+                }
+            }
+
+            val hostNotice = state.lastTerminationNotice?.takeIf { it.host == host }
+            if (hostNotice != null) {
+                item {
+                    TerminationNoticeCard(
+                        notice = hostNotice,
+                        onDismiss = onDismissNotice,
                     )
                 }
             }
