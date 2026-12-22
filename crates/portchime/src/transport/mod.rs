@@ -490,10 +490,13 @@ impl Endpoint {
     ) -> Result<Self, Error> {
         // A dial has only a relay URL for the peer, even when a local UDP
         // socket is available. The host can accept direct sessions immediately.
-        let wait_for_relay = matches!(route, Route::Anywhere { .. });
+        let relay = match &route {
+            Route::Anywhere { relay, .. } => Some(relay.clone()),
+            _ => None,
+        };
         let socket = Restricted::bind(key, route, Purpose::Session(roots)).await?;
-        if wait_for_relay
-            && timeout(RELAY_CONNECT_LIMIT, socket.inner.online())
+        if let Some(relay) = relay
+            && timeout(RELAY_CONNECT_LIMIT, wait_for_relay(&socket.inner, relay))
                 .await
                 .is_err()
         {
@@ -585,6 +588,21 @@ fn verify_protocol(
         return Err(Error::WrongProtocol);
     }
     Ok(())
+}
+
+async fn wait_for_relay(endpoint: &iroh::Endpoint, relay: iroh::RelayUrl) {
+    let online = endpoint.online();
+    tokio::pin!(online);
+    while timeout(RELAY_PROBE_LIMIT, &mut online).await.is_err() {
+        if endpoint.home_relay_status().get().is_empty() {
+            // Reinserting the same relay makes iroh 1.7 run another network
+            // report before the dial expires. network_change() is ignored
+            // when the interfaces are unchanged. Leave registration alone
+            // once iroh has selected the relay.
+            let config = RelayConfig::new(relay.clone(), None);
+            endpoint.insert_relay(relay.clone(), Arc::new(config)).await;
+        }
+    }
 }
 
 // Iroh can leave the relay status empty even on a TLS alert. Repeat just the

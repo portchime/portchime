@@ -11,7 +11,7 @@ rustup run 1.100.1 cargo test --release --frozen -p portchime-relay-tests --feat
 ```
 
 - The host accepts a direct session while the relay is down. Note that if the initial probes fail, iroh waits 20 to 26 seconds between network reports. The host can therefore take about 26 seconds to find the relay after it returns.
-- A client waits up to 10 seconds for relay registration. A five-second delay exercises the case where a short timeout would cause each attempt to start over.
+- A client waits up to 10 seconds for relay registration. If no home relay has been selected, the client requests another network report every three seconds. The fixture delays HTTPS startup by four seconds to check recovery within one dial, and delays registration by five seconds in a separate test to confirm that registration can finish undisturbed.
 - The fixture verifies the relay's TLS group separately from the peer handshake because the two connections negotiate independently. It checks a hybrid relay, a classical-only relay, and an untrusted certificate.
 - A client without a UDP socket echoes over the same connection before and after a relay restart. With UDP available on both ends, a separate connection starts through the relay, selects a direct path, and echoes after the relay stops.
 

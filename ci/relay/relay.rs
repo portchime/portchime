@@ -360,6 +360,29 @@ async fn anywhere_moves_from_relay_to_direct() {
 }
 
 #[tokio::test]
+async fn anywhere_finds_a_relay_that_returns_during_the_same_dial() {
+    timeout(DEADLINE, async {
+        let (root, config) = Relay::certificate(vec![HYBRID]);
+        let listener = TcpListener::bind(local()).unwrap();
+        let fixture =
+            relay_tests::Relay::new(listener.local_addr().unwrap(), root.clone()).unwrap();
+        let dial = fixture.client(SecretKey::generate(), SecretKey::generate().public(), None);
+        // Retain the original bind past iroh's first three-second probe
+        // window. It must stay pending until the relay can serve HTTPS.
+        tokio::pin!(dial);
+        assert!(timeout(Duration::from_secs(4), &mut dial).await.is_err());
+        let relay = Relay::serve(listener, root, config, server::AllowAll).await;
+        dial.await
+            .expect("relay returned before the dial deadline")
+            .close()
+            .await;
+        relay.server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn anywhere_waits_for_slow_registration() {
     #[derive(Debug)]
     struct Slow;
