@@ -12,6 +12,8 @@ categories = ["command-line-utilities"]
 include = ["src/**/*.rs", "tests/**/*.rs", "LICENSE", "THIRD-PARTY.txt", "MUSL-COPYRIGHT"]
 
 [features]
+# Only ci/relay needs to trust an ephemeral loopback certificate.
+relay-tests = ["network"]
 desktop = ["host", "network"]
 host = [
     "dep:base64",
