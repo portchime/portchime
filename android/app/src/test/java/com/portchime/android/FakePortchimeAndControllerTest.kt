@@ -183,6 +183,58 @@ class FakePortchimeAndControllerTest {
     }
 
     @Test
+    fun cancelDuringClaimingThenImmediateRetryDoesNotInterruptReplacement() = runTest {
+        val (controller, _, _) = createController(this, stepDelayMs = 100L)
+        controller.initialize()
+        advanceUntilIdle()
+
+        // Start a delayed pairing, cancel mid-claim, and immediately start a replacement.
+        controller.startPairing("demo:first", "first", "192.168.1.42")
+        advanceTimeBy(30L)
+        runCurrent()
+        assertEquals(PairUiState.Claiming, controller.uiState.value.pairState)
+
+        controller.resetPairState()
+        controller.startPairing("demo:second", "second", "192.168.1.42")
+        advanceUntilIdle()
+
+        val comparing = controller.uiState.value.pairState as PairUiState.Comparing
+        assertEquals("second", comparing.label)
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+        assertEquals(listOf("second"), controller.uiState.value.peers.map { it.label })
+        controller.close()
+    }
+
+    @Test
+    fun closingDuringConfirmationReloadsCommittedPeer() = runTest {
+        val (controller, fake, _) = createController(this, stepDelayMs = 100L)
+        controller.initialize()
+        advanceUntilIdle()
+
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value.pairState is PairUiState.Comparing)
+
+        // Commit the peer directly before the confirming UI finishes, then dismiss screen.
+        controller.confirmPairing(true)
+        advanceTimeBy(30L)
+        runCurrent()
+        assertTrue(controller.uiState.value.pairState is PairUiState.Confirming)
+        // Simulate peer store commit completing before screen dismissal.
+        val committedPeer = com.portchime.client.Peer("laptop", "a".repeat(64))
+        FilePeerStore(File(tempFolder.root, "peers.tsv")).save(committedPeer)
+
+        controller.resetPairState()
+        advanceUntilIdle()
+
+        assertEquals(PairUiState.Idle, controller.uiState.value.pairState)
+        assertEquals(listOf("laptop"), controller.uiState.value.peers.map { it.label })
+        assertEquals(ConnectionState.Offline, fake.state.value)
+        controller.close()
+    }
+
+    @Test
     fun forwardLifecycleCoversAllStatesRevocationDeviceRemovalAndOpenFailure() = runTest {
         val (controller, fake, launcher) = createController(this)
         controller.initialize()

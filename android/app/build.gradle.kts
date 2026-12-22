@@ -5,8 +5,11 @@ plugins {
 }
 
 val rustRepoRoot = rootProject.file("..")
-val rustTargetDir = File(rustRepoRoot, "target/aarch64-linux-android/release")
-val rustArm64Lib = File(rustTargetDir, "libportchime_android.so")
+val rustTargetRoot = System.getenv("CARGO_TARGET_DIR")
+    ?.takeIf { it.isNotBlank() }
+    ?.let(::File)
+    ?: File(rustRepoRoot, "target")
+val rustArm64Lib = File(rustTargetRoot, "aarch64-linux-android/release/libportchime_android.so")
 val stagedJniLibsDir = layout.buildDirectory.dir("generated/jniLibs")
 
 android {
@@ -21,6 +24,12 @@ android {
         versionName = "0.1.0-alpha"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // NativeCancellationTest replaces the process-wide NativePortchime identity and
+        // peer store, so exclude it from ordinary unfiltered runs and run it in its own process.
+        if (!project.hasProperty("android.testInstrumentationRunnerArguments.class")) {
+            testInstrumentationRunnerArguments["notClass"] =
+                "com.portchime.client.NativeCancellationTest"
+        }
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -110,10 +119,20 @@ val buildRustAndroidArm64 = tasks.register<Exec>("buildRustAndroidArm64") {
                     "(see crates/portchime-android/README.md).",
             )
 
+        // Align ELF LOAD segments to 16 KB for Android 15+ 16 KB page-size devices.
+        val existingRustflags = System.getenv("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS").orEmpty()
+        val pageSizeFlag = "-C link-arg=-Wl,-z,max-page-size=16384"
+        val combinedRustflags = if (existingRustflags.isBlank()) {
+            pageSizeFlag
+        } else {
+            "$existingRustflags $pageSizeFlag"
+        }
+
         environment("PATH", combinedPath)
         environment("CC_aarch64_linux_android", clang)
         environment("AR_aarch64_linux_android", ar)
         environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang)
+        environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", combinedRustflags)
 
         commandLine(
             rustup.absolutePath,
@@ -125,6 +144,8 @@ val buildRustAndroidArm64 = tasks.register<Exec>("buildRustAndroidArm64") {
             "--release",
             "--target",
             "aarch64-linux-android",
+            "--target-dir",
+            rustTargetRoot.absolutePath,
             "-p",
             "portchime-android",
             "--features",

@@ -301,10 +301,11 @@ class PortchimeController(
             return
         }
         val generation = ++pairGeneration
+        val priorJob = pairJob
         val priorCancel = pairCancelJob
-        pairJob?.cancel()
         pairJob = scope.launch {
             priorCancel?.join()
+            priorJob?.cancelAndJoin()
             if (generation != pairGeneration) return@launch
             if (!ensureIdentityReadyForOperation()) return@launch
             _uiState.update { it.copy(pairState = PairUiState.Claiming) }
@@ -313,9 +314,6 @@ class PortchimeController(
                     client.pair(invitation = invitation, label = trimmedLabel, hostIp = trimmedHostIp)
                 }
                 if (generation != pairGeneration) {
-                    if (_uiState.value.forwardPhase == ForwardPhase.Idle) {
-                        withContext(NonCancellable + ioDispatcher) { runCatching { client.stop() } }
-                    }
                     return@launch
                 }
                 _uiState.update {
@@ -328,9 +326,6 @@ class PortchimeController(
                     )
                 }
             } catch (e: CancellationException) {
-                if (_uiState.value.forwardPhase == ForwardPhase.Idle) {
-                    withContext(NonCancellable + ioDispatcher) { runCatching { client.stop() } }
-                }
                 throw e
             } catch (e: PortchimeException) {
                 if (generation != pairGeneration) return@launch
@@ -423,21 +418,40 @@ class PortchimeController(
     /**
      * Resets pairing UI state and cancels any pending comparison with the Mac so closing the
      * pairing screen while the Mac is still waiting does not leave the comparison hanging.
+     *
+     * Teardown is owned by a single sequential [pairCancelJob] that joins any cancelled
+     * pairing coroutine before calling `client.stop()`, and reloads durable peers if the
+     * user closed the screen during confirmation after a peer save may have committed.
      */
     fun resetPairState() {
         val state = _uiState.value
+        val wasConfirming = state.pairState is PairUiState.Confirming
         val hadPending = state.forwardPhase == ForwardPhase.Idle &&
             (state.pairState is PairUiState.Claiming ||
                 state.pairState is PairUiState.Comparing ||
-                state.pairState is PairUiState.Confirming)
+                wasConfirming)
         pairGeneration += 1
-        pairJob?.cancel()
+        val cancelledJob = pairJob
         pairJob = null
         _uiState.update { it.copy(pairState = PairUiState.Idle) }
-        if (hadPending) {
+        if (hadPending || cancelledJob != null) {
+            val previousCancel = pairCancelJob
             pairCancelJob = scope.launch {
-                withContext(NonCancellable + ioDispatcher) {
-                    runCatching { client.stop() }
+                previousCancel?.join()
+                cancelledJob?.cancelAndJoin()
+                if (hadPending && _uiState.value.forwardPhase == ForwardPhase.Idle) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        runCatching { client.stop() }
+                    }
+                }
+                if (wasConfirming) {
+                    val reloaded = withContext(NonCancellable + ioDispatcher) {
+                        runCatching { peerStore.load() }.getOrNull()
+                    }
+                    if (reloaded != null) {
+                        val routes = loadRoutesForPeers(reloaded)
+                        _uiState.update { it.copy(peers = reloaded, savedRoutes = routes) }
+                    }
                 }
             }
         }
@@ -530,6 +544,7 @@ class PortchimeController(
 
         val pendingForward = Forward(host = host, service = service, port = port)
         openJob = scope.launch {
+            pairCancelJob?.join()
             lifecycleMutex.withLock {
                 if (!ensureIdentityReadyForOperation()) return@withLock
 
