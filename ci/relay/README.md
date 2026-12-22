@@ -33,7 +33,7 @@ Note that the manual check contacts iroh's US East relay. The relay sees device 
 
    ```sh
    portchime --profile ./host host run --session "$(ipconfig getifaddr en0):43773" \
-     --relay https://use1-1.relay.n0.iroh.link/
+     --relay https://use1-1.relay.n0.iroh.link./
    ```
 
 3. In a third host terminal, watch the selected path while the client opens the service. Wait for `Relay connected.` before the first dial. That line describes the host's connection to the relay. The device line reports the path in use (`Direct`, `Relayed`, or `Direct and relayed` when different sessions use both).
@@ -49,7 +49,7 @@ Note that the manual check contacts iroh's US East relay. The relay sees device 
 4. On the client, supply only the relay URL for the host and bind a local UDP socket so that iroh can try a direct path. In a second client terminal, run the request below to confirm the service works. Record the device line after 30 seconds because a switch to UDP can occur between status samples.
 
    ```sh
-   portchime --profile ./client open laptop web --route https://use1-1.relay.n0.iroh.link/ \
+   portchime --profile ./client open laptop web --route https://use1-1.relay.n0.iroh.link./ \
      --bind "$(ipconfig getifaddr en0)" --listen 127.0.0.1:48080
    ```
 
@@ -62,7 +62,7 @@ Note that the manual check contacts iroh's US East relay. The relay sees device 
 6. Stop the forward and omit `--bind` to force a relay path for the recovery trial. Leave this command running through the network change so that the client can reconnect without trying to bind the old Wi-Fi address. Repeat the request in step 4 and record the time to the first successful reply.
 
    ```sh
-   portchime --profile ./client open laptop web --route https://use1-1.relay.n0.iroh.link/ \
+   portchime --profile ./client open laptop web --route https://use1-1.relay.n0.iroh.link./ \
      --listen 127.0.0.1:48080
    ```
 
