@@ -2,7 +2,6 @@
 
 import argparse
 import os
-import sqlite3
 import subprocess
 import sys
 import termios
@@ -18,10 +17,10 @@ def report(message):
     print(message, flush=True)
 
 
-def revoke_live(desktop, code, web, original, web_ids):
+def revoke_live(desktop, code, web, web_ids):
     with (
-        desktop.forward(original) as (listener, process),
-        desktop.forward(web_ids) as (http_listener, _),
+        desktop.forward("code") as (listener, process),
+        desktop.forward("web") as (http_listener, _),
         code.connect(listener) as ws,
         web.connect(http_listener) as http,
     ):
@@ -49,7 +48,7 @@ def revoke_live(desktop, code, web, original, web_ids):
         )
 
         cli.denied_retry(listener, process)
-        desktop.denied(original)
+        desktop.denied("code")
         require(desktop.services("web")["web"] == web_ids, "The web handle changed")
         http.http(marker("web-after"), 1)
         code.check_accepts(1)
@@ -68,38 +67,32 @@ def exercise(exe, code, web):
     with desktop.host():
         cli.pair(exe)
         desktop.services()
-        key = cli.identity(exe)
-    web_id = cli.catalog(key)
-    report("Paired - empty list, zero stored grants, and full client key verified")
+        report("Paired - empty list")
 
-    with desktop.host():
-        cli.grant(exe, "code", code.address, key)
+        cli.grant(exe, "code", code.address)
         original = desktop.services("code")["code"]
-        desktop.denied((web_id, original[1]))
+        desktop.denied("web")
         web.check_accepts(0)
         code.check_accepts(0)
         report("Only code listed - web denied with zero target accepts")
 
-        cli.grant(exe, "web", web.address, key)
+        cli.grant(exe, "web", web.address)
         both = desktop.services("code", "web")
         web_ids = both["web"]
-        require(
-            both["code"] == original and web_ids[0] == web_id,
-            "Unexpected service handle",
-        )
-        revoke_live(desktop, code, web, original, web_ids)
+        require(both["code"] == original, "Granting web changed code")
+        revoke_live(desktop, code, web, web_ids)
 
     with desktop.host():
         require(
             desktop.services("web")["web"] == web_ids, "Restart changed the web handle"
         )
-        desktop.denied(original)
+        desktop.denied("code")
         code.check_accepts(1)
-        with desktop.forward(web_ids) as (listener, _), web.connect(listener) as http:
+        with desktop.forward("web") as (listener, _), web.connect(listener) as http:
             http.http(marker("web-restart"), 2)
             report("Restart - old code denied, only web listed and serving HTTP 200")
 
-            cli.grant(exe, "code", code.address, key)
+            cli.grant(exe, "code", code.address)
             current = desktop.services("code", "web")
             fresh = current["code"]
             require(current["web"] == web_ids, "Regrant changed web")
@@ -107,13 +100,11 @@ def exercise(exe, code, web):
                 fresh[0] == original[0] and fresh[1] != original[1],
                 "Expected a fresh code grant",
             )
-            desktop.denied(original)
-            code.check_accepts(1)
-            with desktop.forward(fresh) as (listener, _), code.connect(listener) as ws:
+            with desktop.forward("code") as (listener, _), code.connect(listener) as ws:
                 ws.upgrade()
                 ws.echo(marker("code-fresh"))
                 http.http(marker("web-fresh"), 2)
-            report("Regrant - old handle denied, fresh handle echoed a masked frame")
+            report("Regrant - new grant ID, and code echoed a masked frame")
 
     for name, target in (("code", code), ("web", web)):
         target.check_accepts(2)
@@ -146,7 +137,6 @@ if __name__ == "__main__":
         OSError,
         ValueError,
         subprocess.SubprocessError,
-        sqlite3.Error,
         termios.error,
     ) as error:
         # Process exceptions can include private arguments, paths, and addresses.

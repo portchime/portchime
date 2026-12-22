@@ -23,12 +23,14 @@ if sys.version_info < (3, 11):
     )
 
 HERE = Path(__file__).resolve().parent
+# Import this first. The desktop fixture puts another run.py ahead of it.
+from run import PAUSES
+
 sys.path.insert(0, str(HERE.parents[1] / "ci"))
 from desktop import PROMPT
 from pairing import CODE, TOKEN, Screen, require
 
 LOCAL = "127.0.0.1"
-IDENTITY = re.compile(rb"Client key  ([0-9A-Fa-f]{64})\r?\n")
 COMPARISON = re.compile(rb"Comparison code  (" + CODE.pattern + rb")")
 
 
@@ -157,6 +159,8 @@ def exercise(args, root):
         options.extend(["--exe", str(args.exe.resolve())])
     if args.benchmark:
         options.extend(["--benchmark", "--control-port", available(socket.SOCK_STREAM)])
+    if args.relay:
+        options.extend(["--relay", args.relay])
     stage = "report setup"
     try:
         if args.reports:
@@ -180,29 +184,49 @@ def exercise(args, root):
             require(first == second, "Comparison mismatch")
             host.enter(second)
             client.enter(first)
-            stage = "client identity"
-            key = client.capture(IDENTITY)
+            if args.relay:
+                stage = "client move"
+                client.wait_for(b"Move this computer")
+                client.wait_for(b"Type ready when it is back online")
+                client.enter(b"ready")
+                host.wait_for(b"Type ready once the client is waiting")
+                while b"Waiting for code" not in client.redirected:
+                    require(not client.child.stdout.closed, "Client stopped after the move")
+                    client.pump(time.monotonic() + 45)
+                host.enter(b"ready")
             for index in range(1, 4):
                 stage = f"grant {index}"
-                host.wait_for(PROMPT)
                 if index == 3:
-                    wrong = (b"1" if key[:1] == b"0" else b"0") + key[1:]
-                    host.enter(wrong)
-                    host.wait_for(b"Key did not match.")
+                    if args.relay:
+                        for phase in PAUSES:
+                            stage = f"{phase.decode()} pause"
+                            client.wait_for(b"Type ready when it is back online")
+                            client.enter(b"ready")
+                        stage = "grant 3"
                     host.wait_for(PROMPT)
-                host.enter(key)
+                    host.enter(b"laptop")
+                    host.wait_for(b"Device name did not match.")
+                host.wait_for(PROMPT)
+                host.enter(b"phone")
 
             stage = "role completion"
-            deadline = time.monotonic() + (390 if args.benchmark else 90)
+            deadline = time.monotonic() + (390 if args.benchmark else 240 if args.relay else 90)
             server, a = host.finish_role(deadline, args.benchmark)
             guest, b = client.finish_role(deadline, args.benchmark)
             stage = "report verification"
-            require(server["grant_retries"] == 1, "Missed the mistyped key")
+            require(server["grant_retries"] == 1, "Missed the mistyped device name")
             require(
                 guest["client_rejected_unlisted_web"]
-                and guest["client_rejected_stale_selector"]
-                and guest["retained_session_denied"],
+                and (args.relay or guest["retained_session_denied"]),
                 "Missing denial evidence",
+            )
+            recovered = {"restarted", "reopened"}
+            if args.relay:
+                recovered |= {phase.decode() for phase in PAUSES}
+            require(guest["recovery_s"].keys() == recovered, "Missing recovery evidence")
+            require(
+                set(server["paths"]) == {"relayed" if args.relay else "direct"},
+                "Unexpected network path",
             )
             require(re.fullmatch("[0-9a-f]{16}", server["run_id"]), "Invalid run ID")
             require(server["run_id"] == guest["run_id"], "Mismatched reports")
@@ -212,15 +236,12 @@ def exercise(args, root):
                     "Unexpected comparison",
                 )
                 require(display.screen.count(first) == 1, "Comparison input echoed")
-                for value in (token, first, key, wrong, b"127.0.0.1"):
+                for value in (token, first, b"127.0.0.1", b"https://"):
                     require(
                         value not in a + b + display.redirected,
                         "Private output escaped",
                     )
-            require(
-                token not in client.screen and key not in host.screen and wrong not in host.screen,
-                "Input echoed",
-            )
+            require(token not in client.screen, "Input echoed")
             return "below_threshold" in (server["status"], guest["status"])
     except (Exception, KeyboardInterrupt, SystemExit):  # noqa: BLE001
         # Exceptions and child command lines can include private values.
@@ -233,6 +254,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, help="Desktop executable to test on both sides")
     parser.add_argument("--benchmark", action="store_true", help="Include the TCP comparison")
+    parser.add_argument("--relay", help="Use this relay, with the pauses answered immediately")
     parser.add_argument("--reports", type=Path, help="Save host.json and client.json here")
     args = parser.parse_args()
     os.umask(0o077)

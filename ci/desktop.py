@@ -21,7 +21,7 @@ from fixture import UPGRADE, WS_HEADERS, _mask, _upgrade
 LOCAL = ("127.0.0.1", 0)
 KEY = re.compile(rb"[0-9a-fA-F]{64}")
 ENTRY = re.compile(rb"(code|web) ([0-9a-fA-F]{32}) ([0-9a-fA-F]{32})")
-PROMPT = b"Enter the client key to grant access (input hidden) "
+PROMPT = b"Type the device name to allow it, or press Enter to cancel (input hidden) "
 
 
 def address(sock):
@@ -62,19 +62,21 @@ def identity(exe):
         return match[1]
 
 
-def grant(exe, name, target, key, success=True):
+def grant(exe, name, target, answer=b"phone"):
     with command_terminal(exe, "server", "grant", "phone", name) as command:
         command.wait_for(PROMPT)
         require(address(target).encode() in command.screen, "Missing grant destination")
         before = len(command.screen)
-        command.enter(key)
-        stdout, stderr = command.collect(success)
+        command.enter(answer)
+        stdout, stderr = command.collect(answer == b"phone")
         redacted(stdout + stderr)
-        require(key not in command.screen[before:], "Grant input echoed")
-        if success:
+        if answer == b"phone":
             require(stdout == b"Granted.\n" and not stderr, "Missing grant confirmation")
         else:
-            require(not stdout and stderr, "Incorrect client key did not fail privately")
+            require(not stdout, "An unconfirmed grant reported success")
+            expected = b"device name did not match" if answer else b"grant cancelled"
+            require(expected in stderr, "Unexpected grant refusal")
+            require(not answer or answer not in command.screen[before:], "Grant input echoed")
 
 
 def services(exe, route, *expected):
@@ -89,12 +91,12 @@ def services(exe, route, *expected):
     return entries
 
 
-def open_args(route, selector, listen):
-    return ("open", "laptop", *selector, "--route", route, "--listen", listen)
+def open_args(route, service, listen):
+    return ("open", "laptop", service, "--route", route, "--listen", listen)
 
 
-def denied_open(exe, route, selector):
-    run(exe, "client", *open_args(route, selector, available()), denied=b"access denied")
+def denied_open(exe, route, service):
+    run(exe, "client", *open_args(route, service, available()), denied=b"access denied")
 
 
 def wait_for_listener(stdout):
@@ -113,10 +115,10 @@ def wait_for_listener(stdout):
 
 
 @contextmanager
-def forward(exe, route, selector, target):
+def forward(exe, route, service, target):
     listen = available()
     with subprocess.Popen(
-        [exe, "--profile", "client", *open_args(route, selector, listen)],
+        [exe, "--profile", "client", *open_args(route, service, listen)],
         bufsize=0,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -225,44 +227,35 @@ def exercise(exe, code, web):
         f"services:\n  code: {address(code)}\n  web: {address(web)}\n"
     )
     run(exe, "server", "host", "setup")
-    print("Desktop CLI - pair with zero grants and verify the client key", flush=True)
+    print("Desktop CLI - pair with zero grants and reject an unconfirmed grant", flush=True)
     with host(exe, "--session", route):
         ceremony(exe, "first")
         services(exe, route)
-        key = identity(exe)
-        wrong = (b"1" if key.startswith(b"0") else b"0") + key[1:]
-        grant(exe, "code", code, wrong, success=False)
+        identity(exe)
+        for answer in (b"", b"laptop", b"yes"):
+            grant(exe, "code", code, answer)
         services(exe, route)
-        grant(exe, "code", code, key)
+        grant(exe, "code", code)
         original = services(exe, route, "code")["code"]
         no_accepts(code, web)
 
-    # The client cannot discover an ungranted service ID. Read the fixture's
-    # catalog only while the host is stopped to respect its exclusive lock.
-    database = "file:server/host.sqlite?mode=ro"
-    with closing(sqlite3.connect(database, uri=True)) as db:
-        web_id = db.execute("SELECT id FROM services WHERE active=1 AND name='web'").fetchone()[0]
-
     print("Desktop CLI - deny web and preserve the original HTTP connection", flush=True)
     with host(exe, "--session", route):
-        denied_open(exe, route, (web_id.hex(), original[1]))
+        denied_open(exe, route, "web")
         run(
             exe,
             "client",
-            *open_args(route, original, address(web)),
+            *open_args(route, "code", address(web)),
             denied=b"requested loopback port unavailable",
         )
         no_accepts(code, web)
-        grant(exe, "web", web, key)
+        grant(exe, "web", web)
         current = services(exe, route, "code", "web")
         http_ids = current["web"]
-        require(
-            bytes.fromhex(http_ids[0]) == web_id and current["code"] == original,
-            "Grant changed another service",
-        )
+        require(current["code"] == original, "Grant changed another service")
         with (
-            forward(exe, route, original, code) as (ws, process),
-            forward(exe, route, http_ids, web) as (connection, _),
+            forward(exe, route, "code", code) as (ws, process),
+            forward(exe, route, "web", web) as (connection, _),
         ):
             websocket(*ws)
             echo(*ws)
@@ -288,30 +281,29 @@ def exercise(exe, code, web):
             revoked(*ws)
             print(f"Desktop CLI - revoked code in {elapsed * 1000:.1f} ms", flush=True)
             # This active listener submits an Open over the original session.
-            # A fresh CLI would check its list and decline the stale selector locally.
+            # A fresh CLI would check its list and decline the missing name locally.
             denied_retry(original_listener, process)
             # Both sockets are the original objects, including the accepted
             # target socket. Reconnecting either end cannot satisfy this test.
             http(*connection)
-            denied_open(exe, route, original)
+            denied_open(exe, route, "code")
             require(services(exe, route, "web")["web"] == http_ids, "Unrelated grant changed")
             no_accepts(code, web)
 
     print("Desktop CLI - restart, regrant, and unpair both live services", flush=True)
     with host(exe, "--session", route):
         require(services(exe, route, "web")["web"] == http_ids, "Policy changed at restart")
-        denied_open(exe, route, original)
-        grant(exe, "code", code, key)
+        denied_open(exe, route, "code")
+        grant(exe, "code", code)
         replacement = services(exe, route, "code", "web")["code"]
         require(
             replacement[0] == original[0] and replacement[1] != original[1],
             "Replacement did not issue a fresh grant",
         )
-        denied_open(exe, route, original)
         no_accepts(code, web)
         with (
-            forward(exe, route, replacement, code) as (ws, _),
-            forward(exe, route, http_ids, web) as (connection, _),
+            forward(exe, route, "code", code) as (ws, _),
+            forward(exe, route, "web", web) as (connection, _),
         ):
             websocket(*ws)
             echo(*ws)
@@ -323,7 +315,7 @@ def exercise(exe, code, web):
             run(exe, "client", "list", "laptop", "--route", route, denied=b"error:")
             require(b"phone (" not in run(exe, "server", "status"), "Unpair left a live peer")
         no_accepts(code, web)
-    with closing(sqlite3.connect(database, uri=True)) as db:
+    with closing(sqlite3.connect("file:server/host.sqlite?mode=ro", uri=True)) as db:
         require(not db.execute("SELECT 1 FROM peers").fetchone(), "Unpair retained a peer")
         require(not db.execute("SELECT 1 FROM grants").fetchone(), "Unpair retained a grant")
 
@@ -340,6 +332,12 @@ def mac_store():
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
     ]
     security.SecKeychainDelete.argtypes = [ctypes.c_void_p]
+    security.SecKeychainSetUserInteractionAllowed.argtypes = [ctypes.c_bool]
+    # The store's password is random, so nobody could answer a system dialog.
+    require(
+        security.SecKeychainSetUserInteractionAllowed(False) == 0,
+        "Could not turn off Keychain dialogs",
+    )
 
     class Settings(ctypes.Structure):
         # SecKeychainSettings from Security/SecKeychain.h, version 1.
@@ -358,10 +356,10 @@ def mac_store():
     )
     require(status == 0, "Could not create disposable Keychain")
     try:
-        # Two minutes for pairing and three 180-second grant prompts can
-        # outlast the five-minute idle lock. Keep sleep and idle locking
-        # enabled on this disposable store, with time for operator input.
-        settings = Settings(1, True, True, 900)
+        # A forward reads the client key again when it reconnects. Locking on
+        # sleep or while an operator is away would look like a failed recovery.
+        # The store holds only test keys and is deleted at the end of the run.
+        settings = Settings(1, False, False, 0x7FFFFFFF)
         require(
             security.SecKeychainSetSettings(ref, ctypes.byref(settings)) == 0,
             "Could not configure disposable Keychain",
@@ -369,7 +367,7 @@ def mac_store():
         actual = Settings(1)
         require(
             security.SecKeychainCopySettings(ref, ctypes.byref(actual)) == 0
-            and actual.lock_on_sleep and actual.seconds == settings.seconds,
+            and not actual.lock_on_sleep and actual.seconds == settings.seconds,
             "Could not verify disposable Keychain settings",
         )
         files = [Path(path + "-db"), Path(path)]

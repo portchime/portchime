@@ -40,12 +40,23 @@ import pairing
 import throughput
 
 LOCAL = "127.0.0.1"
-V1_LIFETIME = 120
+V1_LIFETIME = 600
 IO = 25
 # A peer may list, check denials, and bind forwards before reaching the next target.
 PEER_IO = 180
+# The host waits this long while an operator moves the client or puts it to sleep.
+OPERATOR = 3600
+# The forward has to answer again within this time after the client resumes.
+RECOVERY = 60
+# iroh limits its public relays to roughly 1 Mbit/s.
+RELAY_SIZE = 1 << 20
 FUNCTIONAL_DOWNLOAD = 120
 CPU = resource.RUSAGE_CHILDREN
+# Each phase names the request that proves recovery, in the order of the trial.
+PAUSES = {
+    b"sleep": b"Put this computer to sleep for five minutes, then wake it.",
+    b"switch": b"Switch this computer to a different network.",
+}
 
 
 def require(condition, reason):
@@ -126,11 +137,12 @@ class Report:
         self.cpu_start = cpu_seconds()
         release = platform.mac_ver()[0] if sys.platform == "darwin" else platform.release()
         self.data = {
-            "schema": 3,
+            "schema": 4,
             "role": args.role,
             "run_id": None,
             "topology": "loopback" if args.rehearsal else "private_ipv4",
             "link": args.link,
+            "relay": args.relay is not None,
             "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "os": sys.platform,
             "os_version": re.match(r"[0-9.]*", release)[0],
@@ -206,6 +218,10 @@ def arguments():
     parser.add_argument("role", choices=["host", "client"])
     parser.add_argument("--bind", required=True, help="Local private IPv4 address")
     parser.add_argument("--host", help="Expected host IP, required on the client")
+    parser.add_argument(
+        "--relay",
+        help="Reach the host through this https:// relay after pairing on a shared network",
+    )
     parser.add_argument("--port", type=int, default=43773, help="Host UDP session port")
     parser.add_argument("--report", type=Path, help="New JSON file. Existing files are preserved.")
     parser.add_argument(
@@ -242,6 +258,11 @@ def preflight(args):
         (args.client is not None) == (args.role == "host" and args.benchmark),
         "check_client_argument",
     )
+    require(
+        args.relay is None or re.fullmatch(r"https://[A-Za-z0-9.:-]+/?", args.relay),
+        "check_relay_url",
+    )
+    require(not (args.relay and args.benchmark), "benchmark_needs_a_direct_link")
     require(args.bind, "missing_bind_address")
     for value in (args.bind, args.host, args.client):
         if value is None:
@@ -271,10 +292,19 @@ def preflight(args):
     require(help_text.returncode == 0, "build_with_desktop")
     with open("/dev/tty", "rb", buffering=0) as tty:
         require(os.tcgetpgrp(tty.fileno()) == os.getpgrp(), "private_terminal_required")
-    args.route = f"{args.host or args.bind}:{args.port}"
+    args.session = f"{args.host or args.bind}:{args.port}"
+    args.route = args.relay or args.session
+    if args.relay:
+        fixture.SIZE = RELAY_SIZE
     # Compare only portable source inputs. The two platform executables can differ.
-    args.hello = b"P06/2" + bytes([args.benchmark]) + bytes.fromhex(build["source_sha256"])
+    args.hello = (
+        b"P06/3"
+        + bytes([args.benchmark, args.relay is not None])
+        + bytes.fromhex(build["source_sha256"])
+    )
     mode = "functional and benchmark" if args.benchmark else "functional"
+    if args.relay:
+        mode += " through a relay"
     print(
         f"Compare on both screens before pairing - {mode}, source {build['source_sha256'][:16]}",
         flush=True,
@@ -283,7 +313,7 @@ def preflight(args):
 
 
 def wait_for_input(argv, tty, report, limit, *, pairing_command, approving):
-    # Only the CLI reads invitations, comparisons, and keys. Sample terminal
+    # Only the CLI reads invitations, comparisons, and approvals. Sample terminal
     # mode to estimate prompt time without intercepting input or private output.
     fd = tty.fileno()
     require(termios.tcgetattr(fd)[3] & termios.ECHO, "terminal_echo_required")
@@ -346,7 +376,7 @@ def restore_terminal(tty, original):
 
 def cli(args, *command, denied=None, limit=IO):
     profile = "server" if args.role == "host" else "client"
-    interactive = command[0] in ("pair", "grant", "identity")
+    interactive = command[0] in ("pair", "grant")
     with ExitStack() as stack:
         if interactive:
             # A timed-out process cannot restore echo after SIGKILL.
@@ -396,8 +426,7 @@ def cli(args, *command, denied=None, limit=IO):
                 (b"could not connect", "connection_failed"),
                 (b"could not issue", "invitation_failed"),
                 (b"interrupted", "session_interrupted"),
-                (b"client key does not match", "verify_peer_key"),
-                (b"invalid hexadecimal value", "invalid_key_format"),
+                (b"device name did not match", "check_device_name"),
                 (b"missing or has changed", "preview_expired"),
             ):
                 if phrase in result.stderr:
@@ -411,8 +440,13 @@ def cli(args, *command, denied=None, limit=IO):
     return result.stdout
 
 
+def route_args(args):
+    # The address used for pairing is gone once the client changes networks.
+    return ["--route", args.route, *([] if args.relay else ["--bind", args.bind])]
+
+
 def listing(args, *, limit=IO):
-    output = cli(args, "list", "laptop", "--bind", args.bind, "--route", args.route, limit=limit)
+    output = cli(args, "list", "laptop", *route_args(args), limit=limit)
     entries = {}
     for line in output.splitlines():
         match = desktop.ENTRY.fullmatch(line)
@@ -456,16 +490,20 @@ def await_grant(args, before, added):
             time.sleep(1.25)
 
 
-def open_args(args, selector, address):
-    return [*desktop.open_args(args.route, selector, desktop_address(address)), "--bind", args.bind]
+def open_args(args, listeners):
+    (first, address), *others = listeners.items()
+    command = ["open", "laptop", first, *route_args(args), "--listen", desktop_address(address)]
+    for name, address in others:
+        command += ["--also", f"{name}={desktop_address(address)}"]
+    return command
 
 
 def desktop_address(address):
     return f"{address[0]}:{address[1]}"
 
 
-def refused(args, selector, reason=b"access denied", address=(LOCAL, 13773)):
-    cli(args, *open_args(args, selector, address), denied=reason)
+def refused(args, service, reason=b"access denied", address=(LOCAL, 13773)):
+    cli(args, *open_args(args, {service: address}), denied=reason)
 
 
 def wait_for_listener(stdout):
@@ -482,8 +520,8 @@ def wait_for_listener(stdout):
 
 
 @contextmanager
-def forward(args, selector, address):
-    command = [args.exe, "--profile", "client", *open_args(args, selector, address)]
+def forward(args, **listeners):
+    command = [args.exe, "--profile", "client", *open_args(args, listeners)]
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
     ) as process:
@@ -500,6 +538,18 @@ def forward(args, selector, address):
                     process.wait(timeout=5)
                 if process.poll() is None:
                     process.kill()
+
+
+@contextmanager
+def forwards(args, code_addr, web_addr):
+    # A relay delivers only to the newest connection for a device key, so one
+    # command has to carry both services there.
+    if args.relay:
+        with forward(args, code=code_addr, web=web_addr) as process:
+            yield process, process
+    else:
+        with forward(args, code=code_addr) as code, forward(args, web=web_addr) as web:
+            yield code, web
 
 
 def receive(sock, length):
@@ -570,8 +620,8 @@ def closed(sock):
         pass
 
 
-def accept(server, name, report):
-    server.settimeout(PEER_IO)
+def accept(server, name, report, limit=PEER_IO):
+    server.settimeout(limit)
     with report.measure("peer_wait"):
         try:
             sock, _ = server.accept()
@@ -599,8 +649,10 @@ def grant(args, service, target, report):
                     message = (
                         "Preview changed. Check the fresh destination and revision before granting."
                     )
-                elif str(error) in ("verify_peer_key", "invalid_key_format"):
-                    message = "Key did not match. Check the intended client's display again or enter a blank line to cancel."
+                elif str(error) == "check_device_name":
+                    message = (
+                        "Device name did not match. Type phone, or enter a blank line to cancel."
+                    )
                 else:
                     raise
                 report.data["grant_retries"] += 1
@@ -616,15 +668,26 @@ def grant(args, service, target, report):
 
 
 def active(args):
-    status = cli(args, "status")
-    require(
-        b"phone (Direct)" in status
-        and all(name + b" (0 opening, 1 active)" in status for name in (b"code", b"web")),
-        "expected_two_direct_forwards",
-    )
+    # A connection from before a pause can stay registered until it times out.
+    deadline = time.monotonic() + RECOVERY
+    while True:
+        status = cli(args, "status")
+        path = re.search(rb"^phone \((Direct|Relayed)\)", status, re.MULTILINE)
+        if path and all(name + b" (0 opening, 1 active)" in status for name in (b"code", b"web")):
+            require(args.relay or path[1] == b"Direct", "expected_direct_path")
+            return path[1].decode().lower()
+        require(time.monotonic() < deadline, "expected_two_active_forwards")
+        time.sleep(0.5)
 
 
-def ready(report):
+def relay_ready(args):
+    deadline = time.monotonic() + IO
+    while b"Relay connected." not in cli(args, "status"):
+        require(time.monotonic() < deadline, "relay_offline")
+        time.sleep(0.5)
+
+
+def confirm(report, *lines, question):
     with open("/dev/tty", "rb+", buffering=0) as tty:
         fd = tty.fileno()
         original = termios.tcgetattr(fd)
@@ -634,26 +697,85 @@ def ready(report):
         try:
             termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
             require(not termios.tcgetattr(fd)[3] & (termios.ECHO | termios.ECHONL), "terminal_echo")
-            tty.write(
-                b"Prepare the client invitation prompt first. The invitation timer has not started.\n"
-            )
-            if sys.platform == "darwin":
-                tty.write(b"The disposable Keychain locks on sleep or after 15 idle minutes.\n")
+            tty.writelines(line + b"\n" for line in lines)
             with report.measure("operator"):
                 while True:
-                    tty.write(
-                        b"Type ready to issue a private v1 invitation or press Enter to cancel (input hidden) "
-                    )
+                    tty.write(b"Type ready " + question + b" (input hidden) ")
                     answer = tty.read(32)
                     require(answer and answer.strip(), "cancelled")
                     if answer.endswith(b"\n") and answer.strip().lower() == b"ready":
                         break
                     termios.tcflush(fd, termios.TCIFLUSH)
-                    tty.write(b"\nCheck the readiness prompt. No invitation was issued.\n")
+                    tty.write(b"\nCheck the readiness prompt. Nothing was started.\n")
         finally:
             restore_terminal(fd, original)
             with suppress(OSError):
                 tty.write(b"\n")
+
+
+def ready(report):
+    confirm(
+        report,
+        b"Prepare the client invitation prompt first. The invitation timer has not started.",
+        question=b"to issue a private v1 invitation or press Enter to cancel",
+    )
+
+
+def local_address():
+    # Connecting a UDP socket selects a source address without sending anything.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+        except OSError:
+            return None
+        return probe.getsockname()[0]
+
+
+def pause(report, name, instruction):
+    # The monotonic clock on macOS and Linux stops during sleep and the wall
+    # clock does not, so the difference shows whether the computer slept.
+    address, wall, awake = local_address(), time.time(), time.monotonic()
+    confirm(report, instruction, question=b"when it is back online or press Enter to stop")
+    report.data["pauses"][name] = {
+        "slept_s": round(max(0, time.time() - wall - (time.monotonic() - awake))),
+        "address_changed": local_address() != address,
+    }
+    report.save()
+
+
+def recover(address, phase, report):
+    # An application would retry in the same way. The command that opened the
+    # forward is never restarted here.
+    start = time.monotonic()
+    while True:
+        try:
+            with dial(address) as sock:
+                sock.settimeout(10)
+                http(sock, phase)
+                sock.sendall(b"received")
+                sock.shutdown(socket.SHUT_WR)
+                require(sock.recv(1) == b"", "expected_probe_eof")
+            break
+        except (OSError, CheckFailed):
+            require(time.monotonic() - start < RECOVERY, "forward_did_not_recover")
+            time.sleep(0.5)
+    report.data["recovery_s"][phase.decode()] = round(time.monotonic() - start, 2)
+    report.save()
+
+
+def resume(server, phase, report, limit=PEER_IO):
+    # A connection cut off during recovery can reach the target without a full
+    # request. Only a complete exchange counts, and the client retries until then.
+    deadline = time.monotonic() + limit
+    while True:
+        with accept(server, "web", report, max(0.1, deadline - time.monotonic())) as probe:
+            probe.settimeout(10)
+            try:
+                reply(probe, phase)
+                expect(probe, b"received")
+                return
+            except (OSError, CheckFailed):
+                report.data["interrupted_probes"] = report.data.get("interrupted_probes", 0) + 1
 
 
 def local_save(role):
@@ -743,34 +865,52 @@ def pair_devices(args, report):
             report.save()
 
 
+@contextmanager
+def live(args, report, code, web):
+    with accept(code, "code", report) as ws, accept(web, "web", report) as http_sock:
+        websocket(ws, True)
+        reply(http_sock, b"before")
+        report.data["paths"].append(active(args))
+        yield ws, http_sock
+
+
 def first_session(args, report, code, web):
     pair_devices(args, report)
     # The client's empty List may still have a direct session at this point.
     require(
-        re.search(rb"phone \((?:Direct|Disconnected)\), 0 grants", cli(args, "status")),
+        re.search(rb"phone \((?:Direct|Relayed|Disconnected)\), 0 grants", cli(args, "status")),
         "expected_zero_grants",
     )
     quiet(code, web)
+    if args.relay:
+        report.stage("move_client")
+        confirm(
+            report,
+            b"Move the client to its other network and answer its prompt first.",
+            question=b"once the client is waiting for code, or press Enter to stop",
+        )
     report.stage("grant_code", initial_grants=0)
     grant(args, "code", code, report)
-    with accept(code, "code", report) as probe:
-        # Only the test fixture discloses this otherwise hidden selector. The
-        # client must still lack a valid web grant and never receive a target.
+    with accept(code, "code", report, OPERATOR if args.relay else PEER_IO) as probe:
         require(receive(probe, len(args.hello)) == args.hello, "source_or_mode_mismatch")
-        probe.sendall(bytes.fromhex(report.data["run_id"]) + args.web_id)
+        probe.sendall(bytes.fromhex(report.data["run_id"]))
+        # The client has already tried to open web without a grant.
         expect(probe, b"denied")
         quiet(code, web)
         probe.sendall(b"ok")
         require(probe.recv(1) == b"", "expected_probe_eof")
     report.stage("grant_web", web_accepts_before_grant=0)
     grant(args, "web", web, report)
+    if args.relay:
+        report.stage("pauses")
+        # These connections stay open so that the pauses can interrupt them.
+        with live(args, report, code, web):
+            for phase in PAUSES:
+                resume(web, phase, report, OPERATOR)
     report.stage("live_forwards")
-    with accept(code, "code", report) as ws, accept(web, "web", report) as http_sock:
-        websocket(ws, True)
-        reply(http_sock, b"before")
-        active(args)
+    with live(args, report, code, web) as (ws, http_sock):
         require(b"Removed 0 grants" in cli(args, "config", "apply"), "unexpected_apply")
-        report.stage("revoke_code", path="direct", websocket_echo=True, unchanged_apply=True)
+        report.stage("revoke_code", websocket_echo=True, unchanged_apply=True)
         # Wait for the positive WebSocket echo and the client's next request
         # before revoking, so transport buffering cannot satisfy the check.
         expect(http_sock, b"ready")
@@ -823,9 +963,10 @@ def peer_medians(raw):
 def second_session(args, report, code, web):
     status = cli(args, "status")
     require(b"  web (" in status and b"  code (" not in status, "revocation_not_durable")
-    with accept(web.socket, "web", report) as probe:
-        reply(probe, b"restarted")
-        expect(probe, b"received")
+    # The first exchange uses the command from before the restart. The second
+    # follows the client's denial check and uses a new command on the same port.
+    for phase in (b"restarted", b"reopened"):
+        resume(web.socket, phase, report)
     quiet(code, web.socket)
     report.stage("regrant_code", only_web_after_restart=True)
     grant(args, "code", code, report)
@@ -852,7 +993,7 @@ def second_session(args, report, code, web):
         with accept(code, "code", report) as ws:
             websocket(ws, True)
             expect(original, b"received")
-            active(args)
+            report.data["paths"].append(active(args))
             report.stage("unpair")
             require(cli(args, "unpair", "phone").startswith(b"Unpaired."), "unpair_failed")
             closed(ws)
@@ -867,7 +1008,7 @@ def second_session(args, report, code, web):
 
 def run_host(args, report):
     report.data.update(
-        run_id=os.urandom(8).hex(), target_accepts={"code": 0, "web": 0}, grant_retries=0
+        run_id=os.urandom(8).hex(), target_accepts={"code": 0, "web": 0}, grant_retries=0, paths=[]
     )
     with ExitStack() as stack:
         code = stack.enter_context(socket.create_server((LOCAL, 0)))
@@ -877,17 +1018,13 @@ def run_host(args, report):
             f"services:\n  code: {desktop.address(code)}\n  web: {desktop.address(web.socket)}\n"
         )
         cli(args, "host", "setup")
-        # Read fixture metadata only with the exclusive writer stopped.
-        with pairing.host(args.exe):
-            pass
         db = "file:server/host.sqlite?mode=ro"
-        with closing(sqlite3.connect(db, uri=True)) as connection:
-            args.web_id = connection.execute(
-                "SELECT id FROM services WHERE active=1 AND name='web'"
-            ).fetchone()[0]
-        with pairing.host(args.exe, "--session", args.route):
+        session = ["--session", args.session, *(["--relay", args.relay] if args.relay else [])]
+        with pairing.host(args.exe, *session):
+            if args.relay:
+                relay_ready(args)
             first_session(args, report, code, web.socket)
-        with pairing.host(args.exe, "--session", args.route):
+        with pairing.host(args.exe, *session):
             second_session(args, report, code, web)
         with closing(sqlite3.connect(db, uri=True)) as connection:
             require(
@@ -930,47 +1067,65 @@ def retained_denial(process, address):
     return outcome
 
 
-def client_revoke(args, report, current, code_addr, web_addr):
-    with (
-        forward(args, current["code"], code_addr) as code,
-        forward(args, current["web"], web_addr) as web,
-        dial(code_addr) as ws,
-        dial(web_addr) as original,
-    ):
+@contextmanager
+def exchanges(code_addr, web_addr):
+    with dial(code_addr) as ws, dial(web_addr) as original:
         websocket(ws, False)
         http(original, b"before")
-        report.stage("revoke_code", websocket_echo=True)
-        original.sendall(b"ready")
-        (elapsed,) = struct.unpack("!Q", receive(original, 8))
-        require(elapsed <= 2_000_000_000, "revoke_over_two_seconds")
-        marker = desktop.frame(os.urandom(32))
-        try:
-            ws.sendall(marker)
-            outcome = "submitted"
-        except (BrokenPipeError, ConnectionResetError):
-            outcome = "socket_closed"
-        closed(ws)
-        # A listener already running on the old QUIC connection bypasses
-        # the CLI's initial List. Require the actual host denial on this path.
-        report.data["retained_retry"] = retained_denial(code, code_addr)
-        refused(args, current["code"])
-        require(listing(args) == {"web": current["web"]}, "wrong_surviving_grant")
-        original.sendall(b"attempted")
-        http(original, b"after")
-        original.sendall(b"received")
-        report.stage(
-            "restart",
-            marker_write=outcome,
-            host_revoke_ms=elapsed / 1e6,
-            host_confirmed_no_marker=True,
-            original_http_survived=True,
-            retained_session_denied=True,
-        )
-        closed(original)
-        try:
-            require(web.wait(timeout=IO) == 1, "old_session_survived_restart")
-        except subprocess.TimeoutExpired:
-            raise CheckFailed("network_timeout") from None
+        yield ws, original
+
+
+def client_session(args, report, current, code_addr, web_addr):
+    with forwards(args, code_addr, web_addr) as (code, web):
+        if args.relay:
+            report.stage("pauses")
+            with exchanges(code_addr, web_addr):
+                for phase, instruction in PAUSES.items():
+                    pause(report, phase.decode(), instruction)
+                    recover(web_addr, phase, report)
+            report.stage("live_forwards")
+        with exchanges(code_addr, web_addr) as (ws, original):
+            report.stage("revoke_code", websocket_echo=True)
+            original.sendall(b"ready")
+            (elapsed,) = struct.unpack("!Q", receive(original, 8))
+            require(elapsed <= 2_000_000_000, "revoke_over_two_seconds")
+            marker = desktop.frame(os.urandom(32))
+            try:
+                ws.sendall(marker)
+                outcome = "submitted"
+            except (BrokenPipeError, ConnectionResetError):
+                outcome = "socket_closed"
+            closed(ws)
+            if args.relay:
+                # The command still carries web, so it cannot exit here. A
+                # second command would interrupt it, so the list waits.
+                with (
+                    suppress(ConnectionRefusedError, ConnectionResetError),
+                    dial(code_addr) as retry,
+                ):
+                    closed(retry)
+                require(web.poll() is None, "revoke_stopped_other_service")
+            else:
+                # A listener already running on the old QUIC connection bypasses
+                # the CLI's initial List. Require the actual host denial on this path.
+                report.data.update(
+                    retained_retry=retained_denial(code, code_addr), retained_session_denied=True
+                )
+                refused(args, "code")
+                require(listing(args) == {"web": current["web"]}, "wrong_surviving_grant")
+            original.sendall(b"attempted")
+            http(original, b"after")
+            original.sendall(b"received")
+            report.stage(
+                "restart",
+                marker_write=outcome,
+                host_revoke_ms=elapsed / 1e6,
+                host_confirmed_no_marker=True,
+                original_http_survived=True,
+            )
+            closed(original)
+        recover(web_addr, b"restarted", report)
+        require(web.poll() is None, "forward_stopped_after_restart")
 
 
 def client_recovery(args, report, old, code_addr, web_addr):
@@ -984,23 +1139,17 @@ def client_recovery(args, report, old, code_addr, web_addr):
                 raise
             time.sleep(0.5)
     require(remaining == {"web": old["web"]}, "restart_restored_grant")
-    refused(args, old["code"])
-    with forward(args, remaining["web"], web_addr), dial(web_addr) as probe:
-        http(probe, b"restarted")
-        probe.sendall(b"received")
-        probe.shutdown(socket.SHUT_WR)
-        require(probe.recv(1) == b"", "expected_probe_eof")
-    report.stage("regrant_code", only_web_after_restart=True)
+    refused(args, "code")
+    with forward(args, web=web_addr):
+        recover(web_addr, b"reopened", report)
+    report.stage("regrant_code", only_web_after_restart=True, fixed_ports_reused=True)
     fresh = await_grant(args, remaining, "code")
     require(
         fresh["code"][0] == old["code"][0] and fresh["code"][1] != old["code"][1],
         "stale_grant_reused",
     )
-    refused(args, old["code"])
-    report.stage(
-        "forwarding_regressions", fixed_ports_reused=True, client_rejected_stale_selector=True
-    )
-    with forward(args, fresh["web"], web_addr), dial(web_addr) as original:
+    report.stage("forwarding_regressions")
+    with forwards(args, code_addr, web_addr), dial(web_addr) as original:
         http(original, b"exercise")
         with report.measure("network"):
             require(
@@ -1018,55 +1167,40 @@ def client_recovery(args, report, old, code_addr, web_addr):
             original.sendall(pack_medians(data))
         http(original, b"finished")
         report.stage("replacement_forward", transfer_integrity=True)
-        with forward(args, fresh["code"], code_addr), dial(code_addr) as ws:
+        with dial(code_addr) as ws:
             websocket(ws, False)
             report.stage("unpair")
             original.sendall(b"received")
             closed(ws)
             closed(original)
-    cli(
-        args,
-        "list",
-        "laptop",
-        "--route",
-        args.route,
-        "--bind",
-        args.bind,
-        denied=b"session interrupted",
-        limit=IO,
-    )
+    cli(args, "list", "laptop", *route_args(args), denied=b"session interrupted", limit=IO)
 
 
 def run_client(args, report):
+    report.data.update(pauses={}, recovery_s={})
     pair_devices(args, report)
+    if args.relay:
+        report.stage("move_client")
+        pause(report, "move", b"Move this computer to the other network (e.g. a phone hotspot).")
     require(not listing(args), "expected_zero_grants")
     report.stage("grant_code", initial_grants=0)
-    print(
-        "Use this key at all three grant prompts on the host. Keep this terminal private.",
-        flush=True,
-    )
-    cli(args, "identity")
     initial = await_grant(args, {}, "code")
     with socket.create_server((LOCAL, 0)) as occupied, socket.create_server((LOCAL, 0)) as reserved:
-        refused(
-            args, initial["code"], b"requested loopback port unavailable", occupied.getsockname()
-        )
+        refused(args, "code", b"requested loopback port unavailable", occupied.getsockname())
         code_addr = occupied.getsockname()
         web_addr = reserved.getsockname()
-    with forward(args, initial["code"], code_addr), dial(code_addr) as probe:
+    refused(args, "web")
+    with forward(args, code=code_addr), dial(code_addr) as probe:
         probe.sendall(args.hello)
         report.data["run_id"] = receive(probe, 8).hex()
-        web_id = receive(probe, 16).hex()
-        refused(args, (web_id, initial["code"][1]))
         probe.sendall(b"denied")
         expect(probe, b"ok")
         probe.shutdown(socket.SHUT_WR)
         require(probe.recv(1) == b"", "expected_probe_eof")
     report.stage("grant_web", occupied_port_refused=True, client_rejected_unlisted_web=True)
     current = await_grant(args, initial, "web")
-    require(current["web"][0] == web_id, "wrong_web_id")
     report.stage("live_forwards")
-    client_revoke(args, report, current, code_addr, web_addr)
+    client_session(args, report, current, code_addr, web_addr)
     client_recovery(args, report, current, code_addr, web_addr)
 
 

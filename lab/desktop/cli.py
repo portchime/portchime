@@ -6,13 +6,12 @@ import pty
 import re
 import select
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import termios
 import time
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from ci import pairing
@@ -39,6 +38,26 @@ def mac_store():
         ctypes.POINTER(ctypes.c_void_p),
     ]
     security.SecKeychainDelete.argtypes = [ctypes.c_void_p]
+    security.SecKeychainSetUserInteractionAllowed.argtypes = [ctypes.c_bool]
+
+    class Settings(ctypes.Structure):
+        # SecKeychainSettings from Security/SecKeychain.h, version 1.
+        _fields_ = [
+            ("version", ctypes.c_uint32),
+            ("lock_on_sleep", ctypes.c_ubyte),
+            ("use_interval", ctypes.c_ubyte),
+            ("seconds", ctypes.c_uint32),
+        ]
+
+    security.SecKeychainSetSettings.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(Settings),
+    ]
+    # The store's password is random, so nobody could answer a system dialog.
+    require(
+        security.SecKeychainSetUserInteractionAllowed(False) == 0,
+        "Could not turn off Keychain dialogs",
+    )
     password = os.urandom(32).hex().encode()
     ref = ctypes.c_void_p()
     path = str(Path.cwd() / "lab.keychain")
@@ -47,6 +66,12 @@ def mac_store():
     )
     require(status == 0, "Could not create the disposable Keychain")
     try:
+        # The new store locks on sleep and after five idle minutes by default.
+        settings = Settings(1, False, False, 0x7FFFFFFF)
+        require(
+            security.SecKeychainSetSettings(ref, ctypes.byref(settings)) == 0,
+            "Could not configure the disposable Keychain",
+        )
         files = [Path(path), Path(path + "-db")]
         selected = [p for p in files if p.is_file() and not p.is_symlink()]
         require(len(selected) == 1, "Could not select the disposable Keychain")
@@ -182,42 +207,20 @@ def pair(exe):
             require(pairing.SUCCESS in terminal.screen, "Unconfirmed pairing")
 
 
-def identity(exe):
-    with private_command(exe, "client", "identity") as screen:
-        screen.finish(True)
-        match = re.fullmatch(rb"Client key  ([0-9a-f]{64})\r?\n", screen.screen)
-        require(match, "Expected the full client key on the private terminal")
-        return match[1]
-
-
-def catalog(key):
-    # List intentionally hides web. Only inspect the disposable catalog while
-    # the host is stopped so the denial uses the real service ID.
-    with closing(sqlite3.connect("file:server/host.sqlite?mode=ro", uri=True)) as db:
-        peers = db.execute(
-            "SELECT public_key FROM peers WHERE label='phone'"
-        ).fetchall()
-        require(peers == [(bytes.fromhex(key.decode()),)], "Paired client key mismatch")
-        require(not db.execute("SELECT 1 FROM grants").fetchone(), "Unexpected grant")
-        row = db.execute(
-            "SELECT id FROM services WHERE active=1 AND name='web'"
-        ).fetchone()
-        require(row and len(row[0]) == 16, "Missing web service ID")
-        return row[0].hex()
-
-
-def grant(exe, name, destination, key):
-    require(identity(exe) == key, "Client identity changed before grant")
+def grant(exe, name, destination):
     with private_command(exe, "server", "grant", "phone", name) as screen:
-        screen.wait_for(b"Enter the client key to grant access (input hidden) ")
+        screen.wait_for(
+            b"Type the device name to allow it, or press Enter to cancel (input hidden) "
+        )
         preview = (
             f"Grant phone access to {name} at {address(destination)} (revision 1)?"
         )
         require(screen.screen.startswith(preview.encode()), "Grant preview mismatch")
-        screen.enter(key)
+        before = len(screen.screen)
+        screen.enter(b"phone")
         ready(screen.child, b"Granted.\n")
         screen.finish(True)
-        require(key not in screen.screen, "Client key echoed")
+        require(b"phone" not in screen.screen[before:], "Grant input echoed")
 
 
 def listing(data):
@@ -288,24 +291,24 @@ class Desktop:
         require(entries.keys() == set(names), "Unexpected authorized services")
         return entries
 
-    def open_args(self, selector, listen):
+    def open_args(self, service, listen):
         return (
             "open",
             "laptop",
-            *selector,
+            service,
             "--route",
             self.route,
             "--listen",
             address(listen),
         )
 
-    def denied(self, selector):
-        self.run("client", *self.open_args(selector, available()), denied=True)
+    def denied(self, service):
+        self.run("client", *self.open_args(service, available()), denied=True)
 
     @contextmanager
-    def forward(self, selector):
+    def forward(self, service):
         listen = available()
-        args = self.open_args(selector, listen)
+        args = self.open_args(service, listen)
         with child([self.exe, "--profile", "client", *args]) as process:
             ready(process, b"Listening.\n")
             yield listen, process

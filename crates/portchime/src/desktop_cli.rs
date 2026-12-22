@@ -85,8 +85,11 @@ async fn grant(dir: &Path, label: &str, name: &str) -> Result<()> {
         _ = cancelled => return Err("grant cancelled"),
         input = prompt(&tty, "Type the device name to allow it, or press Enter to cancel (input hidden) ") => input.map_err(|_| "grant cancelled")?,
     };
-    if *answer != label {
+    if answer.is_empty() {
         return Err("grant cancelled");
+    }
+    if *answer != label {
+        return Err("device name did not match. Nothing was granted");
     }
     desktop::allow(dir, label, name, token)?;
     println!("Granted.");

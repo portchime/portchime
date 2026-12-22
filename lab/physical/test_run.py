@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, closing, contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -123,6 +124,13 @@ class OperatorTests(unittest.TestCase):
             ("host", "--bind", "10.0.0.1", "--client", "10.0.0.2"),
             ("client", "--bind", "10.0.0.1", "--host", "10.0.0.1"),
             ("client", "--bind", "127.0.0.1", "--host", "10.0.0.1", "--rehearsal"),
+            ("host", "--bind", "10.0.0.1", "--relay", "http://relay.invalid"),
+            ("host", "--bind", "10.0.0.1", "--relay", "https://user@relay.invalid"),
+            ("host", "--bind", "10.0.0.1", "--relay", ""),
+            (
+                *("host", "--bind", "10.0.0.1", "--relay", "https://relay.invalid"),
+                *("--benchmark", "--client", "10.0.0.2"),
+            ),
         ):
             with (
                 self.subTest(case=args),
@@ -131,6 +139,135 @@ class OperatorTests(unittest.TestCase):
                 patch.object(socket, "socket", side_effect=AssertionError),
             ):
                 run.preflight(run.arguments())
+
+    def test_a_relay_run_uses_one_command_and_omits_the_pairing_address(self):
+        args, _ = self.report("client")
+        code, web = (run.LOCAL, 1), (run.LOCAL, 2)
+        for relay, commands in ((None, 2), ("https://relay.invalid", 1)):
+            args.relay = relay
+            started = []
+
+            @contextmanager
+            def forward(args, _started=started, **listeners):
+                _started.append(run.open_args(args, listeners))
+                yield object()
+
+            with (
+                self.subTest(relay=relay),
+                patch.object(run, "forward", forward),
+                run.forwards(args, code, web) as processes,
+            ):
+                self.assertEqual(len(set(processes)), commands)
+            self.assertEqual(len(started), commands)
+            self.assertEqual("--also" in started[0], relay is not None)
+            for command in (*started, run.route_args(args)):
+                self.assertEqual("--bind" in command, relay is None)
+
+    def test_active_accepts_a_relayed_path_only_in_a_relay_run(self):
+        args, _ = self.report("host")
+        status = (
+            "phone ({}), 2 grants\n  code (0 opening, {} active)\n  web (0 opening, 1 active)\n"
+        )
+        for relay, path, count, expected in (
+            (None, "Direct", 1, "direct"),
+            (None, "Relayed", 1, None),
+            ("https://relay.invalid", "Relayed", 1, "relayed"),
+            ("https://relay.invalid", "Direct", 1, "direct"),
+            ("https://relay.invalid", "Disconnected", 1, None),
+            ("https://relay.invalid", "Relayed", 2, None),
+        ):
+            args.relay = relay
+            clock = iter(range(0, 1000, 30))
+            with (
+                self.subTest(relay=relay, path=path, count=count),
+                patch.object(run, "cli", return_value=status.format(path, count).encode()),
+                patch.object(run.time, "monotonic", lambda clock=clock: next(clock)),
+                patch.object(run.time, "sleep"),
+            ):
+                if expected:
+                    self.assertEqual(run.active(args), expected)
+                else:
+                    with self.assertRaises(run.CheckFailed):
+                        run.active(args)
+
+    def test_an_interrupted_probe_cannot_stand_in_for_recovery(self):
+        _, report = self.report("client")
+        report.data.update(target_accepts={"web": 0}, recovery_s={})
+        with socket.create_server((run.LOCAL, 0)) as target:
+            with socket.create_connection(target.getsockname()) as partial:
+                partial.sendall(b"GET /sleep/")
+            with ThreadPoolExecutor(1) as pool:
+                host = pool.submit(run.resume, target, b"sleep", report, 10)
+                run.recover(target.getsockname(), b"sleep", report)
+                host.result(10)
+        self.assertEqual(report.data["target_accepts"], {"web": 2})
+        self.assertEqual(report.data["interrupted_probes"], 1)
+        self.assertEqual(list(report.data["recovery_s"]), ["sleep"])
+
+    def test_recovery_has_a_deadline(self):
+        _, report = self.report("client")
+        report.data["recovery_s"] = {}
+        with (
+            patch.object(run, "RECOVERY", 0.05),
+            patch.object(run, "dial", side_effect=ConnectionRefusedError),
+            patch.object(run.time, "sleep"),
+            self.assertRaisesRegex(run.CheckFailed, "forward_did_not_recover"),
+        ):
+            run.recover(None, b"switch", report)
+        self.assertEqual(report.data["recovery_s"], {})
+
+    def test_a_pause_records_sleep_and_an_address_change_without_the_address(self):
+        _, report = self.report("client")
+        report.data["pauses"] = {}
+        with (
+            patch.object(run, "confirm"),
+            patch.object(run, "local_address", side_effect=["10.1.2.3", "172.20.10.2"]),
+            patch.object(run.time, "time", side_effect=[1000, 1310]),
+            patch.object(run.time, "monotonic", side_effect=[50, 60] + [61] * 9),
+        ):
+            run.pause(report, "sleep", b"private-marker")
+        self.assertEqual(
+            report.data["pauses"], {"sleep": {"slept_s": 300, "address_changed": True}}
+        )
+        saved = report.stream.getvalue()
+        for value in ("10.1.2.3", "172.20.10.2", "private-marker"):
+            self.assertNotIn(value, saved)
+
+    def test_the_disposable_keychain_never_locks_or_asks(self):
+        if sys.platform != "darwin":
+            self.skipTest("macOS only")
+        import ctypes
+
+        calls = []
+
+        class Security:
+            def __getattr__(self, name):
+                def call(*args):
+                    calls.append(name)
+                    if name == "SecKeychainSetSettings":
+                        self.settings = args[1]._obj
+                    elif name == "SecKeychainCopySettings":
+                        for field, _ in self.settings._fields_:
+                            setattr(args[1]._obj, field, getattr(self.settings, field))
+                    elif name == "SecKeychainCreate":
+                        Path(args[0].decode()).touch()
+                    return 0
+
+                setattr(self, name, Mock(side_effect=call))
+                return getattr(self, name)
+
+        security = Security()
+        with (
+            chdir(self.root),
+            patch.object(ctypes, "CDLL", return_value=security),
+            patch.dict(os.environ),
+            run.desktop.mac_store(),
+        ):
+            self.assertEqual(calls[0], "SecKeychainSetUserInteractionAllowed")
+            security.SecKeychainSetUserInteractionAllowed.assert_called_once_with(False)
+            self.assertFalse(security.settings.lock_on_sleep)
+            self.assertEqual(security.settings.seconds, 0x7FFFFFFF)
+        self.assertEqual(calls[-1], "SecKeychainDelete")
 
     def test_a_leaked_byte_or_extra_connection_fails_the_target_check(self):
         first, second = socket.socketpair()
@@ -154,8 +291,8 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(run.peer_medians(run.MEDIANS.pack(1, 2, 10, 5, 10, 5))["passed"])
         self.assertFalse(run.peer_medians(run.MEDIANS.pack(1, 2, 10, 4.999, 10, 5))["passed"])
 
-    def test_mistyped_key_and_stale_preview_require_fresh_cli_approval(self):
-        for reason in ("invalid_key_format", "verify_peer_key", "preview_expired"):
+    def test_mistyped_name_and_stale_preview_require_fresh_cli_approval(self):
+        for reason in ("check_device_name", "preview_expired"):
             record = Mock(data={"grant_retries": 0})
             terminal = mock_open()
             with (
@@ -173,7 +310,11 @@ class OperatorTests(unittest.TestCase):
             self.assertEqual(grant.call_args_list, [call(None, "grant", "phone", "web")] * 2)
 
     def test_cancel_a_fresh_preview_immediately(self):
-        for failures in (["cancelled"], ["preview_expired", "cancelled"], ["verify_peer_key"] * 3):
+        for failures in (
+            ["cancelled"],
+            ["preview_expired", "cancelled"],
+            ["check_device_name"] * 3,
+        ):
             with (
                 self.subTest(failures=failures),
                 socket.create_server((run.LOCAL, 0)) as target,
@@ -323,6 +464,7 @@ class OperatorTests(unittest.TestCase):
             bind=run.LOCAL,
             host=run.LOCAL,
             route="private-marker",
+            relay=None,
             exe="private-marker",
         )
         return args, run.Report(io.StringIO(), args)
@@ -483,7 +625,7 @@ class OperatorTests(unittest.TestCase):
 
         with (
             patch.object(run.subprocess, "Popen", child),
-            run.forward(args, ("service", "grant"), (run.LOCAL, 13773)) as process,
+            run.forward(args, web=(run.LOCAL, 13773)) as process,
         ):
             yield process
 
