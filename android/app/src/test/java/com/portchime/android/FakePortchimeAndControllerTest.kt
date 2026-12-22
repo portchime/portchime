@@ -1,0 +1,250 @@
+package com.portchime.android
+
+import com.portchime.android.fake.FakePairScenario
+import com.portchime.android.fake.FakePortchime
+import com.portchime.android.storage.FilePeerStore
+import com.portchime.android.storage.KeyWrappingCipher
+import com.portchime.android.storage.KeystoreIdentityStore
+import com.portchime.android.storage.RoutePreferencesStore
+import com.portchime.android.storage.WrappedBytes
+import com.portchime.client.ConnectionState
+import com.portchime.client.Failure
+import com.portchime.client.Forward
+import com.portchime.client.Route
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.security.GeneralSecurityException
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class FakePortchimeAndControllerTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class RecordingServiceLauncher : ForwardServiceLauncher {
+        val started = mutableListOf<Forward>()
+        var stopCount = 0
+
+        override fun startForwardService(forward: Forward) {
+            started.add(forward)
+        }
+
+        override fun stopForwardService() {
+            stopCount += 1
+        }
+    }
+
+    private class TestCipher : KeyWrappingCipher {
+        private var key: SecretKey? = null
+        private val random = SecureRandom()
+
+        override fun keyExists(): Boolean = key != null
+        override fun generateKey() {
+            key = KeyGenerator.getInstance("AES").apply { init(256, random) }.generateKey()
+        }
+
+        override fun deleteKey() {
+            key = null
+        }
+
+        override fun encrypt(plaintext: ByteArray, aad: ByteArray): WrappedBytes {
+            val k = key ?: throw GeneralSecurityException("no key")
+            val iv = ByteArray(12).also { random.nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, k, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            return WrappedBytes(iv, cipher.doFinal(plaintext))
+        }
+
+        override fun decrypt(iv: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray {
+            val k = key ?: throw GeneralSecurityException("no key")
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(ciphertext)
+        }
+    }
+
+    private fun createController(
+        testScope: TestScope,
+        cipher: TestCipher = TestCipher(),
+        launcher: RecordingServiceLauncher = RecordingServiceLauncher(),
+    ): Triple<PortchimeController, FakePortchime, RecordingServiceLauncher> {
+        val dispatcher = StandardTestDispatcher(testScope.testScheduler)
+        val fake = FakePortchime(stepDelayMs = 0L)
+        val controller = PortchimeController(
+            identityStore = KeystoreIdentityStore(File(tempFolder.root, "identity.bin"), cipher),
+            peerStore = FilePeerStore(File(tempFolder.root, "peers.tsv")),
+            routeStore = RoutePreferencesStore(File(tempFolder.root, "routes.properties")),
+            client = fake,
+            serviceLauncher = launcher,
+            ioDispatcher = dispatcher,
+            scope = testScope,
+        )
+        return Triple(controller, fake, launcher)
+    }
+
+    @Test
+    fun pairingCoversMismatchExpiredAndSuccess() = runTest {
+        val (controller, _, _) = createController(this)
+        controller.initialize()
+        advanceUntilIdle()
+        assertEquals(IdentityStatus.Ready, controller.uiState.value.identityStatus)
+
+        // Expired invitation on scan
+        controller.startPairing("${FakePortchime.PREFIX_EXPIRED}tok", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        val expiredError = controller.uiState.value.pairState as PairUiState.Error
+        assertEquals(Failure.Expired, expiredError.failure)
+        assertTrue(controller.uiState.value.peers.isEmpty())
+
+        // Local mismatch (user taps Codes do not match)
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        val comparing = controller.uiState.value.pairState as PairUiState.Comparing
+        assertTrue(comparing.code.matches(Regex("^[0-9A-F]{4} [0-9A-F]{4}$")))
+        controller.confirmPairing(matches = false)
+        advanceUntilIdle()
+        assertEquals(Failure.PairingFailed, (controller.uiState.value.pairState as PairUiState.Error).failure)
+        assertTrue(controller.uiState.value.peers.isEmpty())
+
+        // Remote mismatch (Mac declines during confirm(true))
+        controller.setFakePairScenario(FakePairScenario.RemoteMismatch)
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(matches = true)
+        advanceUntilIdle()
+        assertEquals(Failure.PairingFailed, (controller.uiState.value.pairState as PairUiState.Error).failure)
+        assertTrue(controller.uiState.value.peers.isEmpty())
+
+        // Invitation expires while comparing
+        controller.setFakePairScenario(FakePairScenario.ExpiredOnConfirm)
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(matches = true)
+        advanceUntilIdle()
+        assertEquals(Failure.Expired, (controller.uiState.value.pairState as PairUiState.Error).failure)
+
+        // Successful pairing persists the host
+        controller.setFakePairScenario(FakePairScenario.Normal)
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(matches = true)
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value.pairState is PairUiState.Paired)
+        assertEquals(listOf("laptop"), controller.uiState.value.peers.map { it.label })
+        controller.close()
+    }
+
+    @Test
+    fun forwardLifecycleCoversAllStatesRevocationDeviceRemovalAndOpenFailure() = runTest {
+        val (controller, _, launcher) = createController(this)
+        controller.initialize()
+        advanceUntilIdle()
+
+        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+
+        val relay = Route.Relay("https://relay.example.com")
+        controller.loadServices("laptop", relay)
+        advanceUntilIdle()
+        val loaded = controller.uiState.value.servicesState as ServicesUiState.Loaded
+        assertTrue(loaded.services.any { it.name == "t3-code" })
+
+        // Forward fails to open (port in use) -> foreground service must not start
+        controller.setFakeNextOpenFailure(Failure.PortInUse)
+        controller.openForward("laptop", relay, "t3-code", "13773")
+        advanceUntilIdle()
+        assertNull(controller.uiState.value.activeForward)
+        assertEquals(Failure.PortInUse, controller.uiState.value.openError?.failure)
+        assertTrue(launcher.started.isEmpty())
+
+        // Open over relay succeeds and starts foreground service
+        controller.openForward("laptop", relay, "t3-code", "13773")
+        advanceUntilIdle()
+        assertEquals(Forward("laptop", "t3-code", 13773), controller.uiState.value.activeForward)
+        assertEquals(ConnectionState.Relayed, controller.uiState.value.connectionState)
+        assertEquals(1, launcher.started.size)
+
+        // Transition across Connecting and Direct states
+        controller.simulateConnectionState(ConnectionState.Connecting)
+        advanceUntilIdle()
+        assertEquals(ConnectionState.Connecting, controller.uiState.value.connectionState)
+
+        controller.simulateConnectionState(ConnectionState.Direct)
+        advanceUntilIdle()
+        assertEquals(ConnectionState.Direct, controller.uiState.value.connectionState)
+
+        // Live service revocation stops forward and surfaces Revoked notice
+        controller.simulateConnectionState(ConnectionState.Failed(Failure.Revoked))
+        advanceUntilIdle()
+        assertNull(controller.uiState.value.activeForward)
+        assertEquals(ConnectionState.Failed(Failure.Revoked), controller.uiState.value.connectionState)
+        assertEquals(Failure.Revoked, controller.uiState.value.lastTerminationNotice?.failure)
+
+        // Re-opening the revoked service fails with Revoked, while another service still opens
+        controller.openForward("laptop", relay, "t3-code", "13773")
+        advanceUntilIdle()
+        assertEquals(Failure.Revoked, controller.uiState.value.openError?.failure)
+
+        controller.openForward("laptop", Route.Direct("192.168.1.42:4242"), "web-preview", "18080")
+        advanceUntilIdle()
+        assertEquals(ConnectionState.Direct, controller.uiState.value.connectionState)
+        assertEquals(Forward("laptop", "web-preview", 18080), controller.uiState.value.activeForward)
+
+        // Live device removal surfaces DeviceRemoved and blocks subsequent service list
+        controller.simulateConnectionState(ConnectionState.Failed(Failure.DeviceRemoved))
+        advanceUntilIdle()
+        assertNull(controller.uiState.value.activeForward)
+        assertEquals(Failure.DeviceRemoved, controller.uiState.value.lastTerminationNotice?.failure)
+
+        controller.loadServices("laptop", relay)
+        advanceUntilIdle()
+        assertEquals(Failure.DeviceRemoved, (controller.uiState.value.servicesState as ServicesUiState.Error).failure)
+        controller.close()
+    }
+
+    @Test
+    fun deletedKeystoreKeyStopsStartupUntilExplicitReset() = runTest {
+        val cipher = TestCipher()
+        val (first, _, _) = createController(this, cipher = cipher)
+        first.initialize()
+        advanceUntilIdle()
+        first.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        advanceUntilIdle()
+        first.confirmPairing(true)
+        advanceUntilIdle()
+        assertEquals(1, first.uiState.value.peers.size)
+        first.close()
+
+        // Simulate removed Android Keystore wrapping key on next app launch
+        cipher.deleteKey()
+        val (second, _, _) = createController(this, cipher = cipher)
+        second.initialize()
+        advanceUntilIdle()
+        assertTrue(second.uiState.value.identityStatus is IdentityStatus.KeyUnavailable)
+
+        // Explicit reset clears old peers and creates a fresh working identity
+        second.resetIdentityAndRestart()
+        advanceUntilIdle()
+        assertEquals(IdentityStatus.Ready, second.uiState.value.identityStatus)
+        assertTrue(second.uiState.value.peers.isEmpty())
+        second.close()
+    }
+}
