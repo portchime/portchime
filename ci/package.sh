@@ -43,6 +43,7 @@ $name/src/host/load_tests.rs
 $name/src/host/mod.rs
 $name/src/host/pairing_tests.rs
 $name/src/host/paths.rs
+$name/src/host/reconnect_tests.rs
 $name/src/lib.rs
 $name/src/main.rs
 $name/src/pair_cli.rs

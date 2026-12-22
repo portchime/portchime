@@ -123,6 +123,12 @@ jobs:
           cargo clippy --frozen -p portchime-relay-tests --features relay --all-targets -- -D warnings
           cargo test --frozen -p portchime-relay-tests --features relay
 
+      - name: Revoke one of two relayed services and reconnect the other
+        if: matrix.features == 'desktop'
+        run: |
+          cargo clippy --frozen -p portchime-relay-tests --features relay-sessions --all-targets -- -D warnings
+          cargo test --frozen -p portchime-relay-tests --features relay-sessions
+
       - name: Check the unpublished forward with two loopback processes
         if: matrix.features == 'network'
         run: |
