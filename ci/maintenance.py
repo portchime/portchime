@@ -130,11 +130,14 @@ def routine(pr):
     message = commit["commit"]["message"]
     # Only a version update gets this group. A security PR can have the
     # same SemVer classification and change exactly the same file.
+    # Dependabot cuts the versions and group from a subject over 72 characters
+    # but keeps them in the PR title. See commit_subject in dependabot-core:
+    # common/lib/dependabot/pull_request_creator/message_builder.rb
     if (
         not is_bot(commit["author"])
         or not commit["commit"]["verification"]["verified"]
         or [p["sha"] for p in commit["parents"]] != [pr["base"]["sha"]]
-        or message.partition("\n")[0] != pr["title"]
+        or not pr["title"].startswith(message.partition("\n")[0])
         or "security fix" in message.lower()
         or [(f["filename"], f["status"]) for f in commit["files"]] != [("Cargo.lock", "modified")]
     ):

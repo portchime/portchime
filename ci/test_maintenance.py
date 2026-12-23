@@ -184,6 +184,14 @@ class Maintenance(unittest.TestCase):
         )
         self.assertEqual(self.writes, [expected])
 
+    def test_single_update_merges_when_dependabot_shortens_the_subject(self):
+        self.pr["title"] = (
+            "chore(deps): bump bytes from 1.12.2 to 1.12.3 in the routine-patches group"
+        )
+        self.commit["commit"]["message"] = MESSAGE.replace(TITLE, "chore(deps): bump bytes")
+        m.route(self.pr)
+        self.assertEqual([write[:3] for write in self.writes], [("pr", "merge", "7")])
+
     def test_auto_merge_error_requests_help_and_remains_visible(self):
         def fail_merge(*args):
             if args[0] == "pr":
@@ -213,6 +221,7 @@ class Maintenance(unittest.TestCase):
         for target, change in (
             (self.pr, {"labels": [{"name": "security"}]}),
             (self.pr, {"title": "security(deps): fix issue"}),
+            (self.pr, {"title": "chore(deps): bump another crate"}),
             (self.pr, {"commits": 2}),
             (self.pr, {"changed_files": 2}),
             (self.pr["head"], {"ref": "dependabot/github_actions/checkout"}),
