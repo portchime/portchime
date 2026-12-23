@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   dependencies:
-    name: Dependency policy
+    name: Audit dependencies
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -54,10 +54,22 @@ jobs:
             target: x86_64-unknown-linux-musl
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: macos-latest
+            features: default
+            extra: host
+          - os: macos-latest
+            features: 'host,network'
+            extra: network
+        # Share the two required macOS runners across the four configurations.
+        exclude:
+          - os: macos-latest
+            features: host
+          - os: macos-latest
+            features: network
     runs-on: ${{ matrix.os }}
     env:
       CLI_TARGET: ${{ matrix.target }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,6 +91,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
 
+      - name: Test and package the standalone ${{ matrix.extra }} feature offline
+        if: matrix.extra
+        env:
+          FEATURE: ${{ matrix.extra }}
+        run: |
+          cargo clippy --workspace --all-targets --frozen --features "$FEATURE" -- -D warnings
+          cargo test --workspace --frozen --features "$FEATURE"
+          cargo package --frozen -p portchime --features "$FEATURE"
+
       - name: Check formatting, lints, and tests
         shell: bash
         run: |
@@ -98,13 +119,13 @@ jobs:
           python3 -B ci/pairing.py target/debug/portchime
 
       - name: Exercise the private relay separately to isolate server features
-        if: matrix.features == 'network'
+        if: matrix.features == 'network' || matrix.extra == 'network'
         run: |
           cargo clippy --frozen -p portchime-relay-tests --features relay --all-targets -- -D warnings
           cargo test --frozen -p portchime-relay-tests --features relay
 
       - name: Check the unpublished forward with two loopback processes
-        if: matrix.features == 'network'
+        if: matrix.features == 'network' || matrix.extra == 'network'
         run: |
           cargo clippy --frozen -p portchime-forward-lab --features probe --all-targets -- -D warnings
           cargo build --frozen -p portchime-forward-lab --features probe
@@ -112,7 +133,7 @@ jobs:
           PORTCHIME_LAB="$PWD/target/debug/portchime-forward-lab" python3 -B lab/forward/run.py
 
       - name: Verify both TCP endpoints after unexpected process exit
-        if: matrix.features == 'network'
+        if: matrix.features == 'network' || matrix.extra == 'network'
         timeout-minutes: 3
         run: PORTCHIME_LAB="$PWD/target/debug/portchime-forward-lab" python3 -B lab/forward/crash.py --ci
 
@@ -141,3 +162,20 @@ jobs:
           fi
           cargo build --frozen --release -p portchime
           python3 ci/benchmark.py "${baseline[@]}" target/release/portchime
+
+  summary:
+    # The main ruleset already requires this check. A skipped dependent job
+    # can satisfy a required check, so explicitly test both results.
+    name: Dependency policy
+    if: always() && github.event_name != 'schedule'
+    needs: [dependencies, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the audit and every build configuration to pass
+        env:
+          AUDIT: ${{ needs.dependencies.result }}
+          MATRIX: ${{ needs.check.result }}
+        run: |
+          echo "Dependency audit = $AUDIT, build matrix = $MATRIX"
+          test "$AUDIT" = success && test "$MATRIX" = success

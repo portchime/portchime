@@ -4,7 +4,7 @@ Portchime uses pull requests (PRs) to review changes, test the packaged command-
 
 ## Development Setup
 
-1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The release policy tests also require Python 3.11 or later to read the Cargo manifests. The release tests use Bash, OpenSSL, `jq`, `shasum`, `sha256sum`, `zip`, and `unzip` to exercise signing and publication without Apple or GitHub credentials.
+1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The policy tests require Python 3.11 or later to read the Cargo manifests and Ruby to read Dependabot's YAML configuration and commit metadata. The release tests use Bash, OpenSSL, `jq`, `shasum`, `sha256sum`, `zip`, and `unzip` to exercise signing and publication without Apple or GitHub credentials.
 2. Create a branch from the latest `main` so that the changes can be reviewed independently. Use a fork if you do not have write access to the repository.
 3. From the repository root, run `cargo fetch --locked` to download the dependencies recorded in `Cargo.lock`. Note that Cargo applies a [three-day minimum age](.cargo/config.toml) when selecting new dependency versions.
 4. Run `cargo run --locked -p portchime -- --help` to verify the build and review the available commands without installing the CLI.
@@ -24,6 +24,15 @@ bash ci/package.sh
 ```
 
 The [packaging check](ci/package.sh) compares the contents of the crate with the expected file list. If a file needs to ship with Portchime, include it in the expected list and verify that the [package manifest](crates/portchime/Cargo.toml) includes it. Explain why the file is needed in the PR.
+
+### Dependency Updates
+
+[Dependabot](.github/dependabot.yml) groups weekly Cargo and GitHub Actions version updates so that related changes can be reviewed and tested in one PR. Rust toolchain checks run daily. Note that the three-day cooldown and weekly groups apply to version updates only.
+
+- The [maintenance workflow](.github/workflows/maintenance.yml) enables squash auto-merge for the `routine-patches` group. The [policy](ci/maintenance.py) verifies Dependabot's signed commit and checks every package in `Cargo.lock` because one patch can also change transitive dependencies. Only patch increases and the corresponding checksums for the listed crates qualify.
+- Other updates require maintainer attention. The workflow requests review from `@OkJaybird` for these PRs and for failed Dependabot checks. For a security fix, follow the [release schedule](RELEASING.md#release-schedule) so that the squash title triggers a release.
+- The required **Dependency policy** check combines the dependency audit and the full Linux and macOS build matrix. Two macOS runners each test two configurations to reduce the number of jobs waiting for a runner.
+- When GitHub cannot assign a macOS runner, the workflow retries the failed jobs once on the current revision. Note that a test or policy failure in the same run requires investigation before a retry.
 
 ### Release Licenses
 
