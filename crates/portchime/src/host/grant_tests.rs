@@ -1,6 +1,7 @@
 //! Real pairing, Unix administration, QUIC, and TCP with disposable identity providers.
 
 use super::*;
+use crate::client::tests::free_port;
 use crate::forward::Open;
 use crate::policy::{Policy, STOPPED};
 use crate::protocol::session::{self, ListReply, Status};
@@ -647,7 +648,7 @@ mod profile {
             let there = sessions(&mut remote);
             remote.activate_first(&path).unwrap();
             let web = grant(&remote, "device");
-            let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            let listen = free_port(IP);
             host.start_forward(peer.key.public(), there, web, listen).await.unwrap();
             let mut app = TcpStream::connect(listen).await.unwrap();
             let mut server = service.accept().await.unwrap().0;
@@ -736,7 +737,7 @@ mod profile {
             write_config(&path, target.local_addr().unwrap());
             second.activate_first(&path).unwrap();
             let web = grant(&second, "home");
-            let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            let listen = free_port(IP);
             let peer = b.key.public();
             let resume = hold_runtime(&first);
             tokio::select! {
@@ -794,7 +795,7 @@ mod profile {
             write_config(&remote, target.local_addr().unwrap());
             second.activate_first(&remote).unwrap();
             let remote_web = grant(&second, "home");
-            let listen = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            let listen = free_port(IP);
             first
                 .start_forward(b.key.public(), there, remote_web, listen)
                 .await
@@ -829,7 +830,7 @@ mod profile {
             let mut active = Active::open(&incoming, web, &local).await;
             active.exchange(b"before", b"ok").await;
 
-            let other = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+            let other = free_port(IP);
             first
                 .start_forward(b.key.public(), there, remote_web, other)
                 .await

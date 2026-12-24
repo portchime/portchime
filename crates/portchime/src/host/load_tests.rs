@@ -15,6 +15,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{sleep, timeout};
 
 use super::*;
+use crate::client::tests::free_port;
 use crate::forward::{Open, test_hooks};
 use crate::protocol::session::{self, ListReply, Status};
 use crate::transport::{Endpoint, Route};
@@ -1004,14 +1005,9 @@ async fn client_forward_run_drains_healthy_sibling_frees_fixed_port_and_keeps_se
         let web = entries.iter().find(|(_, n)| n == "web").unwrap().0;
         let code = entries.iter().find(|(_, n)| n == "code").unwrap().0;
 
-        let web_probe = TcpListener::bind(LOCAL).await.unwrap();
-        let web_port = web_probe.local_addr().unwrap();
-        drop(web_probe);
-        let code_probe = TcpListener::bind(LOCAL).await.unwrap();
-        let code_port = code_probe.local_addr().unwrap();
-        drop(code_probe);
-
+        let web_port = free_port(LOCAL.ip());
         let web_listener = fixed_listener(web_port).unwrap();
+        let code_port = free_port(LOCAL.ip());
         let code_listener = fixed_listener(code_port).unwrap();
 
         let web_fwd = Forward::prepare(conn_web.clone(), host_id, web)
@@ -1261,9 +1257,7 @@ async fn retiring_preserves_final_transfer_behind_paused_tcp_reader_in_both_dire
             let conn = endpoint.connect(TransportAddr::Ip(route)).await.unwrap();
             let closes_before = test_hooks::client_budget_closes(conn.stable_id());
             let web = list_all(&conn).await[0].0;
-            let probe = TcpListener::bind(LOCAL).await.unwrap();
-            let port = probe.local_addr().unwrap();
-            drop(probe);
+            let port = free_port(LOCAL.ip());
             let listener = fixed_listener(port).unwrap();
             let fwd = Forward::prepare(conn.clone(), host_id, web).await.unwrap();
             let reports = Arc::new(AtomicUsize::new(0));
@@ -1385,9 +1379,7 @@ async fn retiring_preserves_final_transfer_behind_paused_tcp_reader_in_both_dire
             let conn = endpoint.connect(TransportAddr::Ip(route)).await.unwrap();
             set_connection_limits_for_test(&conn, stops(2, 1));
             let web = list_all(&conn).await[0].0;
-            let probe = TcpListener::bind(LOCAL).await.unwrap();
-            let port = probe.local_addr().unwrap();
-            drop(probe);
+            let port = free_port(LOCAL.ip());
             let listener = fixed_listener(port).unwrap();
             let fwd = Forward::prepare(conn.clone(), host_id, web).await.unwrap();
             let reports = Arc::new(AtomicUsize::new(0));
@@ -1577,9 +1569,7 @@ async fn retired_session_reports_session_limit_at_full_peer_capacity_while_prese
             service: [0xEE; 16],
             grant: [0xEE; 16],
         };
-        let probe = TcpListener::bind(LOCAL).await.unwrap();
-        let port = probe.local_addr().unwrap();
-        drop(probe);
+        let port = free_port(LOCAL.ip());
         let listener = fixed_listener(port).unwrap();
         let fwd = Forward::prepare(conn1.clone(), host_id, web).await.unwrap();
         let reports = Arc::new(AtomicUsize::new(0));
@@ -1808,9 +1798,7 @@ impl TwoWay {
 
 impl ClientRun {
     async fn start(connection: &Connection, selector: Open) -> Self {
-        let probe = TcpListener::bind(LOCAL).await.unwrap();
-        let port = probe.local_addr().unwrap();
-        drop(probe);
+        let port = free_port(LOCAL.ip());
         let listener = crate::client::fixed_listener(port).unwrap();
         let host = connection.remote_id();
         let run = crate::client::Forward::prepare(connection.clone(), host, selector)

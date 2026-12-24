@@ -32,10 +32,17 @@ def address(sock):
     return f"{ip}:{port}"
 
 
-def available(kind=socket.SOCK_STREAM):
+def free_port(kind=socket.SOCK_STREAM):
+    # On macOS, `open` also claims the wildcard. That fails if another user's
+    # process has a connection from the same port on any address, so checking
+    # only loopback would miss it. Bind without listening to expose nothing.
     with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind(LOCAL)
-        return address(sock)
+        sock.bind(("", 0))
+        return sock.getsockname()[1]
+
+
+def available(kind=socket.SOCK_STREAM):
+    return f"{LOCAL[0]}:{free_port(kind)}"
 
 
 def redacted(output):

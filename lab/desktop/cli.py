@@ -111,9 +111,11 @@ def address(pair):
 
 
 def available(kind=socket.SOCK_STREAM):
+    # On macOS, `open` also claims the wildcard, so it can refuse a port that is
+    # free only on loopback. Bind without listening to expose nothing.
     with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind(LOCAL)
-        return sock.getsockname()
+        sock.bind(("", 0))
+        return LOCAL[0], sock.getsockname()[1]
 
 
 @contextmanager

@@ -5,7 +5,7 @@ use crate::client::{
     self, DENIED, Dialer, Event, Forward, REMOVED,
     tests::{GONE, SLEPT},
 };
-use crate::forward::{Error, Listener};
+use crate::forward::Error;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -97,9 +97,9 @@ impl Kept {
         let first = session.connection.clone();
         let (mut forwards, mut ports) = (Vec::new(), Vec::new());
         for selector in services {
-            let listener = Listener::bind(LOCAL).unwrap();
-            ports.push(listener.local_addr().unwrap());
-            forwards.push((*selector, listener));
+            let port = free_port(IP);
+            ports.push(port);
+            forwards.push((*selector, client::fixed_listener(port).unwrap()));
         }
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
@@ -642,7 +642,7 @@ async fn suspended_client() {
 async fn measure_recovery_after_a_suspended_process() {
     let (d, code, _) = granted().await;
     let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
-    let port = Target::bind(LOCAL).await.unwrap().local_addr().unwrap();
+    let port = free_port(IP);
     let peer = [
         hex(&d.lab.client.key.to_bytes()),
         hex(d.lab.host.key.public().as_bytes()),

@@ -27,17 +27,11 @@ HERE = Path(__file__).resolve().parent
 from run import PAUSES
 
 sys.path.insert(0, str(HERE.parents[1] / "ci"))
-from desktop import PROMPT
+from desktop import PROMPT, free_port
 from pairing import CODE, TOKEN, Screen, require
 
 LOCAL = "127.0.0.1"
 COMPARISON = re.compile(rb"Comparison code  (" + CODE.pattern + rb")")
-
-
-def available(kind):
-    with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind((LOCAL, 0))
-        return str(sock.getsockname()[1])
 
 
 class Console(Screen):
@@ -154,11 +148,11 @@ def failure_stages(root):
 
 
 def exercise(args, root):
-    options = ["--rehearsal", "--bind", LOCAL, "--port", available(socket.SOCK_DGRAM)]
+    options = ["--rehearsal", "--bind", LOCAL, "--port", str(free_port(socket.SOCK_DGRAM))]
     if args.exe:
         options.extend(["--exe", str(args.exe.resolve())])
     if args.benchmark:
-        options.extend(["--benchmark", "--control-port", available(socket.SOCK_STREAM)])
+        options.extend(["--benchmark", "--control-port", str(free_port())])
     if args.relay:
         options.extend(["--relay", args.relay])
     stage = "report setup"

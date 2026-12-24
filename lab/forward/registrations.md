@@ -136,6 +136,8 @@ Ubuntu 24.04.5 ARM64 (Linux 6.8.0-147) ran offline in a QEMU guest on the same M
 - The test passed 40 of 40 runs alone, 59 of 59 beside the test that makes 984 real charges, and as one of the instrumented cases in the failed run.
 - A desktop suite run on this tree combined with other accepted changes passed on its first attempt (193 passed, 5 ignored). That build was not optimized and used four test threads.
 
+The cause was found on 24 December 2026, after another test failed with the same message. On macOS, a forward also reserves its port on the wildcard address. The reservation fails if a process of another user (e.g. a system service) has a connection from the same port on any address, even though the port is free on loopback. In full passes over the 16,384 automatic ports on one Mac, the old way of choosing a port was refused 6 to 10 times, always on the same ports within a pass. The tests now choose a port that a forward can claim, and three more passes had no refusals. Note that the original log cannot confirm this explanation for the earlier failure, although the message and the step are the same.
+
 The evidence is identified by the SHA-256 of each manifest or log:
 
 | Evidence | SHA-256 |

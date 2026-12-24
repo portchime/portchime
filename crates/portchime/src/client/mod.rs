@@ -919,13 +919,28 @@ pub(crate) mod tests {
     use iroh::SecretKey;
     use socket2::SockRef;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     thread_local! {
         /// Hides one local address, as after a move to another network.
         pub(crate) static GONE: std::cell::Cell<Option<IpAddr>> = const { std::cell::Cell::new(None) };
         /// Makes the wall clock run ahead of every timeout, as after a sleep.
         pub(crate) static SLEPT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
+    /// Picks a port that `fixed_listener` can claim. On macOS that includes the
+    /// wildcard, which fails if another user's process has a connection from
+    /// the same port on any address. A port that is free on loopback can
+    /// therefore still be refused.
+    pub(crate) fn free_port(loopback: IpAddr) -> SocketAddr {
+        let unused = || {
+            let probe = std::net::TcpListener::bind((loopback, 0)).unwrap();
+            probe.local_addr().unwrap()
+        };
+        std::iter::repeat_with(unused)
+            .take(20)
+            .find(|address| fixed_listener(*address).is_ok())
+            .expect("no claimable port")
     }
 
     #[tokio::test]
@@ -954,18 +969,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fixed_listener_respects_wildcard_reservations_without_connecting() {
         // Bind only. No service is exposed on any external interface.
-        for (any, ip) in [("0.0.0.0:0", "127.0.0.1"), ("[::]:0", "::1")] {
-            let any: SocketAddr = any.parse().unwrap();
-            let reserved = if any.is_ipv4() {
-                tokio::net::TcpSocket::new_v4()
+        for (any, ip) in [("0.0.0.0", "127.0.0.1"), ("::", "::1")] {
+            let address = free_port(ip.parse().unwrap());
+            let reserved = if address.is_ipv4() {
+                TcpSocket::new_v4()
             } else {
-                tokio::net::TcpSocket::new_v6()
+                TcpSocket::new_v6()
             }
             .unwrap();
             reserved.set_reuseaddr(true).unwrap();
+            let any = SocketAddr::new(any.parse().unwrap(), address.port());
             reserved.bind(any).unwrap();
-            let address =
-                SocketAddr::new(ip.parse().unwrap(), reserved.local_addr().unwrap().port());
             assert_eq!(fixed_listener(address).unwrap_err(), UNAVAILABLE);
             drop(reserved);
             assert!(fixed_listener(address).is_ok());
@@ -977,8 +991,8 @@ pub(crate) mod tests {
             assert!(fixed_listener(invalid.parse().unwrap()).is_err());
         }
         for ip in ["127.0.0.1", "::1"] {
-            let reserved = TcpListener::bind((ip, 0)).await.unwrap();
-            let address = reserved.local_addr().unwrap();
+            let address = free_port(ip.parse().unwrap());
+            let reserved = TcpListener::bind(address).await.unwrap();
             assert_eq!(fixed_listener(address).unwrap_err(), UNAVAILABLE);
             drop(reserved);
             let listener = fixed_listener(address).unwrap();
