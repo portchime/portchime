@@ -34,7 +34,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install --no-self-update
 
-      - name: Check advisories, licenses, and sources across all targets
+      - name: Check advisories, licenses, and sources for the supported targets
         run: cargo deny --locked --all-features --config ci/deny.toml check advisories licenses sources
 
       - name: Verify the offline and network dependency graphs
