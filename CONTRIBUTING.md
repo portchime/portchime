@@ -4,7 +4,7 @@ Portchime uses pull requests (PRs) to review changes, test the packaged command-
 
 ## Development Setup
 
-1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The policy tests require Python 3.11 or later to read the Cargo manifests and Ruby to read Dependabot's YAML configuration and commit metadata. The release tests use Bash, OpenSSL, `jq`, `shasum`, `sha256sum`, `zip`, and `unzip` to exercise signing and publication without Apple or GitHub credentials.
+1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The policy tests require Python 3.11 or later to read the Cargo manifests. The release tests use Bash, OpenSSL, `jq`, `shasum`, `sha256sum`, `zip`, and `unzip` to exercise signing and publication without Apple or GitHub credentials.
 2. Create a branch from the latest `main` so that the changes can be reviewed independently. Use a fork if you do not have write access to the repository.
 3. From the repository root, run `cargo fetch --locked` to download the dependencies recorded in `Cargo.lock`. Note that Cargo applies a [three-day minimum age](.cargo/config.toml) when selecting new dependency versions.
 4. Run `cargo run --locked -p portchime -- --help` to verify the build and review the available commands without installing the CLI.
@@ -27,14 +27,12 @@ The [packaging check](ci/package.sh) compares the contents of the crate with the
 
 ### Dependency Updates
 
-[Dependabot](.github/dependabot.yml) groups weekly Cargo and GitHub Actions version updates so that related changes can be reviewed and tested in one PR. Rust toolchain checks run daily. Note that the three-day cooldown and weekly groups apply to version updates only.
+[Dependabot](.github/dependabot.yml) checks Cargo and GitHub Actions weekly and the Rust toolchain daily. Patch and minor Cargo updates arrive in two PRs so that each group can be tested once: one for cryptography, TLS, and key storage, and one for everything else. An update with breaking changes gets its own PR. Note that the three-day cooldown and the groups apply to version updates only, so a security fix arrives separately.
 
-- The [maintenance workflow](.github/workflows/maintenance.yml) enables squash auto-merge for the `routine-patches` group. The [policy](ci/maintenance.py) verifies Dependabot's signed commit and checks every package in `Cargo.lock` because one patch can also change transitive dependencies. Only patch increases and the corresponding checksums for the listed crates qualify.
-- The maintenance workflow checks a Dependabot PR each time the [Pull request workflow](.github/workflows/pull-request.yml) passes, including after a title or label change. We use the `workflow_run` event rather than `pull_request_target` because GitHub blocks the latter in public repositories by default.
-- To hold an update for review, add the `automerge-disabled` label. Note that disabling auto-merge without the label is temporary because the workflow can enable auto-merge again after the next change to the PR.
-- Other updates require maintainer attention. The workflow requests review from `@OkJaybird` for these PRs and for failed Dependabot checks. For a security fix, follow the [release schedule](RELEASING.md#release-schedule) so that the squash title triggers a release.
-- The required **Dependency policy** check combines the dependency audit and the full Linux and macOS build matrix. Two macOS runners each test two configurations to reduce the number of jobs waiting for a runner.
-- When GitHub cannot assign a macOS runner, the workflow retries the failed jobs once on the current revision. Note that a test or policy failure in the same run requires investigation before a retry.
+- After reviewing an update, select **Enable auto-merge** so that the PR merges once the required checks pass. If another PR merges first, select **Update branch** because the ruleset requires each PR to be tested with the latest `main`.
+- For a security fix, follow the [release schedule](RELEASING.md#release-schedule) so that the squash title triggers a release.
+- The required **CI** check combines the dependency audit and the full Linux and macOS build matrix.
+- GitHub cancels a job when no macOS runner is available. The [retry workflow](.github/workflows/retry-runners.yml) checks for these jobs every 30 minutes and tries again for about a day. Note that a test or policy failure in the same run requires investigation, so the workflow leaves that run alone.
 
 ### Release Licenses
 

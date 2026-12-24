@@ -4,43 +4,19 @@ updates:
     directory: /
     commit-message:
       prefix: "chore(deps)"
+    assignees: [OkJaybird]
     schedule:
       interval: weekly
     cooldown:
       default-days: 3
     allow:
       - dependency-type: all
+    ignore:
+      # Portchime supports Linux and macOS, so Cargo never builds these crates.
+      - dependency-name: "windows*"
     groups:
-      # Only this version update group can merge automatically. The workflow
-      # checks every changed lockfile entry against these exact crate names.
-      routine-patches:
-        applies-to: version-updates
-        update-types: [patch]
-        patterns:
-          - arrayvec
-          - bitflags
-          - bytes
-          - chrono
-          - equivalent
-          - indexmap
-          - itoa
-          - log
-          - memchr
-          - mio
-          - once_cell
-          - pin-project-lite
-          - ryu
-          - slab
-          - socket2
-          - tinyvec
-          - tracing
-          - tracing-attributes
-          - tracing-core
-          - tracing-log
-          - tracing-subscriber
-          - unicode-segmentation
-      # A provider or key store update can require a license or transport
-      # policy change. Keep that review separate from other Cargo updates.
+      # Cryptography, TLS, and key storage updates deserve a closer review, and
+      # a separate PR can be reverted without losing the routine updates.
       providers:
         applies-to: version-updates
         update-types: [patch, minor]
@@ -63,19 +39,16 @@ updates:
           - "tokio-rustls*"
           - "webpki*"
           - "zeroize*"
-      other-patches:
+      routine:
         applies-to: version-updates
-        update-types: [patch]
-        patterns: ["*"]
-      minor-updates:
-        applies-to: version-updates
-        update-types: [minor]
+        update-types: [patch, minor]
         patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: /
     commit-message:
       prefix: "chore(deps)"
+    assignees: [OkJaybird]
     schedule:
       interval: weekly
     cooldown:
@@ -89,6 +62,7 @@ updates:
     directory: /
     commit-message:
       prefix: "chore(deps)"
+    assignees: [OkJaybird]
     schedule:
       interval: daily
     cooldown:

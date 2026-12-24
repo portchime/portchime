@@ -4,7 +4,7 @@ Portchime uses [release-plz](https://release-plz.dev/) to prepare one release pu
 
 ## Release Schedule
 
-The [Release workflow](.github/workflows/release.yml) checks for changes every Tuesday at 9:17 AM Central time. A merge to `main` refreshes an open release PR so that the release notes and required checks stay current. Note that an [automatic dependency merge](CONTRIBUTING.md#dependency-updates) does not refresh the release PR until the next scheduled or manual run, because GitHub does not start `push` workflows for merges made with `GITHUB_TOKEN`. Ordinary merges do not publish a release.
+The [Release workflow](.github/workflows/release.yml) checks for changes every Tuesday at 9:17 AM Central time. A merge to `main` refreshes an open release PR so that the release notes and required checks stay current. Ordinary merges do not publish a release.
 
 Use a [Conventional Commit title](CONTRIBUTING.md#pull-request-titles) for each PR. Keep the title as the squash commit subject when merging because the workflow checks the subjects on `main` to determine release eligibility.
 
@@ -32,7 +32,7 @@ Dependabot uses `chore(deps)` for routine updates. For a security fix, change th
 4. Create the [GitHub environments](https://github.com/portchime/portchime/settings/environments) `release-pr`, `macos-signing`, and `crates-io`. For each environment, choose **Selected branches and tags** and add only the **Branch** rule `main`. This limits access to the protected branch. Leave required reviewers unset so that merging the release PR is the only approval.
 5. Generate a private key in the app settings. Store the entire PEM file (including both delimiter lines) as the `RELEASE_APP_PRIVATE_KEY` environment secret in **`release-pr` only**. Keep the key out of the repository. The `crates-io` environment needs no secrets.
 6. Create an active [tag ruleset](https://github.com/portchime/portchime/settings/rules) targeting `v*`. Enable **Restrict updates** and **Restrict deletions** to preserve published versions. Leave **Restrict creations** off so that the workflow can create tags.
-7. Once the **Release policy** check has passed on a PR, add it to the required GitHub Actions checks in `default-branch-protection`. Keep the three existing checks, squash merging, and the PR title as the default squash commit title.
+7. Once the **CI** and **Release policy** checks have passed on a PR, add both to the required GitHub Actions checks in `default-branch-protection`. Require branches to be up to date before merging because CI does not run again on `main`. Keep squash merging and the PR title as the default squash commit title.
 
 ### macOS Signing & Notarization
 

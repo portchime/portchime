@@ -1,9 +1,9 @@
 name: CI
 
+# The main ruleset requires an up-to-date PR, so a merge matches the code that
+# was already tested here. Running again on main would repeat the same checks.
 on:
   pull_request:
-  push:
-    branches: [main]
   schedule:
     - cron: "27 8 * * *"
 
@@ -60,7 +60,7 @@ jobs:
           - os: macos-latest
             features: 'host,network'
             extra: network
-        # Share the two required macOS runners across the four configurations.
+        # Share two macOS runners across the four configurations.
         exclude:
           - os: macos-latest
             features: host
@@ -164,9 +164,10 @@ jobs:
           python3 ci/benchmark.py "${baseline[@]}" target/release/portchime
 
   summary:
-    # The main ruleset already requires this check. A skipped dependent job
-    # can satisfy a required check, so explicitly test both results.
-    name: Dependency policy
+    # The main ruleset requires this check rather than the individual jobs, so
+    # the matrix can change without a change to the repository settings. A
+    # skipped job can satisfy a required check, so explicitly test both results.
+    name: CI
     if: always() && github.event_name != 'schedule'
     needs: [dependencies, check]
     runs-on: ubuntu-latest
