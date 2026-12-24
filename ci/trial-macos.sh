@@ -43,7 +43,7 @@ fi
 # Check the test harness before asking the owner to authorize either signature.
 python3 -B -c 'from lab.desktop.cli import profiles; from ci.pairing import host'
 export PORTCHIME_KEYCHAIN=/dev/null DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null
-rustup run 1.100.1 bash ci/package.sh aarch64-apple-darwin --trial
+bash ci/package.sh aarch64-apple-darwin --trial
 asset=portchime-macos-arm64
 creator=portchime-profile-creator
 for binary in "$creator" "$asset"; do

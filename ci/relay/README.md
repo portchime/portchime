@@ -7,7 +7,7 @@ The relay fixture runs a private HTTPS relay on loopback so that the desktop ses
 Run the fixture separately because the server enables additional iroh features. The `relay-tests` feature lets the fixture supply an ephemeral trust root for a numeric loopback address. The CLI and the standard `Route::Anywhere` constructors always use the default roots.
 
 ```sh
-rustup run 1.100.1 cargo test --release --frozen -p portchime-relay-tests --features relay -- --nocapture
+cargo test --release --frozen -p portchime-relay-tests --features relay -- --nocapture
 ```
 
 - The host accepts a direct session while the relay is down. Note that if the initial probes fail, iroh waits 20 to 26 seconds between network reports. The host can therefore take about 26 seconds to find the relay after it returns.
