@@ -31,7 +31,7 @@ The [packaging check](ci/package.sh) compares the contents of the crate with the
 
 - After reviewing an update, select **Enable auto-merge** so that the PR merges once the required checks pass. If another PR merges first, select **Update branch** because the ruleset requires each PR to be tested with the latest `main`.
 - For a security fix, follow the [release schedule](RELEASING.md#release-schedule) so that the squash title triggers a release.
-- The required **CI** check combines the dependency audit and the full Linux and macOS build matrix.
+- The required **CI** check combines the dependency audit, the full Linux and macOS build matrix, and the [Android app](android/README.md).
 - GitHub cancels a job when no macOS runner is available. The [retry workflow](.github/workflows/retry-runners.yml) checks for these jobs every 30 minutes and tries again for about a day. Note that a test or policy failure in the same run requires investigation, so the workflow leaves that run alone.
 
 ### Release Licenses
