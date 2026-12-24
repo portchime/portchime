@@ -14,7 +14,6 @@ EXTRA = {
         "MIT OR Apache-2.0",
         ["LICENSE", ".licenses/ChenYuheng-MIT", ".licenses/Ethiraric-MIT"],
     ),
-    "arraydeque": ("MIT/Apache-2.0", ["LICENSE"]),
 }
 
 
