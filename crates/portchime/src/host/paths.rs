@@ -61,6 +61,11 @@ pub(super) fn directory(path: &Path, create: bool) -> Result<PathBuf> {
 }
 
 pub(super) fn lock(directory: &Path) -> Result<File> {
+    // Only the migration child excludes attempts. Concurrent hosts still
+    // contend for the same non-blocking file lock, including in tests.
+    #[cfg(test)]
+    let _shared = crate::state::MIGRATION_CHILD.read().unwrap();
+
     // Lock the directory itself. Replacing the database or cleaning up a stale
     // socket must never create a second independent lock.
     let file = OpenOptions::new()

@@ -4,7 +4,7 @@ Portchime uses [release-plz](https://release-plz.dev/) to prepare one release pu
 
 ## Release Schedule
 
-The [Release workflow](.github/workflows/release.yml) checks for changes every Tuesday at 9:17 AM Central time. A merge to `main` refreshes an open release PR so that the release notes and required checks stay current. Ordinary merges do not publish a release.
+The [Release workflow](.github/workflows/release.yml) checks for changes every Tuesday at 9:17 AM Central time. A merge to `main` refreshes an open release PR so that the release notes and required checks stay current. Note that an [automatic dependency merge](CONTRIBUTING.md#dependency-updates) does not refresh the release PR until the next scheduled or manual run, because GitHub does not start `push` workflows for merges made with `GITHUB_TOKEN`. Ordinary merges do not publish a release.
 
 Use a [Conventional Commit title](CONTRIBUTING.md#pull-request-titles) for each PR. Keep the title as the squash commit subject when merging because the workflow checks the subjects on `main` to determine release eligibility.
 

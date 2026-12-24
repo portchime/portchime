@@ -5,11 +5,72 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     schedule:
-      interval: daily
+      interval: weekly
     cooldown:
       default-days: 3
     allow:
       - dependency-type: all
+    groups:
+      # Only this version update group can merge automatically. The workflow
+      # checks every changed lockfile entry against these exact crate names.
+      routine-patches:
+        applies-to: version-updates
+        update-types: [patch]
+        patterns:
+          - arrayvec
+          - bitflags
+          - bytes
+          - chrono
+          - equivalent
+          - indexmap
+          - itoa
+          - log
+          - memchr
+          - mio
+          - once_cell
+          - pin-project-lite
+          - ryu
+          - slab
+          - socket2
+          - tinyvec
+          - tracing
+          - tracing-attributes
+          - tracing-core
+          - tracing-log
+          - tracing-subscriber
+          - unicode-segmentation
+      # A provider or key store update can require a license or transport
+      # policy change. Keep that review separate from other Cargo updates.
+      providers:
+        applies-to: version-updates
+        update-types: [patch, minor]
+        patterns:
+          - "aws-lc-*"
+          - "curve25519-*"
+          - "dbus*"
+          - "ed25519*"
+          - "iroh*"
+          - keccak
+          - ml-kem
+          - module-lattice
+          - "noq*"
+          - "openssl*"
+          - ring
+          - "rustls*"
+          - "security-framework*"
+          - "sha*"
+          - subtle
+          - "tokio-rustls*"
+          - "webpki*"
+          - "zeroize*"
+      other-patches:
+        applies-to: version-updates
+        update-types: [patch]
+        patterns: ["*"]
+      minor-updates:
+        applies-to: version-updates
+        update-types: [minor]
+        patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: /
@@ -19,6 +80,10 @@ updates:
       interval: weekly
     cooldown:
       default-days: 3
+    groups:
+      actions:
+        applies-to: version-updates
+        patterns: ["*"]
 
   - package-ecosystem: rust-toolchain
     directory: /
