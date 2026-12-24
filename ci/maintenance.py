@@ -14,6 +14,8 @@ REVIEWER = "OkJaybird"
 BOT = "dependabot[bot]"
 GROUP = "routine-patches"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+CI = ".github/workflows/ci.yml"
+PULL_REQUEST = ".github/workflows/pull-request.yml"
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
 
 
@@ -173,13 +175,14 @@ def request_review(pr):
     api(f"pulls/{number}/requested_reviewers", "-f", f"reviewers[]={REVIEWER}")
 
 
-def route(event):
-    pr = api(f"pulls/{event['number']}")
+def route(checked):
+    # A listed PR omits the commit and file counts.
+    pr = api(f"pulls/{checked['number']}")
     if (
         pr["state"] != "open"
         or pr["draft"]
         or not dependabot(pr)
-        or pr["head"]["sha"] != event["head"]["sha"]
+        or pr["head"]["sha"] != checked["head"]["sha"]
         or pr["base"]["sha"] != os.environ["GITHUB_SHA"]
     ):
         return
@@ -255,10 +258,7 @@ def current_pr(run):
 
 
 def recover(run):
-    if run["conclusion"] != "failure" or run["path"] not in {
-        ".github/workflows/ci.yml",
-        ".github/workflows/pull-request.yml",
-    }:
+    if run["conclusion"] != "failure" or run["path"] not in {CI, PULL_REQUEST}:
         return
     pr = None
     if run["event"] == "pull_request":
@@ -275,22 +275,26 @@ def recover(run):
     latest = api(f"actions/runs/{run_id}")
     if latest["run_attempt"] != run["run_attempt"] or latest["conclusion"] != "failure":
         return
-    if (
-        run["path"] == ".github/workflows/ci.yml"
-        and run["run_attempt"] == 1
-        and unassigned_only(run_id)
-    ):
+    if run["path"] == CI and run["run_attempt"] == 1 and unassigned_only(run_id):
         print(f"Retrying unassigned macOS jobs for run {run_id}.")
         api(f"actions/runs/{run_id}/rerun-failed-jobs", "--method", "POST")
     elif pr and dependabot(pr) and not pr["draft"]:
         request_review(pr)
 
 
+def handle(run):
+    if run["conclusion"] != "success":
+        recover(run)
+    # This workflow also runs when a title or label changes. The result only
+    # signals that the PR needs a decision. route() verifies the PR itself.
+    elif run["path"] == PULL_REQUEST and run["event"] == "pull_request":
+        pr = current_pr(run)
+        if pr:
+            route(pr)
+
+
 if __name__ == "__main__":
     if os.environ["GITHUB_REPOSITORY"] != REPO:
         raise SystemExit("PR maintenance is limited to Portchime.")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    if os.environ["GITHUB_EVENT_NAME"] == "pull_request_target":
-        route(event["pull_request"])
-    elif os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
-        recover(event["workflow_run"])
+    handle(event["workflow_run"])

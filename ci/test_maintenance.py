@@ -83,6 +83,18 @@ class LockfilePolicy(unittest.TestCase):
         )
 
 
+class Triggers(unittest.TestCase):
+    def test_pull_request_checks_and_labels_start_dependency_routing(self):
+        pull_request, maintenance = [
+            m.load_yaml(m.Path(path).read_text())
+            for path in (m.PULL_REQUEST, ".github/workflows/maintenance.yml")
+        ]
+        # Ruby reads the unquoted YAML key "on" as a boolean.
+        self.assertEqual(list(maintenance["true"]), ["workflow_run"])
+        self.assertIn(pull_request["name"], maintenance["true"]["workflow_run"]["workflows"])
+        self.assertIn("labeled", pull_request["true"]["pull_request"]["types"])
+
+
 class Maintenance(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("builtins.print"))
@@ -253,6 +265,36 @@ class Maintenance(unittest.TestCase):
         self.pr["auto_merge"]["enabled_by"]["login"] = "github-actions[bot]"
         m.route(self.pr)
         self.assertEqual(self.writes[0][-1], "--disable-auto")
+
+    def test_passing_pull_request_checks_route_the_update(self):
+        passed = dict(self.run, path=m.PULL_REQUEST, conclusion="success")
+        m.handle(passed)
+        self.assertEqual([write[:3] for write in self.writes], [("pr", "merge", "7")])
+
+        # The workflow runs again after a label is added to the same commit.
+        self.writes.clear()
+        self.pr["auto_merge"] = {"enabled_by": {"login": "github-actions[bot]"}}
+        self.pr["labels"] = [{"name": "security"}]
+        m.handle(passed)
+        self.assertEqual(self.writes.pop(0)[-1], "--disable-auto")
+        self.assert_review()
+
+    def test_other_successful_or_stale_runs_do_not_route(self):
+        passed = dict(self.run, path=m.PULL_REQUEST, conclusion="success")
+        for change in (
+            {"path": m.CI},
+            {"event": "push"},
+            {"head_sha": "previous"},
+            {"head_repository": None},
+            {"conclusion": "cancelled"},
+        ):
+            m.handle(dict(passed, **change))
+        self.assertEqual(self.writes, [])
+
+    def test_failed_pull_request_checks_need_review(self):
+        self.run["path"] = m.PULL_REQUEST
+        m.handle(self.run)
+        self.assert_review()
 
     def test_retry_only_failed_jobs_once_then_request_review(self):
         m.recover(self.run)
