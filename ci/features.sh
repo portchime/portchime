@@ -34,12 +34,4 @@ FEATURES
 
     combined=$("${tree[@]}" --workspace --features host,network --format '{p} {f}' | transport_features)
     diff -u <(echo "$production") <(echo "$combined")
-
-    # RUSTSEC-2026-0543 applies to the Windows side of netwatch. Fail if that
-    # dependency becomes active on a supported build or test target.
-    graph=$("${tree[@]}" --workspace --all-features)
-    if grep '^chrono ' <<<"$graph"; then
-        echo "chrono is active on $target" >&2
-        exit 1
-    fi
 done

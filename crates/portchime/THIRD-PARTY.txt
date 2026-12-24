@@ -4,26 +4,26 @@ Portchime and the Rust standard library are distributed under Apache-2.0.
 The following list covers the Rust dependencies of both release executables.
 Additional notices and the Apache license follow.
 
-annotate-snippets v0.12.18 - MIT OR Apache-2.0
-anstyle v1.0.15 - MIT OR Apache-2.0
-arraydeque v0.5.1 - MIT/Apache-2.0
-cfg-if v1.0.5 - MIT OR Apache-2.0
-clap v4.6.10 - MIT OR Apache-2.0
-clap_builder v4.6.10 - MIT OR Apache-2.0
-clap_lex v1.1.2 - MIT OR Apache-2.0
-core_detect v1.0.0 - MIT/Apache-2.0
-encoding_rs v0.8.44 - (Apache-2.0 OR MIT) AND BSD-3-Clause
-encoding_rs_io v0.1.8 - MIT OR Apache-2.0
-granit-parser v3.0.1 - MIT OR Apache-2.0
-num-traits v0.2.19 - MIT OR Apache-2.0
-scopeguard v1.2.0 - MIT OR Apache-2.0
-serde-saphyr v3.0.0 - MIT OR Apache-2.0
-serde_core v1.0.230 - MIT OR Apache-2.0
-simdutf8 v0.1.5 - MIT OR Apache-2.0
-smallvec v1.16.6 - MIT OR Apache-2.0
-unicode-width v0.2.3 - MIT OR Apache-2.0
+annotate-snippets - MIT OR Apache-2.0
+anstyle - MIT OR Apache-2.0
+arraydeque - MIT/Apache-2.0
+cfg-if - MIT OR Apache-2.0
+clap - MIT OR Apache-2.0
+clap_builder - MIT OR Apache-2.0
+clap_lex - MIT OR Apache-2.0
+core_detect - MIT/Apache-2.0
+encoding_rs - (Apache-2.0 OR MIT) AND BSD-3-Clause
+encoding_rs_io - MIT OR Apache-2.0
+granit-parser - MIT OR Apache-2.0
+num-traits - MIT OR Apache-2.0
+scopeguard - MIT OR Apache-2.0
+serde-saphyr - MIT OR Apache-2.0
+serde_core - MIT OR Apache-2.0
+simdutf8 - MIT OR Apache-2.0
+smallvec - MIT OR Apache-2.0
+unicode-width - MIT OR Apache-2.0
 
-arraydeque v0.5.1 - LICENSE
+arraydeque - LICENSE
 
 The MIT License (MIT)
 
@@ -47,7 +47,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-encoding_rs v0.8.44 - COPYRIGHT
+encoding_rs - COPYRIGHT
 
 encoding_rs is copyright Mozilla Foundation.
 
@@ -67,7 +67,7 @@ source code, are licensed under the BSD 3-Clause License
 Test code within encoding_rs is dedicated to the Public Domain when so
 designated (see the individual files for PD/CC0-dedicated sections).
 
-encoding_rs v0.8.44 - LICENSE-WHATWG
+encoding_rs - LICENSE-WHATWG
 
 Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 
@@ -96,7 +96,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-granit-parser v3.0.1 - LICENSE
+granit-parser - LICENSE
 
 Inherited license notices:
 
@@ -114,7 +114,7 @@ Modifications after commit `825edf857426d034954523fed19599635cbb5043` are Copyri
 
 Redistributions of this Work must include all inherited and new license notices, including the notices for Chen Yuheng, Ethiraric, and Bourumir Wyngs.
 
-granit-parser v3.0.1 - .licenses/ChenYuheng-MIT
+granit-parser - .licenses/ChenYuheng-MIT
 
 The MIT License (MIT)
 
@@ -138,7 +138,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-granit-parser v3.0.1 - .licenses/Ethiraric-MIT
+granit-parser - .licenses/Ethiraric-MIT
 
 The MIT License (MIT)
 

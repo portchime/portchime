@@ -112,7 +112,7 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Licenses => {
             let notices = concat!(
-                include_str!("../THIRD-PARTY.txt"),
+                include_str!(concat!(env!("OUT_DIR"), "/notices.txt")),
                 "\nmusl (Linux only)\n\n",
                 include_str!("../MUSL-COPYRIGHT"),
                 "\n",

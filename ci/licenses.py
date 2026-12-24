@@ -18,7 +18,7 @@ EXTRA = {
 }
 
 
-def notices():
+def notices(versions):
     metadata = json.loads(
         subprocess.check_output(["cargo", "metadata", "--frozen", "--format-version=1"])
     )
@@ -43,6 +43,7 @@ def notices():
             continue
         package = packages[name, version.removeprefix("v")]
         license_id = package["license"]
+        label = f"{name} {version}" if versions else name
         root = Path(package["manifest_path"]).parent
         if name in EXTRA:
             expected, files = EXTRA[name]
@@ -52,13 +53,15 @@ def notices():
             files = []
         else:
             raise SystemExit(f"Review the license for {row}: {license_id}")
-        lines.append(f"{name} {version} - {license_id}")
+        lines.append(f"{label} - {license_id}")
         notices = sorted(path.name for path in root.glob("NOTICE*") if path.is_file())
         for file in [*files, *notices]:
             text = (root / file).read_text(encoding="utf-8").rstrip()
-            sections.append(f"{name} {version} - {file}\n\n{text}")
+            sections.append(f"{label} - {file}\n\n{text}")
     return "\n".join(lines) + "\n\n" + "\n\n".join(sections) + "\n"
 
 
 if __name__ == "__main__":
-    sys.stdout.write(notices())
+    # The committed notices omit versions so that they change only when a
+    # dependency or its license does. The build script adds the locked versions.
+    sys.stdout.write(notices(versions=sys.argv[1:] == ["--versions"]))
