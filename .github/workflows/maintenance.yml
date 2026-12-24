@@ -1,30 +1,29 @@
 name: PR maintenance
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, edited, labeled]
   workflow_run:
     workflows: [CI, Pull request]
     types: [completed]
 
 permissions: {}
 
-# Both events run trusted code from main. Never check out a PR, consume its
-# artifacts, or run a dependency installer with either job's write permissions.
+# workflow_run uses trusted code from main. Avoid pull_request_target, which
+# GitHub blocks in public repositories by default. Never check out a PR, consume
+# its artifacts, or run a dependency installer with either job's write permissions.
 jobs:
   dependabot:
     name: Route dependency updates
     if: >-
-      github.event_name == 'pull_request_target' &&
-      (github.event.action != 'labeled' || contains(github.event.label.name, 'security')) &&
       github.repository == 'portchime/portchime' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.workflow_run.path == '.github/workflows/pull-request.yml' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: dependency-review-${{ github.event.pull_request.number }}
+      group: dependency-review-${{ github.event.workflow_run.head_branch }}
     permissions:
       contents: write
       pull-requests: write
@@ -41,7 +40,6 @@ jobs:
   recovery:
     name: Check for unassigned runners
     if: >-
-      github.event_name == 'workflow_run' &&
       github.repository == 'portchime/portchime' &&
       github.event.workflow_run.conclusion == 'failure' &&
       (github.event.workflow_run.event == 'pull_request' ||

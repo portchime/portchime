@@ -3,7 +3,9 @@ name: Pull request
 on:
   pull_request:
     branches: [main]
-    types: [opened, edited, reopened, synchronize]
+    # The automerge-disabled label holds a dependency update for review. Run the
+    # job for every label because a skipped job can satisfy a required check.
+    types: [opened, edited, reopened, synchronize, labeled]
 
 permissions:
   contents: read
