@@ -4,7 +4,11 @@ mod code;
 pub use code::InvitationCode;
 #[cfg(feature = "network")]
 pub(crate) use code::PrivateCode;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 mod identity;
+#[cfg(all(test, feature = "desktop"))]
+mod load_tests;
 mod paths;
 
 use std::fs::{self, File, OpenOptions};
@@ -189,11 +193,15 @@ impl ClientProfile {
 pub struct Host {
     listener: UnixListener,
     socket: PathBuf,
-    config: PathBuf,
+    config: Option<PathBuf>,
     services: Catalog,
     // Close SQLite before releasing the directory lock.
     #[cfg(feature = "network")]
     pairing: crate::pairing::Server,
+    #[cfg(feature = "desktop")]
+    sessions: Option<desktop::Listener>,
+    #[cfg(feature = "desktop")]
+    removed_on_start: usize,
     #[cfg(not(feature = "network"))]
     _state: State,
     _lock: File,
@@ -218,19 +226,43 @@ impl Host {
         load: impl FnOnce(&str) -> Result<identity::Identity>,
         read: impl FnOnce(&Path) -> Result<Catalog>,
     ) -> Result<Self> {
+        Self::open_profile(directory, Some(config), load, read)
+    }
+
+    fn open_profile(
+        directory: &Path,
+        config: Option<&Path>,
+        load: impl FnOnce(&str) -> Result<identity::Identity>,
+        read: impl FnOnce(&Path) -> Result<Catalog>,
+    ) -> Result<Self> {
         let directory = paths::directory(directory, false)?;
         let lock = paths::lock(&directory)?;
         let database = paths::database(&directory, false)?;
         let socket = directory.join(paths::SOCKET);
         let stale = paths::has_socket(&directory)?;
-        let config = config.canonicalize().map_err(|_| CONFIG)?;
-        let services = read(&config)?;
+        let config = config
+            .map(Path::canonicalize)
+            .transpose()
+            .map_err(|_| CONFIG)?;
+        let (binding, services) = match config.as_deref() {
+            Some(path) => (path, read(path)?),
+            #[cfg(feature = "desktop")]
+            None => (Path::new(crate::state::UNCONFIGURED), Catalog::new()),
+            #[cfg(not(feature = "desktop"))]
+            None => return Err(CONFIG),
+        };
         let mut state = State::open(&database)?;
-        let profile = state.profile(&directory, &config)?;
+        let profile = state.profile(&directory, binding)?;
         let _identity = verify(&profile, load)?;
         #[cfg(feature = "network")]
         let key = _identity.transport_key()?;
-        state.activate(&services)?;
+        let _removed = if config.is_some() {
+            state.activate(&services)?
+        } else {
+            #[cfg(feature = "desktop")]
+            state.prepare_unconfigured()?;
+            0
+        };
         if stale {
             fs::remove_file(&socket).map_err(|_| SOCKET_ERROR)?;
         }
@@ -244,17 +276,32 @@ impl Host {
             services,
             #[cfg(feature = "network")]
             pairing: crate::pairing::Server::new(key, state),
+            #[cfg(feature = "desktop")]
+            sessions: None,
+            #[cfg(feature = "desktop")]
+            removed_on_start: _removed,
             #[cfg(not(feature = "network"))]
             _state: state,
             _lock: lock,
         })
     }
 
+    #[cfg(feature = "desktop")]
+    pub fn removed_on_start(&self) -> usize {
+        self.removed_on_start
+    }
+
     pub fn service_count(&self) -> usize {
         self.services.len()
     }
 
-    /// Serves a single fixed-size request per authenticated connection.
+    fn unapplied(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|path| catalog(path).as_ref() != Ok(&self.services))
+    }
+
+    /// Serves a single bounded request per authenticated connection.
     pub fn serve(self) -> Result<()> {
         #[cfg(feature = "network")]
         let mut host = self;
@@ -281,7 +328,7 @@ impl Host {
             }
             match request[0] {
                 STATUS => {
-                    let unapplied = catalog(&host.config).as_ref() != Ok(&host.services);
+                    let unapplied = host.unapplied();
                     let mut reply = [0; 5];
                     reply[0] = u8::from(unapplied);
                     reply[1..].copy_from_slice(&(host.services.len() as u32).to_be_bytes());
@@ -293,6 +340,8 @@ impl Host {
                     let _ = stream.write_all(&[STOP]);
                     return Ok(());
                 }
+                #[cfg(feature = "desktop")]
+                op @ desktop::PREVIEW..=desktop::ALLOW => host.manage(op, stream)?,
                 #[cfg(feature = "network")]
                 op => host.pairing.handle(op, stream),
                 #[cfg(not(feature = "network"))]
@@ -560,3 +609,18 @@ mod tests {
 
 #[cfg(all(test, feature = "network"))]
 mod pairing_tests;
+
+#[cfg(feature = "desktop")]
+pub(crate) fn client_keys(
+    directory: &Path,
+    label: &str,
+) -> Result<(iroh::SecretKey, iroh::EndpointId)> {
+    // A foreground forward holds an immutable pin. Release the exclusive
+    // profile lock before network I/O so another service can run concurrently.
+    let client = ClientProfile::open(directory, false)?;
+    let peer = client.state.confirmed_peer(label)?.ok_or(
+        "host not confirmed for desktop. Repeat pairing directly from the trusted host display",
+    )?;
+    let host = iroh::EndpointId::from_bytes(&peer).map_err(|_| "invalid paired host key")?;
+    Ok((client.key, host))
+}

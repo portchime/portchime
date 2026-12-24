@@ -1,13 +1,14 @@
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, WeakConnectionHandle};
 use iroh::{EndpointId, SecretKey};
 use portchime::forward::{Error, Open, Service, forward};
 use portchime::transport::{Endpoint, Route};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
@@ -135,68 +136,154 @@ async fn no_accept(listener: &TcpListener) {
 
 type Control = (SendStream, RecvStream, TcpStream);
 
-/// Returns `None` when the host answers `Busy` without dialing.
-async fn try_open(connection: &Connection, listener: &TcpListener) -> Option<Control> {
-    let (mut tx, mut rx) = connection.open_bi().await.unwrap();
-    tx.write_all(&request()).await.unwrap();
-    let mut status = [9; 5];
-    rx.read_exact(&mut status).await.unwrap();
-    if status == [4, 0, 0, 0, 0] {
-        return None;
+// Transport credit, host admission, and the local accept can each delay a
+// control. Include the unfinished wait when the overall deadline interrupts it.
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Open,
+    Write,
+    Status,
+    Accept,
+    Retry,
+}
+
+struct RecoveryTrace {
+    phase: Phase,
+    since: Instant,
+    elapsed: [Duration; 5],
+    longest: (Phase, Duration),
+}
+
+impl RecoveryTrace {
+    fn enter(&mut self, phase: Phase) {
+        let now = Instant::now();
+        let wait = now - self.since;
+        self.elapsed[self.phase as usize] += wait;
+        if wait > self.longest.1 {
+            self.longest = (self.phase, wait);
+        }
+        self.phase = phase;
+        self.since = now;
     }
-    assert_eq!(status, OK);
-    let (target, _) = listener.accept().await.unwrap();
-    Some((tx, rx, target))
 }
 
-/// How a session's slots came back after their peers left.
-struct Recovery {
-    controls: Vec<Control>,
-    /// `Busy` replies before the first slot returned.
-    refusals: usize,
-    first: Duration,
-    all: Duration,
+fn test_case(sender: &str) -> String {
+    let thread = std::thread::current();
+    format!(
+        "test={} sender={sender}",
+        thread.name().unwrap_or("forward")
+    )
 }
 
-/// Holds `count` fresh controls on one session. A retained forwarding slot
-/// answers `Busy`. The limit covers the whole operation, including an open
-/// that hangs instead of being refused.
+// Connection errors can include peer-supplied reasons. Keep only the error
+// kind and counters from the loopback connection.
+fn transport(connection: &Connection) -> String {
+    let closed = connection.close_reason().map(|error| match error {
+        ConnectionError::ApplicationClosed(close) => format!("application/{}", close.error_code),
+        ConnectionError::ConnectionClosed(close) => {
+            format!("peer_transport/{}", u64::from(close.error_code))
+        }
+        ConnectionError::TransportError(error) => format!("transport/{}", u64::from(error.code)),
+        ConnectionError::TimedOut => "timeout".into(),
+        ConnectionError::Reset => "reset".into(),
+        ConnectionError::LocallyClosed => "local".into(),
+        ConnectionError::VersionMismatch => "version".into(),
+        ConnectionError::CidsExhausted => "connection_ids".into(),
+    });
+    let stats = connection.stats();
+    format!(
+        "closed={closed:?} lost={}/{} resets_sent={} resets_received={}",
+        stats.lost_packets,
+        stats.sent_packets,
+        stats.frame_tx.reset_stream,
+        stats.frame_rx.reset_stream
+    )
+}
+
+/// Hold every control until the caller has verified simultaneous capacity.
+/// The same deadline covers all opens, including retries after `Busy`.
 async fn recover(
     connection: &Connection,
     listener: &TcpListener,
     count: usize,
-    limit: Duration,
-) -> Recovery {
+    sender: &str,
+    host: Option<&WeakConnectionHandle>,
+) -> Vec<Control> {
     let start = Instant::now();
-    let mut found = Recovery {
-        controls: Vec::new(),
-        refusals: 0,
-        first: Duration::ZERO,
-        all: Duration::ZERO,
+    let deadline = start + Duration::from_secs(5);
+    let mut trace = RecoveryTrace {
+        phase: Phase::Open,
+        since: start,
+        elapsed: [Duration::ZERO; 5],
+        longest: (Phase::Open, Duration::ZERO),
     };
-    let opened = timeout(limit, async {
-        while found.controls.len() < count {
-            if let Some(control) = try_open(connection, listener).await {
-                if found.controls.is_empty() {
-                    found.first = start.elapsed();
-                }
-                found.controls.push(control);
+    let mut controls = Vec::new();
+    let mut first = None;
+    let mut busy = 0;
+    let mut consecutive_busy = 0;
+    let opened = tokio::time::timeout_at(deadline, async {
+        while controls.len() < count {
+            trace.enter(Phase::Open);
+            let (mut tx, mut rx) = connection.open_bi().await.map_err(|_| "open failed")?;
+            trace.enter(Phase::Write);
+            tx.write_all(&request()).await.map_err(|_| "write failed")?;
+            trace.enter(Phase::Status);
+            let mut status = [9; 5];
+            rx.read_exact(&mut status)
+                .await
+                .map_err(|_| "status failed")?;
+            if status == [4, 0, 0, 0, 0] {
+                busy += 1;
+                consecutive_busy += 1;
+                drop((tx, rx));
+                trace.enter(Phase::Retry);
+                sleep(Duration::from_millis(20)).await;
                 continue;
             }
-            if found.controls.is_empty() {
-                found.refusals += 1;
+            if status != OK {
+                return Err("unexpected status");
             }
-            sleep(Duration::from_millis(20)).await;
+            trace.enter(Phase::Accept);
+            let (target, _) = listener.accept().await.map_err(|_| "accept failed")?;
+            // Tokio can poll a ready accept before checking an expired timer.
+            let arrived = Instant::now();
+            if arrived > deadline {
+                return Err("late accept");
+            }
+            first.get_or_insert((arrived - start, busy));
+            consecutive_busy = 0;
+            controls.push((tx, rx, target));
         }
+        Ok(())
     })
-    .await;
+    .await
+    .unwrap_or(Err("timeout"));
+    let pending = opened
+        .err()
+        .map(|reason| (trace.phase, trace.since.elapsed(), reason));
+    trace.enter(Phase::Open);
+    let elapsed = trace.since - start;
+    let [open, write, status, accept, retry] = trace.elapsed;
+    let host = host
+        .and_then(WeakConnectionHandle::upgrade)
+        .as_ref()
+        .map(transport);
+    eprintln!(
+        "{} held={}/{count} elapsed={:?} first_and_refusals={first:?} busy={busy} \
+         consecutive_busy={consecutive_busy} pending={pending:?} open={open:?} write={write:?} \
+         status={status:?} accept={accept:?} retry={retry:?} longest={:?} client=({}) host={host:?}",
+        test_case(sender),
+        controls.len(),
+        elapsed,
+        trace.longest,
+        transport(connection)
+    );
     assert!(
         opened.is_ok(),
         "only {} of {count} slots recovered",
-        found.controls.len()
+        controls.len()
     );
-    found.all = start.elapsed();
-    found
+    controls
 }
 
 /// The 33rd request on the full session and a request on a second connection
@@ -281,13 +368,8 @@ impl HalfClosed {
         expect_full(&self.session, &self.second_connection, &self.listener).await;
     }
 
-    async fn recover(&self, count: usize) -> Recovery {
-        let found = recover(&self.session, &self.listener, count, Duration::from_secs(5)).await;
-        println!(
-            "{count} slots recovered: first after {:?} and {} refusals, all after {:?}",
-            found.first, found.refusals, found.all
-        );
-        found
+    async fn recover(&self, count: usize) -> Vec<Control> {
+        recover(&self.session, &self.listener, count, "half-closed", None).await
     }
 
     /// Joins the next `count` client forwards on their own, within a bound,
@@ -308,6 +390,233 @@ impl HalfClosed {
         }
         interrupted
     }
+}
+
+/// Writes on every socket until none has accepted a byte for a full second,
+/// and returns the bytes that each one accepted. A paused reader alone does
+/// not establish backpressure.
+async fn stall(
+    senders: &mut [&mut TcpStream],
+    direction: &str,
+    stats: impl Fn() -> String,
+) -> Vec<usize> {
+    let start = Instant::now();
+    let mut last = start;
+    let mut longest_gap = Duration::ZERO;
+    let mut sent = vec![0; senders.len()];
+    let mut progress = Instant::now();
+    while progress.elapsed() < Duration::from_secs(1) {
+        let now = Instant::now();
+        longest_gap = longest_gap.max(now - last);
+        last = now;
+        for (index, (sender, sent)) in senders.iter_mut().zip(&mut sent).enumerate() {
+            loop {
+                match sender.try_write(&[42; 64 * 1024]) {
+                    Ok(count) => {
+                        assert_ne!(count, 0);
+                        *sent += count;
+                        assert!(*sent < 64 << 20, "the upload never stalled");
+                        progress = Instant::now();
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => {
+                        eprintln!(
+                            "{} index={index} bytes={sent} stall_elapsed={:?} longest_gap={longest_gap:?} \
+                             socket={:?} os_error={:?} {}",
+                            test_case(direction),
+                            start.elapsed(),
+                            error.kind(),
+                            error.raw_os_error(),
+                            stats()
+                        );
+                        // A target can see the abort before the client task runs.
+                        // Preserve the failure and let the runtime deliver that exit.
+                        sleep(Duration::from_millis(250)).await;
+                        panic!(
+                            "{} index={index} upload ended instead of stalling, after 250 ms {}",
+                            test_case(direction),
+                            stats()
+                        );
+                    }
+                }
+            }
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    eprintln!(
+        "{} stall_elapsed={:?} longest_gap={:?} bytes_by_index={sent:?} {}",
+        test_case(direction),
+        start.elapsed(),
+        longest_gap.max(last.elapsed()),
+        stats()
+    );
+    sent
+}
+
+// Each fixture saturates 32 TCP senders and leaves 32 readers paused.
+// Sharing the guard limits peak network buffer use on macOS without
+// reducing the number of simultaneous transfers in any one fixture.
+#[cfg(target_os = "macos")]
+static STALLED_UPLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A full session in which every upload from one side is blocked behind a
+/// reader that has never read.
+struct Stalled {
+    host_task: tokio::task::JoinHandle<()>,
+    observer: WeakConnectionHandle,
+    direction: &'static str,
+    // Dropping the endpoints would close the connection.
+    _pair: Pair,
+    session: Connection,
+    second_connection: Connection,
+    listener: TcpListener,
+    senders: Vec<TcpStream>,
+    readers: Vec<TcpStream>,
+    /// Bytes that each sender wrote before it stopped making progress.
+    sent: Vec<usize>,
+    forwards: JoinSet<Result<(), Error>>,
+}
+
+impl Stalled {
+    async fn fill(client_sends: bool) -> Self {
+        let direction = if client_sends { "app" } else { "target" };
+        let start = Instant::now();
+        // Only setup exits are unexpected. After fill, cancellation and
+        // resets deliberately end the same workers.
+        let first_exit = Arc::new(Once::new());
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let service = pair.service(listener.local_addr().unwrap());
+        let (session, host) = pair.connect().await;
+        let observer = host.weak_handle();
+        let primary = service.clone();
+        let setup = Arc::downgrade(&first_exit);
+        let host_task = tokio::spawn(async move {
+            let result = primary.serve(host).await;
+            if setup.upgrade().is_some() {
+                eprintln!(
+                    "{} setup_elapsed={:?} host_session={result:?}",
+                    test_case(direction),
+                    start.elapsed()
+                );
+            }
+        });
+        let second_connection = pair.serve(service).await;
+        let (mut senders, mut readers) = (Vec::new(), Vec::new());
+        let mut forwards = JoinSet::new();
+        for index in 0..32 {
+            let (app, socket) = sockets(LOCAL).await;
+            let (client, host) = (session.clone(), pair.host_id);
+            let setup = Arc::downgrade(&first_exit);
+            forwards.spawn(async move {
+                let result = forward(&client, host, OPEN, socket).await;
+                if let Some(first) = setup.upgrade() {
+                    first.call_once(|| {
+                        eprintln!(
+                            "{} index={index} setup_elapsed={:?} first_client_exit={result:?} {}",
+                            test_case(direction),
+                            start.elapsed(),
+                            transport(&client)
+                        )
+                    });
+                }
+                result
+            });
+            let (target, _) = listener.accept().await.unwrap();
+            let (sender, reader) = if client_sends {
+                (app, target)
+            } else {
+                (target, app)
+            };
+            // Bound queued data at the synthetic sender. The reader and the
+            // forwarding sockets must retain their normal flow control.
+            #[cfg(target_os = "macos")]
+            SockRef::from(&sender)
+                .set_send_buffer_size(32 * 1024)
+                .unwrap();
+            // macOS can lose a reset behind a closed receive window. Probe
+            // from the reader so that this separate limitation stays out.
+            probe(&reader);
+            senders.push(sender);
+            readers.push(reader);
+        }
+        let sent = stall(
+            &mut senders.iter_mut().collect::<Vec<_>>(),
+            direction,
+            || {
+                let host = observer.upgrade().as_ref().map(transport);
+                format!("client=({}) host={host:?}", transport(&session))
+            },
+        )
+        .await;
+        assert!(sent.iter().all(|sent| *sent > 0));
+        let held = Self {
+            _pair: pair,
+            session,
+            second_connection,
+            listener,
+            host_task,
+            observer,
+            direction,
+            senders,
+            readers,
+            sent,
+            forwards,
+        };
+        held.expect_full().await;
+        held
+    }
+
+    async fn expect_full(&self) {
+        expect_full(&self.session, &self.second_connection, &self.listener).await;
+    }
+
+    async fn recover(&self, count: usize) -> Vec<Control> {
+        recover(
+            &self.session,
+            &self.listener,
+            count,
+            self.direction,
+            Some(&self.observer),
+        )
+        .await
+    }
+
+    async fn verify_controls(&self, controls: Vec<Control>) {
+        exchange_markers(controls).await;
+        no_accept(&self.listener).await;
+        // A host worker can panic after delivering the last byte. Service::serve
+        // then exits even though the session should still be usable.
+        assert!(!self.host_task.is_finished(), "host session ended early");
+    }
+
+    /// Only now do the paused readers drain what was queued for them. An
+    /// interrupted upload must never end in a clean EOF.
+    async fn expect_resets(&mut self) {
+        let mut pending = vec![0; 64 * 1024];
+        for reader in &mut self.readers {
+            loop {
+                match timeout(Duration::from_secs(10), reader.read(&mut pending))
+                    .await
+                    .expect("a paused reader never saw the abort")
+                {
+                    Ok(0) => panic!("an interrupted upload ended in a clean EOF"),
+                    Ok(_) => continue,
+                    Err(error) => {
+                        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn probe(socket: &TcpStream) {
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(1))
+        .with_interval(Duration::from_secs(1));
+    SockRef::from(socket).set_tcp_keepalive(&keepalive).unwrap();
 }
 
 /// A survivor has already read a clean EOF, so the abort of the reverse
@@ -777,6 +1086,170 @@ async fn reset_releases_a_stream_blocked_on_a_slow_tcp_reader() {
 }
 
 #[tokio::test]
+async fn reset_releases_a_stream_blocked_on_a_slow_quic_reader() {
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let conn = pair
+            .serve(pair.service(listener.local_addr().unwrap()))
+            .await;
+        let (_send, mut recv, mut target) = open(&conn, &listener).await;
+        // Never read the reply. Flow control then blocks the host's QUIC
+        // writer, and the host stops reading the socket that will be reset.
+        assert!(stall(&mut [&mut target], "target", || transport(&conn)).await[0] > 0);
+        let early = timeout(Duration::from_millis(50), recv.received_reset()).await;
+        assert!(early.is_err(), "the upload ended before its sender reset");
+        target.set_zero_linger().unwrap();
+        drop(target);
+        // Reading any of the reply here would unblock the writer under test.
+        let reset = timeout(Duration::from_secs(5), recv.received_reset())
+            .await
+            .expect("the blocked upload hid the reset")
+            .unwrap();
+        assert!(reset.is_some());
+        open(&conn, &listener).await;
+    })
+    .await
+    .unwrap();
+}
+
+/// What happens to a stalled payload whose sender finished and then reset.
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    Drained,
+    Stopped,
+    Cancelled,
+}
+
+/// A payload is finished once its FIN has reached the forward, even if flow
+/// control keeps the forward from reading that far. Linux still returns the
+/// FIN after a later reset, so the payload must arrive whole. An ordinary
+/// close raises the same error about a minute later. macOS reports the reset
+/// in place of the FIN, so a finished payload looks like a partial one there.
+#[tokio::test]
+async fn a_finished_payload_outlives_a_reset_behind_a_paused_reader() {
+    // This fills the pinned transport's stream window (1_250_000 bytes, minus
+    // the 37-byte open frame that rx reads). The tail must fit in the
+    // forward's own socket beside the FIN.
+    const STREAM_WINDOW: usize = 1_250_000;
+    const OPEN_FRAME: usize = 37;
+    const PAYLOAD: usize = STREAM_WINDOW + 48 * 1024;
+    let mut phase = "connect";
+    let mut current = None;
+    timeout(DEADLINE, async {
+        let pair = Pair::new().await;
+        let (client, host) = pair.connect().await;
+        // Non-repeating deterministic stream so a partial peek cannot match an
+        // earlier occurrence of the payload suffix.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let payload: Vec<u8> = (0..PAYLOAD)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        for outcome in [Outcome::Drained, Outcome::Stopped, Outcome::Cancelled] {
+            current = Some(outcome);
+            phase = "socket setup";
+            let (mut app, accepted) = sockets(LOCAL).await;
+            // A small Linux receive window can leave the tail and FIN queued
+            // at the sender forever once the forward blocks on QUIC. Allow
+            // space for the 48 KiB tail and kernel accounting overhead.
+            #[cfg(target_os = "linux")]
+            SockRef::from(&accepted)
+                .set_recv_buffer_size(256 * 1024)
+                .unwrap();
+            let socket = accepted.into_std().unwrap();
+            let inspect = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
+            let accepted = TcpStream::from_std(socket).unwrap();
+            let (conn, peer) = (client.clone(), pair.host_id);
+            let mut proxy = tokio::spawn(async move { forward(&conn, peer, OPEN, accepted).await });
+            phase = "stream open";
+            let (mut tx, mut rx) = host.accept_bi().await.unwrap();
+            rx.read_exact(&mut [0; OPEN_FRAME]).await.unwrap();
+            tx.write_all(&OK).await.unwrap();
+
+            phase = "payload write";
+            app.write_all(&payload).await.unwrap();
+            app.shutdown().await.unwrap();
+            // Wait until the kernel has the FIN in the forward's socket.
+            phase = "FIN";
+            while !inspect
+                .ready(Interest::READABLE)
+                .await
+                .unwrap()
+                .is_read_closed()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+            // Wait until the forward has read strictly past the stream receive
+            // window (so its current write_all cannot finish while rx pauses),
+            // leaving a nonempty suffix unread in front of the FIN.
+            phase = "stalled suffix";
+            let mut unread = vec![0; PAYLOAD];
+            let queued = loop {
+                let queued = inspect.peek(&mut unread).await.unwrap();
+                assert!(queued > 0, "the forward drained the whole payload");
+                if queued >= 16
+                    && PAYLOAD - queued > STREAM_WINDOW - OPEN_FRAME
+                    && payload.ends_with(&unread[..queued])
+                {
+                    sleep(Duration::from_millis(50)).await;
+                    if inspect.peek(&mut unread).await.unwrap() == queued {
+                        break queued;
+                    }
+                } else {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            assert!(payload.ends_with(&unread[..queued]));
+
+            app.set_zero_linger().unwrap();
+            drop(app);
+            phase = "reset handling";
+            let ended = timeout(Duration::from_millis(500), &mut proxy).await;
+            if cfg!(not(target_os = "linux")) {
+                let ended = ended.expect("the forward hid the reset").unwrap();
+                assert_eq!(ended, Err(Error::Interrupted));
+                assert!(rx.received_reset().await.unwrap().is_some());
+                continue;
+            }
+            assert!(ended.is_err(), "a finished payload was withdrawn");
+            // The forward must wake on its own. Both descriptors share
+            // SO_ERROR, so verify that the reset arrived and the blocked
+            // forward consumed it before the inspector takes the error.
+            phase = "reset readiness";
+            assert!(inspect.ready(Interest::ERROR).await.unwrap().is_error());
+            assert!(inspect.take_error().unwrap().is_none());
+            // Either end must still be able to interrupt the pending write.
+            phase = "drain, stop, or cancel";
+            match outcome {
+                Outcome::Drained => {
+                    assert_eq!(rx.read_to_end(PAYLOAD).await.unwrap(), payload);
+                }
+                Outcome::Stopped => rx.stop(1u32.into()).unwrap(),
+                Outcome::Cancelled => {
+                    proxy.abort();
+                    assert!(proxy.await.unwrap_err().is_cancelled());
+                    assert!(rx.received_reset().await.unwrap().is_some());
+                    continue;
+                }
+            }
+            // The reverse half cannot finish once the application has gone.
+            let ended = timeout(Duration::from_secs(1), proxy).await;
+            let ended = ended.expect("the forward stayed open").unwrap();
+            assert_eq!(ended, Err(Error::Interrupted));
+            phase = "reverse stop";
+            assert!(tx.stopped().await.unwrap().is_some());
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("finished payload timed out: outcome={current:?} phase={phase}"));
+}
+
+#[tokio::test]
 async fn a_previously_working_handle_cannot_open_a_replacement_grant() {
     timeout(DEADLINE, async {
         let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
@@ -948,7 +1421,7 @@ async fn reset_after_half_close_frees_every_slot_while_the_other_peer_stays_sile
             }
             // The silent peers stay open. Closing or writing to them would
             // free the very slots under test.
-            let mut controls = held.recover(31).await.controls;
+            let mut controls = held.recover(31).await;
             held.expect_full().await;
             // Every client forward must end on its own. A later write from a
             // survivor could otherwise wake a worker that was still stuck.
@@ -961,7 +1434,7 @@ async fn reset_after_half_close_frees_every_slot_while_the_other_peer_stays_sile
             waiting.read_to_end(&mut body).await.unwrap();
             assert_eq!(body, b"late");
             assert_eq!(held.join(1).await, 0);
-            controls.extend(held.recover(1).await.controls);
+            controls.extend(held.recover(1).await);
             held.expect_full().await;
             exchange_markers(controls).await;
 
@@ -969,6 +1442,103 @@ async fn reset_after_half_close_frees_every_slot_while_the_other_peer_stays_sile
                 expect_refused_write(socket).await;
             }
             no_accept(&held.listener).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reset_frees_every_stalled_upload_while_the_readers_stay_paused() {
+    #[cfg(target_os = "macos")]
+    let _guard = STALLED_UPLOADS.lock().await;
+    timeout(Duration::from_secs(60), async {
+        for client_sends in [true, false] {
+            let mut held = Stalled::fill(client_sends).await;
+            for sender in held.senders.drain(..) {
+                sender.set_zero_linger().unwrap();
+                drop(sender);
+            }
+            // Hold all 32 fresh controls at once before any reader drains. A
+            // single returned slot could otherwise be reused for each of them.
+            let controls = held.recover(32).await;
+            held.expect_full().await;
+            while let Some(result) = held.forwards.join_next().await {
+                assert_eq!(result.unwrap(), Err(Error::Interrupted));
+            }
+            held.expect_resets().await;
+            held.verify_controls(controls).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_healthy_stalled_upload_outlives_the_resets_around_it() {
+    #[cfg(target_os = "macos")]
+    let _guard = STALLED_UPLOADS.lock().await;
+    timeout(Duration::from_secs(60), async {
+        for client_sends in [true, false] {
+            let mut held = Stalled::fill(client_sends).await;
+            let (mut sender, mut reader) =
+                (held.senders.pop().unwrap(), held.readers.pop().unwrap());
+            let sent = held.sent.pop().unwrap();
+            for sender in held.senders.drain(..) {
+                sender.set_zero_linger().unwrap();
+                drop(sender);
+            }
+            let controls = held.recover(31).await;
+            held.expect_full().await;
+            held.expect_resets().await;
+
+            // The paused transfer kept its slot and every byte. It can still
+            // finish, half-close, and carry the reply.
+            sender.shutdown().await.unwrap();
+            let mut body = Vec::new();
+            reader.read_to_end(&mut body).await.unwrap();
+            assert!(body.len() == sent && body.iter().all(|byte| *byte == 42));
+            reader.write_all(b"reply").await.unwrap();
+            reader.shutdown().await.unwrap();
+            body.clear();
+            sender.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"reply");
+            let mut clean = 0;
+            let mut interrupted = 0;
+            while let Some(result) = held.forwards.join_next().await {
+                match result.unwrap() {
+                    Ok(()) => clean += 1,
+                    Err(Error::Interrupted) => interrupted += 1,
+                    Err(error) => panic!("unexpected forward result: {error}"),
+                }
+            }
+            assert_eq!((clean, interrupted), (1, 31));
+            held.verify_controls(controls).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_resets_every_stalled_upload() {
+    #[cfg(target_os = "macos")]
+    let _guard = STALLED_UPLOADS.lock().await;
+    timeout(Duration::from_secs(60), async {
+        for client_sends in [true, false] {
+            let mut held = Stalled::fill(client_sends).await;
+            let start = Instant::now();
+            held.forwards.shutdown().await;
+            assert!(start.elapsed() < Duration::from_secs(1));
+            // The senders are still open and the readers are still paused, so
+            // only the cancellation can return these slots.
+            let controls = held.recover(32).await;
+            held.expect_full().await;
+            for sender in &mut held.senders {
+                expect_reset(sender).await;
+            }
+            held.expect_resets().await;
+            held.verify_controls(controls).await;
         }
     })
     .await
@@ -1021,7 +1591,7 @@ async fn ordinary_close_after_half_close_holds_its_slot_until_a_late_write_is_re
             for socket in &mut held.second {
                 socket.write_all(b"r").await.unwrap();
             }
-            let controls = held.recover(32).await.controls;
+            let controls = held.recover(32).await;
             held.expect_full().await;
             assert_eq!(held.join(32).await, 32);
             exchange_markers(controls).await;
@@ -1088,6 +1658,150 @@ async fn client_resets_without_a_stop_reset_every_target() {
         }
         open(&conn, &listener).await;
         no_accept(&listener).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ten_thousand_local_resets_in_either_direction_retire_at_the_stop_budget() {
+    use portchime::forward::STOP_RETIRE;
+
+    timeout(Duration::from_secs(120), async {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let service = pair.service(listener.local_addr().unwrap());
+
+        for app_resets in [true, false] {
+            let conn = pair.serve(service.clone()).await;
+            let mut count = 0usize;
+            let mut retired = false;
+            for _ in 0..10_000 {
+                let (mut app, sock) = sockets(LOCAL).await;
+                let fwd = tokio::spawn({
+                    let conn = conn.clone();
+                    let host_id = pair.host_id;
+                    async move { forward(&conn, host_id, OPEN, sock).await }
+                });
+                // Whichever comes first decides. A slow dial is not a refusal.
+                let mut fwd = fwd;
+                let (mut target, _) = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap(),
+                    refused = &mut fwd => {
+                        assert_eq!(refused.unwrap(), Err(Error::SessionLimit));
+                        retired = true;
+                        break;
+                    }
+                };
+                app.write_all(b"r").await.unwrap();
+                assert_eq!(target.read_u8().await.unwrap(), b'r');
+                let (reset, kept) = if app_resets {
+                    (app, target)
+                } else {
+                    (target, app)
+                };
+                reset.set_zero_linger().unwrap();
+                drop(reset);
+                assert_eq!(fwd.await.unwrap(), Err(Error::Interrupted));
+                drop(kept);
+                count += 1;
+            }
+            assert!(
+                retired,
+                "app_resets={app_resets} did not retire within 10,000 resets"
+            );
+            assert_eq!(count, STOP_RETIRE, "app_resets={app_resets}");
+            if !app_resets {
+                let closed = timeout(Duration::from_secs(5), conn.closed())
+                    .await
+                    .expect("host did not close retiring session after target resets");
+                assert!(matches!(
+                    closed,
+                    iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                        if c.error_code == 2u32.into() && c.reason.as_ref() == b"budget"
+                ));
+            } else {
+                conn.close(0u32.into(), b"");
+            }
+
+            // Explicit new session recovers cleanly.
+            let fresh = pair.serve(service.clone()).await;
+            let (mut app, sock) = sockets(LOCAL).await;
+            let fwd = tokio::spawn({
+                let fresh = fresh.clone();
+                let host_id = pair.host_id;
+                async move { forward(&fresh, host_id, OPEN, sock).await }
+            });
+            let (mut target, _) = listener.accept().await.unwrap();
+            app.write_all(b"ok").await.unwrap();
+            app.shutdown().await.unwrap();
+            let mut body = Vec::new();
+            target.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"ok");
+            target.write_all(b"hi").await.unwrap();
+            target.shutdown().await.unwrap();
+            body.clear();
+            app.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"hi");
+            assert_eq!(fwd.await.unwrap(), Ok(()));
+            fresh.close(0u32.into(), b"");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn client_without_stop_retires_host_session_at_the_stop_budget() {
+    use portchime::forward::STOP_RETIRE;
+
+    timeout(Duration::from_secs(120), async {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let pair = Pair::new().await;
+        let service = pair.service(listener.local_addr().unwrap());
+        let conn = pair.serve(service.clone()).await;
+
+        let mut receivers = Vec::new();
+        let mut completed = 0usize;
+        for _ in 0..10_000 {
+            let Ok((mut tx, mut rx)) = conn.open_bi().await else {
+                break;
+            };
+            if tx.write_all(&request()).await.is_err() {
+                break;
+            }
+            let mut status = [0; 5];
+            if rx.read_exact(&mut status).await.is_err() || status != [0; 5] {
+                break;
+            }
+            let (mut target, _) = listener.accept().await.unwrap();
+            tx.reset(1u32.into()).unwrap();
+            expect_reset(&mut target).await;
+            receivers.push(rx);
+            completed += 1;
+        }
+        assert_eq!(completed, STOP_RETIRE);
+        let closed = timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("host did not close retiring connection");
+        assert!(matches!(
+            closed,
+            iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                if c.error_code == 2u32.into() && c.reason.as_ref() == b"budget"
+        ));
+        drop(receivers);
+
+        // Explicit new session works cleanly after retirement.
+        let fresh = pair.serve(service).await;
+        let (mut tx, mut rx, mut target) = open(&fresh, &listener).await;
+        tx.write_all(b"z").await.unwrap();
+        tx.finish().unwrap();
+        assert_eq!(target.read_u8().await.unwrap(), b'z');
+        assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+        target.write_all(b"y").await.unwrap();
+        target.shutdown().await.unwrap();
+        assert_eq!(rx.read_to_end(16).await.unwrap(), b"y");
+        fresh.close(0u32.into(), b"");
     })
     .await
     .unwrap();

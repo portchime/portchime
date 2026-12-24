@@ -65,6 +65,49 @@ After `release.yml` is on `main`, [add a Trusted Publisher](https://crates.io/cr
 
 [Trusted Publishing](https://crates.io/docs/trusted-publishing) uses OpenID Connect (OIDC), so leave `CARGO_REGISTRY_TOKEN` unset. After the first successful publication, consider requiring Trusted Publishing in the crate settings to disable API token publishing.
 
+## Signed macOS Trial
+
+The [local trial script](ci/trial-macos.sh) signs the macOS executable and checks profile access across two builds without publishing a release. The Release workflow only signs a build when publishing from `main`.
+
+1. On each Mac, run `mkdir -m 700 "$HOME/pc-trial"` in Terminal to give the trial its own configuration and profile. If the directory exists, choose an unused name and substitute it throughout. Use SSH only for the transfer because a remote shell may have a locked login Keychain.
+2. On the build Mac, start from a clean checkout of the **integrated remote alpha**. The packaging branch alone lacks the [two-Mac guide](README.md#connecting-two-macs) and the `open --also` option needed to revoke one service while the other stays open through a relay. From the repository root, run `rustup run 1.100.1 cargo fetch --locked` so that packaging can run offline. To check the builds without accessing the Keychain, run `bash ci/trial-macos.sh`. This is optional because signing repeats the build.
+3. **Only the owner should run** `bash ci/trial-macos.sh --sign`. The script uses the local Seeded Solutions LLC Developer ID Application identity, the release identifier (`com.portchime.cli`), the hardened runtime, and Apple's timestamp service. Note that macOS may ask for permission to sign each build. The script does not export the key, submit the executable for notarization, or publish anything.
+4. Wait for the second build to open the first build's identity without a prompt. The first build uses a different optimization level so that the two executables have distinct code hashes. The script removes the disposable profile, Keychain, and signed copy of the first build. Note that the check covers profile access with the same signing identity. Pairing and forwarding are tested on the two Macs.
+5. Record the commit, Git tree ID, and executable SHA-256 digest printed together on success. Signing the Git commits can change their IDs. Compare `git rev-parse 'HEAD^{tree}'` on the final commit with the trial tree ID to verify that the tracked files still match. Stop if the script fails. It moves an earlier signed trial out of the way before rebuilding so that a failed run cannot leave an old file at the transfer path.
+6. On the build Mac, replace `other-mac` with the trusted SSH destination and copy the same signed file to both trial directories.
+
+   ```sh
+   install -m 700 target/dist/portchime-trial "$HOME/pc-trial/portchime"
+   scp "$HOME/pc-trial/portchime" other-mac:pc-trial/portchime
+   ```
+
+7. In Terminal on each Mac, compare the digest with step 5 and verify the signature. Stop if either check fails.
+
+   ```sh
+   cd "$HOME/pc-trial"
+   shasum -a 256 ./portchime
+   codesign --verify --strict ./portchime
+   ```
+
+8. Start at [Connecting Two Macs](README.md#connecting-two-macs). In **every terminal**, run `cd "$HOME/pc-trial"` and replace `portchime` at the start of each command with `./portchime --profile "$HOME/pc-trial/profile"` (e.g. `./portchime --profile "$HOME/pc-trial/profile" host setup`). This selects the verified executable even if another version is installed and avoids reusing an unsigned build's Keychain identity.
+
+### Optional Trial Notarization
+
+If [Gatekeeper](https://support.apple.com/en-us/102445) requires notarization, leave the Mac's security settings in place. The owner can submit just the signed trial to Apple without publishing a release. If the `portchime-notarization` Keychain profile does not exist, the owner can run `xcrun notarytool store-credentials portchime-notarization` and follow the prompts to save the credentials locally.
+
+From the repository root on the build Mac, submit a fresh ZIP so that only this executable goes to Apple. Check for `Accepted` and a successful ticket check before repeating step 6. The signed file stays unchanged because Apple publishes the ticket online.
+
+```sh
+(
+    set -e
+    cd target/dist
+    archive=$(mktemp -d)/portchime-trial.zip
+    zip -j -X "$archive" portchime-trial
+    xcrun notarytool submit "$archive" --keychain-profile portchime-notarization --wait
+    codesign --verify --strict --check-notarization portchime-trial
+)
+```
+
 ## Publishing a Release
 
 1. Review the scheduled release PR. To prepare a release outside the schedule, select [Actions > Release > Run workflow](https://github.com/portchime/portchime/actions/workflows/release.yml) on `main` and leave `retry_tag` blank. This skips the schedule and title filter. If the crate has no unpublished changes, release-plz may have no PR to open.
@@ -82,7 +125,11 @@ The [packaging script](ci/package.sh) checks the contents of the crate, installs
 | Linux x86-64 | `x86_64-unknown-linux-musl` | `portchime-linux-x86_64` |
 | macOS ARM64 | `aarch64-apple-darwin` | `portchime-macos-arm64` |
 
-The Linux binary uses musl to avoid a dependency on the runner's version of glibc. To reproduce a build on the corresponding platform, run `rustup target add <target>`, `cargo fetch --locked`, and `bash ci/package.sh <target>` from the repository root. The script writes the executable and the output of `--licenses` to `target/dist`. Note that local packaging does not require Apple credentials.
+The macOS download enables `desktop` for pairing and forwarding. Packaging checks the commands and rejects dynamic libraries outside `/System/Library/` and `/usr/lib/` so that the signed executable can run with library validation enabled. The Linux download and the default crate stay offline because a Linux desktop build also requires D-Bus and OpenSSL. Linux uses musl to avoid a dependency on the runner's version of glibc.
+
+Both downloads embed the same `LICENSES.txt` so that the single published file can be checked against either executable. Separate lists would require two release assets and duplicate the notices for shared crates. The [notice generator](ci/licenses.py) resolves each target with its own features and labels each dependency by platform. The [contributing guide](CONTRIBUTING.md#release-licenses) explains when to update the notices. Note that packaging compares the output of `--licenses`, including the dependency versions, with the lockfile in the extracted crate.
+
+To reproduce a build on the corresponding platform, run `rustup target add <target>`, `cargo fetch --locked`, and `bash ci/package.sh <target>` from the repository root. The script writes the executable and the output of `--licenses` to `target/dist`. Note that local packaging does not require Apple credentials.
 
 Both builds run from the same merge commit with read-only repository access. A separate macOS job runs the [signing script](ci/sign-macos.sh) so that the build and test processes have no access to the Apple credentials. The script signs the tested executable as `com.portchime.cli` with the hardened runtime and a secure timestamp. Apple accepts ZIP files for [notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/), so the script submits a temporary ZIP containing only the signed executable.
 

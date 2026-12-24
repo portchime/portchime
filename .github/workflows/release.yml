@@ -169,6 +169,9 @@ jobs:
           codesign --verify --strict --check-notarization "$binary"
           "$binary" --version | diff -u - <(echo "portchime ${TAG#v}")
           "$binary" --licenses | cmp - "$RUNNER_TEMP/unsigned/LICENSES.txt"
+          "$binary" pair --help > /dev/null
+          "$binary" open --help > /dev/null
+          "$binary" host run --help | grep -- '--relay'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-aarch64-apple-darwin

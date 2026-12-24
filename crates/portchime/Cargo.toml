@@ -12,6 +12,9 @@ categories = ["command-line-utilities"]
 include = ["build.rs", "src/**/*.rs", "tests/**/*.rs", "LICENSE", "THIRD-PARTY.txt", "MUSL-COPYRIGHT"]
 
 [features]
+# Only ci/relay needs to trust an ephemeral loopback certificate.
+relay-tests = ["network"]
+desktop = ["host", "network"]
 host = [
     "dep:base64",
     "dep:core-foundation",
@@ -27,6 +30,10 @@ host = [
     "tokio?/signal",
 ]
 network = ["dep:iroh", "dep:iroh-relay", "dep:noq", "dep:rustls", "dep:socket2", "dep:tokio", "dep:tokio-rustls", "nix?/process", "nix?/term"]
+
+[[test]]
+name = "grants"
+required-features = ["desktop"]
 
 [[test]]
 name = "forward"

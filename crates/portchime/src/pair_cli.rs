@@ -14,7 +14,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, &'static str>;
-const TERMINAL: &str = "pairing requires a private foreground terminal";
+const TERMINAL: &str = "this command requires a private foreground terminal";
 const INTERRUPTED: &str = "pairing interrupted. Check both devices before trying again";
 
 #[derive(Subcommand)]
@@ -63,14 +63,7 @@ pub(super) fn run(command: PairCommand, directory: &Path) -> Result<()> {
         println!("Invitation cancelled.");
         return Ok(());
     }
-    let mut tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|_| TERMINAL)?;
-    if tcgetpgrp(&tty).map_err(|_| TERMINAL)? != getpgrp() {
-        return Err(TERMINAL);
-    }
+    let mut tty = terminal()?;
 
     if let PairCommand::Invite { bind } = command {
         let text = pairing::invite(directory, bind)?;
@@ -80,7 +73,7 @@ pub(super) fn run(command: PairCommand, directory: &Path) -> Result<()> {
         // Force black modules on a white background for dark terminal themes.
         return writeln!(
             tty,
-            "Private invitation. Expires in two minutes.\n\x1b[30;107m{}\x1b[0m\n{}\nEnter the invitation in 'pair join' on the other device. Then run 'pair approve' here, or 'pair cancel' to stop.",
+            "Private invitation. Expires in ten minutes. Transfer only from this trusted display or over a private, authenticated channel.\n\x1b[30;107m{}\x1b[0m\n{}\nEnter the invitation in 'pair join' on the other device. Then run 'pair approve' here, or 'pair cancel' to stop.",
             image.as_str(),
             text.as_str()
         )
@@ -93,22 +86,7 @@ pub(super) fn run(command: PairCommand, directory: &Path) -> Result<()> {
         .build()
         .map_err(|_| "could not start pairing")?
         .block_on(async {
-            // Handle termination while echo is disabled so the prompt guard can restore it.
-            let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| TERMINAL)?;
-            let mut terminate = signal(SignalKind::terminate()).map_err(|_| TERMINAL)?;
-            let mut hangup = signal(SignalKind::hangup()).map_err(|_| TERMINAL)?;
-            let mut quit = signal(SignalKind::quit()).map_err(|_| TERMINAL)?;
-            let mut suspend =
-                signal(SignalKind::from_raw(nix::libc::SIGTSTP)).map_err(|_| TERMINAL)?;
-            let cancelled = async {
-                tokio::select! {
-                    _ = interrupt.recv() => (),
-                    _ = terminate.recv() => (),
-                    _ = hangup.recv() => (),
-                    _ = quit.recv() => (),
-                    _ = suspend.recv() => (),
-                }
-            };
+            let cancelled = cancellation()?;
             tokio::pin!(cancelled);
             let mut pending = tokio::select! {
                 biased;
@@ -134,8 +112,42 @@ pub(super) fn run(command: PairCommand, directory: &Path) -> Result<()> {
                     .map_err(|_| TERMINAL)?;
             }
             pending.confirm_until(matches, cancelled).await?;
-            writeln!(tty, "Paired. No services granted.").map_err(|_| TERMINAL)
+            writeln!(tty, "Paired. No services granted.").map_err(|_| TERMINAL)?;
+            #[cfg(feature = "desktop")]
+            writeln!(tty, "Existing grants are unchanged on retry. Check host status.").map_err(|_| TERMINAL)?;
+            Ok(())
         })
+}
+
+pub(super) fn terminal() -> Result<File> {
+    let tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| TERMINAL)?;
+    if tcgetpgrp(&tty).map_err(|_| TERMINAL)? != getpgrp() {
+        return Err(TERMINAL);
+    }
+
+    Ok(tty)
+}
+
+pub(super) fn cancellation() -> Result<impl Future<Output = ()>> {
+    // Handle termination while echo is disabled so the prompt guard can restore it.
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| TERMINAL)?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(|_| TERMINAL)?;
+    let mut hangup = signal(SignalKind::hangup()).map_err(|_| TERMINAL)?;
+    let mut quit = signal(SignalKind::quit()).map_err(|_| TERMINAL)?;
+    let mut suspend = signal(SignalKind::from_raw(nix::libc::SIGTSTP)).map_err(|_| TERMINAL)?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => (),
+            _ = terminate.recv() => (),
+            _ = hangup.recv() => (),
+            _ = quit.recv() => (),
+            _ = suspend.recv() => (),
+        }
+    })
 }
 
 fn confirms(input: &str, code: &str) -> bool {
@@ -156,6 +168,7 @@ async fn begin(
             host,
             label,
         } => {
+            writeln!(tty, "Use only an invitation received directly from the trusted host or over a private, authenticated channel.").map_err(|_| TERMINAL)?;
             let text = prompt(tty, "Enter the invitation (input hidden) ").await?;
             writeln!(tty, "Verifying the invited host...").map_err(|_| TERMINAL)?;
             #[cfg(target_os = "macos")]
@@ -189,7 +202,7 @@ impl Drop for RestoreTerminal<'_> {
     }
 }
 
-async fn prompt(mut tty: &File, message: &str) -> Result<Zeroizing<String>> {
+pub(super) async fn prompt(mut tty: &File, message: &str) -> Result<Zeroizing<String>> {
     let original = tcgetattr(tty).map_err(|_| TERMINAL)?;
     let mut hidden = original.clone();
     let echo = LocalFlags::ECHO | LocalFlags::ECHONL;

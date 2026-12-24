@@ -3,7 +3,11 @@
 #[cfg(all(feature = "host", not(any(target_os = "linux", target_os = "macos"))))]
 compile_error!("The host feature requires macOS or Linux.");
 
+#[cfg(feature = "desktop")]
+pub mod client;
 mod config;
+#[cfg(feature = "desktop")]
+mod policy;
 #[cfg(feature = "network")]
 mod protocol;
 pub use config::read_services;
@@ -65,6 +69,13 @@ fn yaml_string(Tagged(value, tag): Tagged<String>) -> Result<String, &'static st
     }
 }
 
+pub(crate) fn valid_service_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Parses the YAML `services` mapping and returns each service's loopback address
 /// and TCP port, ordered by service name.
 ///
@@ -121,11 +132,7 @@ pub fn parse_services(source: &str) -> Result<BTreeMap<String, SocketAddr>, Stri
 
     let mut endpoints = BTreeMap::new();
     for (name, destination) in services {
-        if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if !valid_service_name(&name) {
             return Err("use ASCII letters, digits, '-' or '_' in service names, starting with a letter or digit".into());
         }
         let destination = yaml_string(destination)?;

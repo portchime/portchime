@@ -20,7 +20,7 @@ use crate::host::{InvitationCode, PrivateCode};
 use crate::state::Result;
 use crate::transport::valid_ip;
 
-pub(crate) const LIFETIME: Duration = Duration::from_secs(120);
+pub(crate) const LIFETIME: Duration = Duration::from_secs(600);
 pub(crate) const INVALID: &str = "invalid invitation or unexpected host address";
 pub(crate) const EXPIRED: &str =
     "invitation expired or clocks disagree. Check both clocks and request a new invitation";
@@ -230,10 +230,10 @@ mod tests {
 
     #[test]
     fn clock_skew_and_sleep_cannot_extend_a_claim() {
-        assert_eq!(remaining(1000, 850), Ok(LIFETIME));
+        assert_eq!(remaining(2000, 1350), Ok(LIFETIME));
         assert_eq!(remaining(1000, 950), Ok(Duration::from_secs(50)));
         assert_eq!(remaining(1000, 1000), Err(EXPIRED));
-        assert_eq!(remaining(1000, 700), Err(EXPIRED));
+        assert_eq!(remaining(2000, 700), Err(EXPIRED));
         let token = local();
         let start = token.deadline - LIFETIME;
         assert!(token.live_at(start, token.expires - 1));

@@ -431,8 +431,16 @@ impl Confirmation {
                         result = timeout_at(self.deadline, guest.complete()) => match result {
                             // Confirm may already have reached the host. A local
                             // deadline cannot tell us whether the write committed.
-                            Err(_) => (Err(CLIENT_EXPIRED), Reason::Expired as u32),
-                            Ok(Ok(())) => (Ok(()), CLIENT_SAVED),
+                            Err(_) => {
+                                #[cfg(test)]
+                                deadline::client_expired();
+                                (Err(CLIENT_EXPIRED), Reason::Expired as u32)
+                            },
+                            Ok(Ok(())) => {
+                                #[cfg(test)]
+                                deadline::record(deadline::Event::ClientSaved);
+                                (Ok(()), CLIENT_SAVED)
+                            },
                             Ok(Err(CLIENT_STORAGE)) => (Err(CLIENT_STORAGE), CLIENT_FAILED),
                             Ok(Err(error)) => (Err(error), 0),
                         },
@@ -460,9 +468,84 @@ impl Guest {
         if !matches!(self.recv.read_to_end(1).await.as_deref(), Ok([COMPLETE])) {
             return Err(close_reason(&self.connection).map_or(INCOMPLETE, Reason::message));
         }
+        #[cfg(test)]
+        deadline::record(deadline::Event::Received(Instant::now()));
         self.profile
             .state
             .save_peer(self.connection.remote_id().as_bytes(), &self.label)
             .map_err(|_| CLIENT_STORAGE)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod deadline {
+    use std::sync::Arc;
+
+    use tokio::sync::{Notify, mpsc};
+
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        Armed,
+        Open,
+        ProxyForwarding(bool),
+        Confirm,
+        Approved,
+        Committed,
+        OwnerNotified,
+        Paused,
+        ClientExpired,
+        Released,
+        Writing,
+        Received(Instant),
+        ClientSaved,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Probe {
+        pub events: mpsc::UnboundedSender<Event>,
+        pub release: Option<Arc<Notify>>,
+    }
+
+    // Scope observations to the two futures for this invitation. Other
+    // pairings in the same test process must neither wait nor signal.
+    tokio::task_local!(pub(crate) static PROBE: Probe);
+
+    pub(crate) fn record(event: Event) {
+        let _ = PROBE.try_with(|probe| probe.events.send(event).unwrap());
+    }
+
+    pub(crate) async fn observe_host<T>(probe: Option<Probe>, serve: impl Future<Output = T>) -> T {
+        let Some(probe) = probe else {
+            return serve.await;
+        };
+        let armed = probe.release.is_some();
+        PROBE
+            .scope(probe, async {
+                record(if armed { Event::Armed } else { Event::Open });
+                serve.await
+            })
+            .await
+    }
+
+    pub(crate) fn client_expired() {
+        record(Event::ClientExpired);
+        let _ = PROBE.try_with(|probe| {
+            if let Some(release) = &probe.release {
+                release.notify_one();
+            }
+        });
+    }
+
+    pub(crate) async fn before_complete() {
+        if let Ok(Some(release)) = PROBE.try_with(|probe| probe.release.clone()) {
+            record(Event::Paused);
+            // Bound the wait on the host runtime even if the client task stalls.
+            timeout(Duration::from_secs(5), release.notified())
+                .await
+                .expect("host timed out waiting for the Complete barrier release");
+            record(Event::Released);
+        }
     }
 }

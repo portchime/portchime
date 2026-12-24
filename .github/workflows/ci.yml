@@ -48,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        features: [default, network, host, 'host,network']
+        features: [default, network, host, 'host,network', desktop]
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -86,7 +86,7 @@ jobs:
         run: cargo fetch --locked
 
       - name: Install native dependencies for the Linux host
-        if: contains(matrix.features, 'host') && runner.os == 'Linux'
+        if: (contains(matrix.features, 'host') || matrix.features == 'desktop') && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
@@ -111,18 +111,44 @@ jobs:
           cargo clippy --workspace --all-targets --frozen "${flags[@]}" -- -D warnings
           cargo test --workspace --frozen "${flags[@]}"
 
+      - name: Build the CLI for the loopback checks
+        if: matrix.features == 'desktop' || (matrix.features == 'host,network' && runner.os == 'Linux')
+        run: cargo build --frozen -p portchime --features '${{ matrix.features }}'
+
       - name: Pair two CLI profiles with a disposable Secret Service
-        if: matrix.features == 'host,network' && runner.os == 'Linux'
+        if: (matrix.features == 'host,network' || matrix.features == 'desktop') && runner.os == 'Linux'
         run: |
           sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
-          cargo build --frozen -p portchime --features host,network
           python3 -B ci/pairing.py target/debug/portchime
+
+      - name: Exercise grant, forward, revoke, and unpair with two services
+        id: desktop
+        if: matrix.features == 'desktop'
+        run: python3 -B ci/desktop.py target/debug/portchime
+
+      - name: Verify target closure and HTTP continuity with the independent lab
+        if: matrix.features == 'desktop'
+        run: |
+          python3 -B -m unittest discover -s lab/desktop
+          python3 -B -m lab.desktop.run target/debug/portchime
+
+      - name: Rehearse both physical roles on loopback
+        if: ${{ !cancelled() && steps.desktop.outcome == 'success' }}
+        run: |
+          python3 -B -m unittest discover -s lab/physical
+          python3 -B lab/physical/rehearse.py --exe target/debug/portchime
 
       - name: Exercise the private relay separately to isolate server features
         if: matrix.features == 'network' || matrix.extra == 'network'
         run: |
           cargo clippy --frozen -p portchime-relay-tests --features relay --all-targets -- -D warnings
           cargo test --frozen -p portchime-relay-tests --features relay
+
+      - name: Revoke one of two relayed services and reconnect the other
+        if: matrix.features == 'desktop'
+        run: |
+          cargo clippy --frozen -p portchime-relay-tests --features relay-sessions --all-targets -- -D warnings
+          cargo test --frozen -p portchime-relay-tests --features relay-sessions
 
       - name: Check the unpublished forward with two loopback processes
         if: matrix.features == 'network' || matrix.extra == 'network'

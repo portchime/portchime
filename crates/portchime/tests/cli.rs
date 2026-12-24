@@ -32,7 +32,13 @@ fn licenses_are_available_offline_without_a_configuration() {
     assert!(text.contains(include_str!("../MUSL-COPYRIGHT")));
     assert!(text.contains("Copyright © WHATWG"));
     assert!(text.contains("granit-parser modification notice"));
-    assert!(!text.contains("iroh v"));
+    assert!(text.contains("[macOS] iroh v"));
+    assert!(text.contains("[Linux, macOS] clap v"));
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("[Linux") && line.contains("] iroh"))
+    );
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 

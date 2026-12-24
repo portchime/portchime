@@ -14,6 +14,8 @@ const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const LOCAL: SocketAddr = SocketAddr::new(IP, 0);
 const LIMIT: Duration = Duration::from_secs(10);
 
+type StoredPeer = ([u8; 32], String);
+
 // Real profiles, locks, local administration, and transport with an in-memory
 // seed provider. Tests must never access the developer's system key store.
 #[derive(Clone)]
@@ -51,15 +53,25 @@ impl Device {
         Connection::open(self.dir.join("host.sqlite")).unwrap()
     }
 
-    fn peers(&self) -> Vec<([u8; 32], String)> {
+    fn peers(&self) -> Vec<StoredPeer> {
+        self.pairing_state().0
+    }
+
+    fn pairing_state(&self) -> (Vec<StoredPeer>, Option<i64>) {
         let db = self.db();
-        assert!(!db.table_exists(None, "grants").unwrap());
-        db.prepare("SELECT public_key, label FROM peers WHERE approved_at > 0")
+        let grants = db.table_exists(None, "grants").unwrap().then(|| {
+            db.query_row("SELECT count(*) FROM grants", [], |row| row.get(0))
+                .unwrap()
+        });
+        assert_eq!(grants, cfg!(feature = "desktop").then_some(0));
+        let peers = db
+            .prepare("SELECT public_key, label FROM peers WHERE approved_at > 0")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
+            .unwrap();
+        (peers, grants)
     }
 }
 
@@ -104,6 +116,10 @@ impl Lab {
     }
 
     fn run_for(&mut self, lifetime: Duration) {
+        self.run_with(|server| server.lifetime = lifetime);
+    }
+
+    fn run_with(&mut self, configure: impl FnOnce(&mut crate::pairing::Server)) {
         let mut host = Host::open(
             &self.host.dir,
             &self.root.path().join("web.yml"),
@@ -111,7 +127,7 @@ impl Lab {
             catalog,
         )
         .unwrap();
-        host.pairing.lifetime = lifetime;
+        configure(&mut host.pairing);
         self.worker = Some(thread::spawn(move || host.serve()));
     }
 
@@ -906,24 +922,87 @@ async fn guest_dropped_before_approval_cannot_leave_an_approvable_code() {
 
 #[tokio::test]
 async fn client_deadline_after_confirm_reports_expiry_without_guessing_the_host_write() {
-    for commit in [false, true] {
-        timeout(LIMIT, async {
+    use crate::pairing::deadline::{Event, Event::*, PROBE, Probe};
+    use crate::protocol::pairing::Reason;
+    use tokio::sync::{mpsc, oneshot};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        NoApproval,
+        WithholdComplete,
+        BarrierOnly,
+        DeliverComplete,
+    }
+    use Case::*;
+
+    // Keep the receiver outside the watchdog so a panic or timeout still
+    // reports the last observed event, including a missing acknowledgment.
+    struct Trace {
+        case: Case,
+        pending: mpsc::UnboundedReceiver<Event>,
+        events: Vec<Event>,
+    }
+
+    impl Trace {
+        async fn expect(&mut self, expected: Event) {
+            self.events.push(self.pending.recv().await.unwrap());
+            assert_eq!(self.events.last(), Some(&expected));
+        }
+
+        fn drain(&mut self) {
+            while let Ok(event) = self.pending.try_recv() {
+                self.events.push(event);
+            }
+        }
+    }
+
+    impl Drop for Trace {
+        fn drop(&mut self) {
+            self.drain();
+            let line = format!("{:?} - {:?}", self.case, self.events);
+            eprintln!("{line}");
+        }
+    }
+
+    for case in [NoApproval, WithholdComplete, BarrierOnly, DeliverComplete] {
+        let (events, pending) = mpsc::unbounded_channel();
+        let mut trace = Trace {
+            case,
+            pending,
+            events: Vec::new(),
+        };
+        let result = timeout(LIMIT, async {
+            let deliver = case == DeliverComplete;
+            let forward = matches!(case, BarrierOnly | DeliverComplete);
+            let probe = Probe {
+                events,
+                release: (!deliver).then(Default::default),
+            };
             let mut lab = Lab::new();
+            lab.stop();
+            lab.run_with(|server| server.deadline_probe = Some(probe.clone()));
             let mut token = lab.issue();
+            trace.expect(if deliver { Open } else { Armed }).await;
+
             let address = token.address;
             let proxy = tokio::net::UdpSocket::bind(LOCAL).await.unwrap();
             token.address = proxy.local_addr().unwrap();
-            let (cut, mut cut_rx) = tokio::sync::oneshot::channel();
-            // Forward Confirm and the client's final close. Withhold Complete so
-            // that only the host knows whether both approvals reached storage.
+            let (cut, mut cut_rx) = oneshot::channel();
+            let ack = probe.events.clone();
+            // BarrierOnly keeps both directions open to check that withholding
+            // Complete does not depend on which path the transport chooses.
             let relay = tokio::spawn(async move {
                 let mut client = None;
+                let mut ack = Some(ack);
                 let mut forward = true;
                 let mut packet = [0; 65536];
                 loop {
                     tokio::select! {
                         biased;
-                        _ = &mut cut_rx, if forward => forward = false,
+                        result = &mut cut_rx, if ack.is_some() => {
+                            forward = result.unwrap();
+                            ack.take().unwrap().send(ProxyForwarding(forward)).unwrap();
+                        }
                         received = proxy.recv_from(&mut packet) => {
                             let (n, source) = received.unwrap();
                             if source != address {
@@ -945,39 +1024,127 @@ async fn client_deadline_after_confirm_reports_expiry_without_guessing_the_host_
             )
             .unwrap();
             assert!(owner.code() == guest.code());
-            cut.send(()).unwrap();
-            let host = async {
-                if commit {
-                    owner.confirm(true).await.unwrap_err()
-                } else {
-                    owner.interrupted().await
-                }
+            cut.send(forward).unwrap();
+            trace.expect(ProxyForwarding(forward)).await;
+
+            // Report each result as it arrives, even if the other future stalls.
+            // The results contain only fixed diagnostics, never comparison codes.
+            let client = async {
+                let result = PROBE.scope(probe, guest.confirm(true)).await;
+                eprintln!("{case:?} - client report {result:?}");
+                result
             };
-            let (guest, host) = tokio::join!(guest.confirm(true), host);
-            let message = guest.unwrap_err();
-            assert!(
-                message.contains("expired") && message.contains("unconfirmed"),
-                "{message}"
-            );
-            let expected = if commit { "saved" } else { "expired" };
-            assert!(host.contains(expected), "{host}");
-            for _ in 0..2 {
-                assert!(cancel(&lab.host.dir).unwrap_err().contains(expected));
+            let host = async {
+                // Even without host approval the claim must reach Confirm.
+                trace.expect(Confirm).await;
+                let result = if case == NoApproval {
+                    Err(owner.interrupted().await)
+                } else {
+                    owner.confirm(true).await
+                };
+                eprintln!("{case:?} - host report {result:?}");
+                result
+            };
+            let (client, host) = tokio::join!(client, host);
+            if deliver {
+                client.unwrap();
+                host.unwrap();
+            } else {
+                let message = client.unwrap_err();
                 assert!(
-                    approve(&lab.host.dir, "phone")
-                        .await
-                        .is_err_and(|e| e.contains(expected))
+                    message.contains("expired while waiting for completion"),
+                    "{message}"
+                );
+                assert!(message.contains("host save is unconfirmed"), "{message}");
+                let message = host.unwrap_err();
+                if case == NoApproval {
+                    assert_eq!(message, Reason::Expired.message());
+                } else {
+                    assert!(message.contains("host saved the peer"), "{message}");
+                    assert!(
+                        message.contains("Delivery and client save are unconfirmed"),
+                        "{message}"
+                    );
+                }
+            }
+            let expected = match case {
+                NoApproval => Reason::Expired.message(),
+                WithholdComplete | BarrierOnly => "Delivery and client save are unconfirmed",
+                DeliverComplete => "client reported saving the host",
+            };
+            for _ in 0..2 {
+                let cancelled = cancel(&lab.host.dir);
+                let approval = approve(&lab.host.dir, "phone").await.map(|_| ());
+                assert!(
+                    cancelled.is_err_and(|e| e.contains(expected))
+                        && approval.is_err_and(|e| e.contains(expected)),
+                    "{case:?} - expected {expected}, cancel={cancelled:?}, approve={approval:?}"
                 );
             }
             relay.abort();
+            assert!(relay.await.unwrap_err().is_cancelled());
             lab.stop();
+
+            trace.drain();
+            let remaining = &trace.events[3..];
+            match case {
+                NoApproval => assert_eq!(remaining, [ClientExpired]),
+                WithholdComplete | BarrierOnly => assert_eq!(
+                    remaining,
+                    [
+                        Approved,
+                        Committed,
+                        OwnerNotified,
+                        Paused,
+                        ClientExpired,
+                        Released,
+                        Writing
+                    ]
+                ),
+                DeliverComplete => {
+                    let [
+                        Approved,
+                        Committed,
+                        OwnerNotified,
+                        Writing,
+                        Received(at),
+                        ClientSaved,
+                    ] = remaining
+                    else {
+                        panic!("incomplete delivery trace");
+                    };
+                    assert!(*at < deadline);
+                    eprintln!(
+                        "Complete received {:?} before the client deadline",
+                        deadline - *at
+                    );
+                }
+            }
+
             lab.run();
             lab.stop();
-            assert_eq!(lab.host.peers().len(), usize::from(commit));
-            assert!(lab.client.peers().is_empty());
+            drop(lab.client.client());
+            let (host, host_grants) = lab.host.pairing_state();
+            let (client, client_grants) = lab.client.pairing_state();
+            assert_eq!(host.len(), usize::from(case != NoApproval));
+            assert_eq!(client.len(), usize::from(deliver));
+            if case != NoApproval {
+                assert!(host == [(*lab.client.key.public().as_bytes(), "phone".into())]);
+            }
+            if deliver {
+                assert!(client == [(*lab.host.key.public().as_bytes(), "laptop".into())]);
+            }
+            (host.len(), client.len(), host_grants, client_grants)
         })
-        .await
-        .unwrap();
+        .await;
+        drop(trace);
+        let (host, client, host_grants, client_grants) = result.unwrap();
+        let grants = match (host_grants, client_grants) {
+            (Some(h), Some(c)) => format!("grants={h}/{c}"),
+            (None, None) => "grant tables absent".to_owned(),
+            _ => panic!("inconsistent grant schemas"),
+        };
+        eprintln!("{case:?} - reopened peers={host}/{client}, {grants}");
     }
 }
 
@@ -1174,3 +1341,7 @@ fn silent_guest_after_runtime_shutdown_expires_without_trust() {
     lab.stop();
     assert!(lab.host.peers().is_empty() && lab.client.peers().is_empty());
 }
+
+#[cfg(feature = "desktop")]
+#[path = "grant_tests.rs"]
+mod grants;

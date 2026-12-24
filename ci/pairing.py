@@ -3,6 +3,7 @@
 import fcntl
 import os
 import pty
+import random
 import re
 import select
 import signal
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import termios
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 TOKEN = re.compile(rb"(?m)^([A-Za-z0-9_-]{144})\r?$")
@@ -26,6 +27,18 @@ def require(condition, message):
     # Never include process output, terminal contents, or database values in CI errors.
     if not condition:
         raise SystemExit(message)
+
+
+def free_port(kind=socket.SOCK_STREAM):
+    # On macOS, `open` also claims the wildcard. That fails if another user's
+    # process has a connection from the same port, even on another address, and
+    # a check on loopback cannot show it. Stay below the ports that macOS (from
+    # 49152) and Linux (from 32768) assign to connections.
+    for port in random.sample(range(20000, 30000), 20):
+        with socket.socket(socket.AF_INET, kind) as sock, suppress(OSError):
+            sock.bind(("127.0.0.1", port))
+            return port
+    raise SystemExit("No free loopback port")
 
 
 @contextmanager
@@ -93,7 +106,7 @@ class Screen:
     def wait_for(self, marker):
         end = time.monotonic() + LIMIT
         while marker not in self.screen:
-            require(self.read(max(0, end - time.monotonic())), "Missing pairing prompt")
+            require(self.read(max(0, end - time.monotonic())), "Missing terminal prompt")
 
     def enter(self, value):
         flags = termios.tcgetattr(self.master)[3]
@@ -109,21 +122,25 @@ class Screen:
         require(code, "Missing comparison code")
         return code[1]
 
-    def finish(self, success):
+    def collect(self, success):
         # Drain the QR and other pending terminal output while the process exits.
         end = time.monotonic() + LIMIT
         while self.child.poll() is None:
-            require(time.monotonic() < end, "Pairing command timed out")
+            require(time.monotonic() < end, "Terminal command timed out")
             self.read(0.02)
         while self.read(0):
             pass
         stdout, stderr = self.child.communicate(timeout=LIMIT)
         require(termios.tcgetattr(self.master)[3] & termios.ECHO, "Terminal echo stayed off")
+        require(self.child.returncode == (0 if success else 1), "Unexpected terminal exit status")
+        return stdout, stderr
+
+    def finish(self, success):
+        stdout, stderr = self.collect(success)
         require(
             not stdout and not CODE.search(stderr) and not re.search(rb"[\w-]{144}", stderr),
             "Pairing data leaked to redirected output",
         )
-        require(self.child.returncode == (0 if success else 1), "Unexpected pairing exit status")
         require(len(CODE.findall(self.screen)) <= 1, "Comparison input echoed")
         if success:
             require(not stderr, "Unexpected diagnostic on success")
@@ -132,14 +149,18 @@ class Screen:
         return stderr
 
 
-@contextmanager
 def terminal(exe, profile, action, *options):
+    return command_terminal(exe, profile, "pair", action, *options)
+
+
+@contextmanager
+def command_terminal(exe, profile, *arguments):
     master, slave = pty.openpty()
     try:
         # This fixture is single-threaded. Acquire the terminal between setsid and
         # exec so all three standard streams can stay redirected.
         with subprocess.Popen(
-            [exe, "--profile", profile, "pair", action, *options],
+            [exe, "--profile", profile, *arguments],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -158,9 +179,9 @@ def terminal(exe, profile, action, *options):
 
 
 @contextmanager
-def host(exe):
+def host(exe, *options):
     with subprocess.Popen(
-        [exe, "--profile", "server", "host", "run"],
+        [exe, "--profile", "server", "host", "run", *options],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as agent:
@@ -215,7 +236,7 @@ def ceremony(exe, scenario):
             abandoned.child.send_signal(signal.SIGINT)
             abandoned.finish(False)
 
-    options = ["--create-profile"] if scenario == "mismatch" else []
+    options = ["--create-profile"] if scenario in ("mismatch", "first") else []
     with (
         terminal(exe, "server", "approve") as owner,
         terminal(exe, "client", "join", *options) as guest,
@@ -256,9 +277,10 @@ def ceremony(exe, scenario):
         else:
             guest.enter(host_code)
             owner.enter(client_code)
-        guest_result = guest.finish(scenario == "retry")
-        owner_result = owner.finish(scenario == "retry")
-        if scenario != "retry":
+        success = scenario in ("first", "retry")
+        guest_result = guest.finish(success)
+        owner_result = owner.finish(success)
+        if not success:
             expected = b"declined" if scenario == "mismatch" else b"cancelled"
             require(expected in guest_result and expected in owner_result, "Wrong comparison outcome")
         if scenario == "signal":
@@ -266,6 +288,7 @@ def ceremony(exe, scenario):
         require(tokens[0] not in guest.screen, "Invitation input echoed")
         if scenario == "retry":
             late_cancel(exe, b"already completed")
+        if success:
             require(
                 SUCCESS in owner.screen and SUCCESS in guest.screen,
                 "One or both terminals omitted pairing success",
@@ -276,10 +299,14 @@ def records(profile):
     with closing(sqlite3.connect(f"file:{profile}/host.sqlite?mode=ro", uri=True)) as db:
         key = db.execute("SELECT public_key FROM profile").fetchone()[0]
         peers = db.execute("SELECT public_key, label, approved_at FROM peers").fetchall()
-        require(
-            not db.execute("SELECT 1 FROM sqlite_master WHERE name='grants'").fetchone(),
-            "Unexpected grants table",
-        )
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 4:
+            require(not db.execute("SELECT 1 FROM grants").fetchone(), "Unexpected grant")
+        else:
+            require(
+                version == 3 and not db.execute("SELECT 1 FROM sqlite_master WHERE name='grants'").fetchone(),
+                "Unexpected pairing schema",
+            )
         return key, peers
 
 
