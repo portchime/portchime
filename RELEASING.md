@@ -32,7 +32,7 @@ Dependabot uses `chore(deps)` for routine updates. For a security fix, change th
 4. Create the [GitHub environments](https://github.com/portchime/portchime/settings/environments) `release-pr`, `macos-signing`, and `crates-io`. For each environment, choose **Selected branches and tags** and add only the **Branch** rule `main`. This limits access to the protected branch. Leave required reviewers unset so that merging the release PR is the only approval.
 5. Generate a private key in the app settings. Store the entire PEM file (including both delimiter lines) as the `RELEASE_APP_PRIVATE_KEY` environment secret in **`release-pr` only**. Keep the key out of the repository. The `crates-io` environment needs no secrets.
 6. Create an active [tag ruleset](https://github.com/portchime/portchime/settings/rules) targeting `v*`. Enable **Restrict updates** and **Restrict deletions** to preserve published versions. Leave **Restrict creations** off so that the workflow can create tags.
-7. Once the **Release policy** check has passed on a PR, add it to the required GitHub Actions checks in `default-branch-protection`. Keep the three existing checks, squash merging, and the PR title as the default squash commit title.
+7. Once the **CI** and **Release policy** checks have passed on a PR, add both to the required GitHub Actions checks in `default-branch-protection`. Require branches to be up to date before merging because CI does not run again on `main`. Keep squash merging and the PR title as the default squash commit title.
 
 ### macOS Signing & Notarization
 
@@ -127,7 +127,7 @@ The [packaging script](ci/package.sh) checks the contents of the crate, installs
 
 The macOS download enables `desktop` for pairing and forwarding. Packaging checks the commands and rejects dynamic libraries outside `/System/Library/` and `/usr/lib/` so that the signed executable can run with library validation enabled. The Linux download and the default crate stay offline because a Linux desktop build also requires D-Bus and OpenSSL. Linux uses musl to avoid a dependency on the runner's version of glibc.
 
-Both downloads embed the same `LICENSES.txt` so that the single published file can be checked against either executable. Separate lists would require two release assets and duplicate the notices for shared crates. The [notice generator](ci/licenses.py) resolves each target with its own features and labels each dependency by platform. After a dependency change, run `python3 ci/licenses.py > crates/portchime/THIRD-PARTY.txt` and review the differences. Note that packaging repeats the comparison using the lockfile in the extracted crate.
+Both downloads embed the same `LICENSES.txt` so that the single published file can be checked against either executable. Separate lists would require two release assets and duplicate the notices for shared crates. The [notice generator](ci/licenses.py) resolves each target with its own features and labels each dependency by platform. The [contributing guide](CONTRIBUTING.md#release-licenses) explains when to update the notices. Note that packaging compares the output of `--licenses`, including the dependency versions, with the lockfile in the extracted crate.
 
 To reproduce a build on the corresponding platform, run `rustup target add <target>`, `cargo fetch --locked`, and `bash ci/package.sh <target>` from the repository root. The script writes the executable and the output of `--licenses` to `target/dist`. Note that local packaging does not require Apple credentials.
 

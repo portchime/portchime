@@ -7,6 +7,10 @@ export CARGO_NET_OFFLINE=true
 dist="$PWD/target/dist"
 licenses="$PWD/ci/licenses.py"
 
+# The notices follow the workspace lockfile. The lockfile in the published crate
+# is a subset, so a crate that is ambiguous here may not be ambiguous there.
+python3 "$licenses" | diff -u crates/portchime/THIRD-PARTY.txt -
+
 package=(cargo package --locked -p portchime --target-dir "$work/target")
 if [[ -z ${CI:-} ]]; then
     # Skip the extra debug build locally. The release install below always
@@ -35,6 +39,7 @@ $name/LICENSE
 $name/MUSL-COPYRIGHT
 $name/README.md
 $name/THIRD-PARTY.txt
+$name/build.rs
 $name/src/client/mod.rs
 $name/src/config.rs
 $name/src/desktop_cli.rs
@@ -89,9 +94,6 @@ if git["sha1"] != sys.argv[1] or git.get("dirty"):
     raise SystemExit("The packaged source does not match the trial commit")
 CHECK
 fi
-# Check the lockfile in the published crate, which Cargo resolves separately.
-(cd source && python3 "$licenses") > notices
-diff -u source/THIRD-PARTY.txt notices
 install=(cargo install --locked --path source --root "$work/install" --target-dir "$work/build")
 creator=
 target=${1:-}
@@ -146,13 +148,15 @@ fi
 cli=("$@" "$executable")
 "${cli[@]}" --version | diff -u - <(echo "portchime ${name#portchime-}")
 "${cli[@]}" --licenses > LICENSES.txt
+# The build adds versions to the reviewed notices. Compare them with the lockfile
+# in the published crate, which Cargo resolves separately.
 {
-    cat source/THIRD-PARTY.txt
+    (cd source && python3 "$licenses" --versions)
     printf '\nmusl (Linux only)\n\n'
     cat source/MUSL-COPYRIGHT
     printf '\n'
     cat source/LICENSE
-} | cmp - LICENSES.txt
+} | diff -u - LICENSES.txt
 if [[ $target == aarch64-apple-darwin ]]; then
     "${cli[@]}" pair --help > /dev/null
     "${cli[@]}" open --help > /dev/null

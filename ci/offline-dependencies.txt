@@ -1,6 +1,5 @@
 annotate-snippets
 anstyle
-arraydeque
 autocfg
 cfg-if
 clap

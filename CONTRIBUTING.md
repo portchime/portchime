@@ -4,7 +4,7 @@ Portchime uses pull requests (PRs) to review changes, test the packaged command-
 
 ## Development Setup
 
-1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The release policy tests also require Python 3.11 or later to read the Cargo manifests. The release tests use Bash, OpenSSL, `jq`, `shasum`, `sha256sum`, `zip`, and `unzip` to exercise signing and publication without Apple or GitHub credentials.
+1. Install [rustup](https://rustup.rs/) so that the repository can select the Rust version, Clippy, and rustfmt specified in [rust-toolchain.toml](rust-toolchain.toml). The policy tests require Python 3.11 or later to read the Cargo manifests. The release tests use Bash, OpenSSL, `jq`, `shasum`, `sha256sum`, `zip`, and `unzip` to exercise signing and publication without Apple or GitHub credentials.
 2. Create a branch from the latest `main` so that the changes can be reviewed independently. Use a fork if you do not have write access to the repository.
 3. From the repository root, run `cargo fetch --locked` to download the dependencies recorded in `Cargo.lock`. Note that Cargo applies a [three-day minimum age](.cargo/config.toml) when selecting new dependency versions.
 4. Run `cargo run --locked -p portchime -- --help` to verify the build and review the available commands without installing the CLI.
@@ -25,13 +25,22 @@ bash ci/package.sh
 
 The [packaging check](ci/package.sh) compares the contents of the crate with the expected file list. If a file needs to ship with Portchime, include it in the expected list and verify that the [package manifest](crates/portchime/Cargo.toml) includes it. Explain why the file is needed in the PR.
 
+### Dependency Updates
+
+[Dependabot](.github/dependabot.yml) checks Cargo and GitHub Actions weekly and the Rust toolchain daily. Patch and minor Cargo updates arrive in two PRs so that each group can be tested once: one for cryptography, TLS, and key storage, and one for everything else. An update with breaking changes gets its own PR. Note that the three-day cooldown and the groups apply to version updates only, so a security fix arrives separately.
+
+- After reviewing an update, select **Enable auto-merge** so that the PR merges once the required checks pass. If another PR merges first, select **Update branch** because the ruleset requires each PR to be tested with the latest `main`.
+- For a security fix, follow the [release schedule](RELEASING.md#release-schedule) so that the squash title triggers a release.
+- The required **CI** check combines the dependency audit and the full Linux and macOS build matrix.
+- GitHub cancels a job when no macOS runner is available. The [retry workflow](.github/workflows/retry-runners.yml) checks for these jobs every 30 minutes and tries again for about a day. Note that a test or policy failure in the same run requires investigation, so the workflow leaves that run alone.
+
 ### Release Licenses
 
-Both downloads embed the same notices so that `portchime --licenses` works offline. The [notice generator](ci/licenses.py) reads the locked dependencies for both release targets. The list excludes build tools, tests, and optional features because the release executables use the default features.
+Both downloads embed the same notices so that `portchime --licenses` works offline. The [notice generator](ci/licenses.py) reads the locked dependencies for both release targets and labels each one with the downloads that include it. The macOS executable enables the `desktop` feature, while the Linux executable uses the default features. The list excludes build tools and tests because neither executable contains them. The [build script](crates/portchime/build.rs) adds the version of each dependency from the lockfile, so a version update alone does not change the notices under review. Note that a crate with several locked versions keeps its compatible range (e.g. `base64 v0.22`) because the lockfile does not show which version the executable uses.
 
-1. After a dependency change, run `python3 ci/licenses.py > crates/portchime/THIRD-PARTY.txt` and review the diff. Include any additional notices required by the dependency so that they accompany the executable.
+1. When a dependency is added or removed, or its license changes, run `python3 ci/licenses.py > crates/portchime/THIRD-PARTY.txt` and review the diff. Include any additional notices required by the dependency so that they accompany the executable.
 2. When updating Rust, check the version of musl used by the [Rust toolchain](https://github.com/rust-lang/rust/blob/1.100.1/src/ci/docker/scripts/musl.sh). The Linux executable links musl statically, so [MUSL-COPYRIGHT](crates/portchime/MUSL-COPYRIGHT) contains the [upstream notices for musl 1.2.5](https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT?h=v1.2.5).
-3. Run `bash ci/package.sh` to verify that the notices match the dependencies in the packaged crate. Note that `LICENSES.txt` covers the precompiled downloads. Builds with additional features may require additional notices.
+3. Run `bash ci/package.sh` to verify that the notices and the versions reported by the CLI match the dependencies in the packaged crate. Note that `LICENSES.txt` covers the precompiled downloads. Builds with additional features may require additional notices.
 
 ## Pull Request Titles
 

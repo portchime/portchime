@@ -1,0 +1,51 @@
+name: Retry missing runners
+
+# GitHub cancels a job after about 15 minutes when no hosted macOS runner is
+# available. A shortage can last for hours, so try again later rather than
+# immediately. Delete this workflow once the shortage ends:
+# https://github.com/orgs/community/discussions/211885
+on:
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: retry-runners
+
+jobs:
+  retry:
+    name: Retry open PRs
+    if: github.repository == 'portchime/portchime'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Rerun CI jobs that never received a runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: repos/${{ github.repository }}
+        run: |
+          # A PR that is behind main must run its checks again anyway, so skip it.
+          gh api "$REPO/pulls?state=open&per_page=100" \
+            --jq '.[] | select(.base.sha == env.GITHUB_SHA) | "\(.number) \(.head.sha)"' |
+          while read -r number sha; do
+            # GitHub limits a run to 50 reruns. Stop after about a day.
+            run=$(gh api "$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=1" \
+              --jq '.workflow_runs[] | select(.conclusion == "failure" and .run_attempt < 48).id')
+            [[ $run ]] || continue
+            # Any other failure needs investigation, so leave the whole run alone.
+            # The CI job only reports the results of the others.
+            missing=$(gh api "$REPO/actions/runs/$run/jobs?per_page=100" --jq '
+              [.jobs[] | select(.name != "CI" and .conclusion != "success")]
+              | length > 0 and all(.conclusion == "cancelled" and (.steps | length) == 0)')
+            if [[ $missing == true ]]; then
+              echo "Retrying PR #$number"
+              gh api --method POST "$REPO/actions/runs/$run/rerun-failed-jobs" --silent ||
+                echo "::warning::Could not retry PR #$number"
+            fi
+          done

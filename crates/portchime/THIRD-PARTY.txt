@@ -4,251 +4,226 @@ Portchime and the Rust standard library are distributed under Apache-2.0.
 Each dependency lists the downloads that include it.
 Additional notices and the Apache license follow.
 
-[macOS] aead v0.6.1 - MIT OR Apache-2.0
-[macOS] aes v0.9.4 - MIT OR Apache-2.0
-[macOS] aes-gcm v0.11.1 - Apache-2.0 OR MIT
-[Linux, macOS] annotate-snippets v0.12.18 - MIT OR Apache-2.0
-[Linux, macOS] anstyle v1.0.15 - MIT OR Apache-2.0
-[macOS] arc-swap v1.9.5 - MIT OR Apache-2.0
-[Linux, macOS] arraydeque v0.5.1 - MIT/Apache-2.0
-[macOS] arrayvec v0.7.9 - MIT OR Apache-2.0
-[macOS] atomic-waker v1.1.2 - Apache-2.0 OR MIT
-[macOS] aws-lc-rs v1.19.0 - ISC AND (Apache-2.0 OR ISC)
-[macOS] aws-lc-sys v0.47.0 - ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)
-[macOS] backon v1.7.0 - Apache-2.0
-[macOS] base16ct v1.0.0 - Apache-2.0 OR MIT
-[macOS] base64 v0.22.1 - MIT OR Apache-2.0
-[macOS] base64 v0.23.1 - MIT OR Apache-2.0
-[macOS] base64ct v1.8.3 - Apache-2.0 OR MIT
-[macOS] bitflags v2.13.2 - MIT OR Apache-2.0
-[macOS] blake3 v1.8.9 - CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
-[macOS] block-buffer v0.12.2 - MIT OR Apache-2.0
-[macOS] block2 v0.6.2 - MIT
-[macOS] bytes v1.12.2 - MIT
-[Linux, macOS] cfg-if v1.0.5 - MIT OR Apache-2.0
-[macOS] chacha20 v0.10.2 - MIT OR Apache-2.0
-[macOS] cipher v0.5.2 - MIT OR Apache-2.0
-[Linux, macOS] clap v4.6.10 - MIT OR Apache-2.0
-[Linux, macOS] clap_builder v4.6.10 - MIT OR Apache-2.0
-[Linux, macOS] clap_lex v1.1.2 - MIT OR Apache-2.0
-[macOS] cmov v0.5.4 - Apache-2.0 OR MIT
-[macOS] cobs v0.3.0 - MIT OR Apache-2.0
-[macOS] const-oid v0.10.3 - Apache-2.0 OR MIT
-[macOS] constant_time_eq v0.6.2 - CC0-1.0 OR MIT-0 OR Apache-2.0
-[macOS] cordyceps v0.3.5 - MIT
-[macOS] core-foundation v0.10.1 - MIT OR Apache-2.0
-[macOS] core-foundation-sys v0.8.7 - MIT OR Apache-2.0
-[Linux] core_detect v1.0.0 - MIT/Apache-2.0
-[macOS] cpubits v0.1.1 - MIT OR Apache-2.0
-[macOS] cpufeatures v0.3.2 - MIT OR Apache-2.0
-[macOS] crypto-common v0.2.2 - MIT OR Apache-2.0
-[macOS] ctr v0.10.1 - MIT OR Apache-2.0
-[macOS] ctutils v0.4.9 - Apache-2.0 OR MIT
-[macOS] curve25519-dalek v5.1.0 - BSD-3-Clause
-[macOS] data-encoding v2.11.1 - MIT
-[macOS] data-encoding-macro v0.1.21 - MIT
-[macOS] der v0.8.3 - Apache-2.0 OR MIT
-[macOS] deranged v0.5.9 - MIT OR Apache-2.0
-[macOS] derive_more v2.1.1 - MIT
-[macOS] diatomic-waker v0.2.3 - MIT OR Apache-2.0
-[macOS] digest v0.11.3 - MIT OR Apache-2.0
-[macOS] dispatch2 v0.3.1 - Zlib OR Apache-2.0 OR MIT
-[macOS] ed25519 v3.0.0 - Apache-2.0 OR MIT
-[macOS] ed25519-compact v2.6.1 - MIT
-[macOS] ed25519-dalek v3.0.0 - BSD-3-Clause
-[Linux, macOS] encoding_rs v0.8.44 - (Apache-2.0 OR MIT) AND BSD-3-Clause
-[Linux, macOS] encoding_rs_io v0.1.8 - MIT OR Apache-2.0
-[macOS] equivalent v1.0.3 - Apache-2.0 OR MIT
-[macOS] errno v0.3.15 - MIT OR Apache-2.0
-[macOS] fallible-iterator v0.3.0 - MIT/Apache-2.0
-[macOS] fallible-streaming-iterator v0.1.9 - MIT/Apache-2.0
-[macOS] fastrand v2.5.0 - Apache-2.0 OR MIT
-[macOS] fixedbitset v0.5.9 - MIT OR Apache-2.0
-[macOS] fnv v1.0.7 - Apache-2.0 / MIT
-[macOS] foldhash v0.2.0 - Zlib
-[macOS] form_urlencoded v1.2.3 - MIT OR Apache-2.0
-[macOS] futures-buffered v0.2.14 - MIT
-[macOS] futures-channel v0.3.34 - MIT OR Apache-2.0
-[macOS] futures-core v0.3.34 - MIT OR Apache-2.0
-[macOS] futures-io v0.3.34 - MIT OR Apache-2.0
-[macOS] futures-lite v2.7.0 - Apache-2.0 OR MIT
-[macOS] futures-sink v0.3.34 - MIT OR Apache-2.0
-[macOS] futures-task v0.3.34 - MIT OR Apache-2.0
-[macOS] futures-util v0.3.34 - MIT OR Apache-2.0
-[macOS] getrandom v0.4.4 - MIT OR Apache-2.0
-[macOS] ghash v0.6.0 - Apache-2.0 OR MIT
-[Linux, macOS] granit-parser v3.0.1 - MIT OR Apache-2.0
-[macOS] h2 v0.4.21 - MIT
-[macOS] hashbrown v0.17.2 - MIT OR Apache-2.0
-[macOS] http v1.6.0 - MIT OR Apache-2.0
-[macOS] http-body v1.1.0 - MIT
-[macOS] http-body-util v0.1.5 - MIT
-[macOS] httparse v1.10.1 - MIT OR Apache-2.0
-[macOS] httpdate v1.0.3 - MIT OR Apache-2.0
-[macOS] hybrid-array v0.4.16 - MIT OR Apache-2.0
-[macOS] hyper v1.13.1 - MIT
-[macOS] hyper-rustls v0.27.10 - Apache-2.0 OR ISC OR MIT
-[macOS] hyper-util v0.1.22 - MIT
-[macOS] icu_collections v2.4.0 - Unicode-3.0
-[macOS] icu_locale_core v2.4.0 - Unicode-3.0
-[macOS] icu_normalizer v2.4.0 - Unicode-3.0
-[macOS] icu_normalizer_data v2.4.0 - Unicode-3.0
-[macOS] icu_properties v2.4.0 - Unicode-3.0
-[macOS] icu_properties_data v2.4.0 - Unicode-3.0
-[macOS] icu_provider v2.4.0 - Unicode-3.0
-[macOS] identity-hash v0.1.0 - Apache-2.0 OR MIT
-[macOS] idna v1.1.0 - MIT OR Apache-2.0
-[macOS] idna_adapter v1.2.2 - Apache-2.0 OR MIT
-[macOS] indexmap v2.15.0 - Apache-2.0 OR MIT
-[macOS] inout v0.2.6 - MIT OR Apache-2.0
-[macOS] ipnet v2.12.3 - MIT OR Apache-2.0
-[macOS] iroh v1.7.0 - MIT OR Apache-2.0
-[macOS] iroh-base v1.7.0 - MIT OR Apache-2.0
-[macOS] iroh-dns v1.7.0 - MIT OR Apache-2.0
-[macOS] iroh-metrics v1.0.3 - MIT OR Apache-2.0
-[macOS] iroh-relay v1.7.0 - MIT OR Apache-2.0
-[macOS] itoa v1.0.19 - MIT OR Apache-2.0
-[macOS] libc v0.2.191 - MIT OR Apache-2.0
-[macOS] libsqlite3-sys v0.41.0 - MIT
-[macOS] litemap v0.8.3 - Unicode-3.0
-[macOS] log v0.4.35 - MIT OR Apache-2.0
-[macOS] lru v0.18.5 - MIT
-[macOS] lru v0.19.2 - MIT
-[macOS] lru-slab v0.1.3 - MIT OR Apache-2.0 OR Zlib
-[macOS] mac-addr v0.3.0 - MIT
-[macOS] memchr v2.8.4 - Unlicense OR MIT
-[macOS] memoffset v0.9.1 - MIT
-[macOS] mio v1.2.6 - MIT
-[macOS] n0-dns-resolver v0.1.2 - MIT OR Apache-2.0
-[macOS] n0-error v1.0.3 - MIT OR Apache-2.0
-[macOS] n0-future v0.3.2 - MIT OR Apache-2.0
-[macOS] n0-watcher v1.0.1 - MIT OR Apache-2.0
-[macOS] netdev v0.48.1 - MIT
-[macOS] netwatch v0.20.3 - MIT OR Apache-2.0
-[macOS] nix v0.32.0 - MIT
-[macOS] noq v1.7.0 - MIT OR Apache-2.0
-[macOS] noq-proto v1.7.0 - MIT OR Apache-2.0
-[macOS] noq-udp v1.7.0 - MIT OR Apache-2.0
-[macOS] num-conv v0.2.2 - MIT OR Apache-2.0
-[Linux, macOS] num-traits v0.2.19 - MIT OR Apache-2.0
-[macOS] num_enum v0.7.6 - BSD-3-Clause OR MIT OR Apache-2.0
-[macOS] objc2 v0.6.5 - MIT
-[macOS] objc2-core-foundation v0.3.2 - Zlib OR Apache-2.0 OR MIT
-[macOS] objc2-encode v4.1.0 - MIT
-[macOS] objc2-system-configuration v0.3.2 - Zlib OR Apache-2.0 OR MIT
-[macOS] once_cell v1.21.4 - MIT OR Apache-2.0
-[macOS] papaya v0.2.5 - MIT
-[macOS] parking v2.2.1 - Apache-2.0 OR MIT
-[macOS] pem-rfc7468 v1.0.0 - Apache-2.0 OR MIT
-[macOS] percent-encoding v2.3.2 - MIT OR Apache-2.0
-[macOS] pin-project v1.2.0 - Apache-2.0 OR MIT
-[macOS] pin-project-lite v0.2.19 - Apache-2.0 OR MIT
-[macOS] pkcs8 v0.11.0 - Apache-2.0 OR MIT
-[macOS] plist v1.10.5 - MIT
-[macOS] polyval v0.7.3 - Apache-2.0 OR MIT
-[macOS] portable-atomic v1.15.0 - Apache-2.0 OR MIT
-[macOS] postcard v1.2.0 - MIT OR Apache-2.0
-[macOS] potential_utf v0.1.6 - Unicode-3.0
-[macOS] powerfmt v0.2.1 - MIT OR Apache-2.0
-[macOS] qrcode v0.15.0 - MIT OR Apache-2.0
-[macOS] quick-xml v0.42.0 - MIT
-[macOS] rand v0.10.5 - MIT OR Apache-2.0
-[macOS] rand_core v0.10.1 - MIT OR Apache-2.0
-[macOS] rand_pcg v0.10.3 - MIT OR Apache-2.0
-[macOS] reqwest v0.13.5 - MIT OR Apache-2.0
-[macOS] rusqlite v0.44.0 - MIT
-[macOS] rustc-hash v2.1.4 - Apache-2.0 OR MIT
-[macOS] rustls v0.23.49 - Apache-2.0 OR ISC OR MIT
-[macOS] rustls-pki-types v1.16.0 - MIT OR Apache-2.0
-[macOS] rustls-platform-verifier v0.7.1 - MIT OR Apache-2.0
-[macOS] rustls-webpki v0.103.17 - ISC
-[macOS] ryu v1.0.23 - Apache-2.0 OR BSL-1.0
-[Linux, macOS] scopeguard v1.2.0 - MIT OR Apache-2.0
-[macOS] security-framework v3.7.0 - MIT OR Apache-2.0
-[macOS] security-framework-sys v2.17.0 - MIT OR Apache-2.0
-[macOS] seize v0.5.1 - MIT
-[macOS] serde v1.0.230 - MIT OR Apache-2.0
-[Linux, macOS] serde-saphyr v3.0.0 - MIT OR Apache-2.0
-[macOS] serde_bytes v0.11.19 - MIT OR Apache-2.0
-[Linux, macOS] serde_core v1.0.230 - MIT OR Apache-2.0
-[macOS] serdect v0.4.3 - Apache-2.0 OR MIT
-[macOS] sha1_smol v1.0.1 - BSD-3-Clause
-[macOS] sha2 v0.11.3 - MIT OR Apache-2.0
-[macOS] signal-hook-registry v1.4.9 - MIT OR Apache-2.0
-[macOS] signature v3.0.0 - Apache-2.0 OR MIT
-[Linux, macOS] simdutf8 v0.1.5 - MIT OR Apache-2.0
-[macOS] simple-dns v0.13.1 - MIT
-[macOS] slab v0.4.12 - MIT
-[macOS] slotmap v1.1.1 - Zlib
-[Linux, macOS] smallvec v1.16.6 - MIT OR Apache-2.0
-[macOS] socket2 v0.6.6 - MIT OR Apache-2.0
-[macOS] spin v0.10.1 - MIT
-[macOS] spki v0.8.1 - Apache-2.0 OR MIT
-[macOS] stable_deref_trait v1.2.1 - MIT OR Apache-2.0
-[macOS] strum v0.28.0 - MIT
-[macOS] subtle v2.6.1 - BSD-3-Clause
-[macOS] sync_wrapper v1.0.3 - Apache-2.0
-[macOS] system-configuration v0.8.0 - MIT OR Apache-2.0
-[macOS] system-configuration-sys v0.6.0 - MIT OR Apache-2.0
-[macOS] thiserror v2.0.21 - MIT OR Apache-2.0
-[macOS] time v0.3.55 - MIT OR Apache-2.0
-[macOS] time-core v0.1.9 - MIT OR Apache-2.0
-[macOS] tinystr v0.8.5 - Unicode-3.0
-[macOS] tinyvec v1.13.3 - Zlib OR Apache-2.0 OR MIT
-[macOS] tokio v1.54.1 - MIT
-[macOS] tokio-rustls v0.26.6 - MIT OR Apache-2.0
-[macOS] tokio-stream v0.1.19 - MIT
-[macOS] tokio-util v0.7.20 - MIT
-[macOS] tokio-websockets v0.13.3 - MIT
-[macOS] tower v0.5.3 - MIT
-[macOS] tower-http v0.6.11 - MIT
-[macOS] tower-layer v0.3.3 - MIT
-[macOS] tower-service v0.3.3 - MIT
-[macOS] tracing v0.1.44 - MIT
-[macOS] tracing-core v0.1.36 - MIT
-[macOS] try-lock v0.2.5 - MIT
-[macOS] typenum v1.20.1 - MIT OR Apache-2.0
-[Linux, macOS] unicode-width v0.2.3 - MIT OR Apache-2.0
-[macOS] universal-hash v0.6.1 - MIT OR Apache-2.0
-[macOS] untrusted v0.9.0 - ISC
-[macOS] url v2.5.9 - MIT OR Apache-2.0
-[macOS] utf8_iter v1.1.0 - Apache-2.0 OR MIT
-[macOS] utf_types v1.0.0 - Apache-2.0 OR MIT
-[macOS] want v0.3.2 - MIT
-[macOS] webpki-roots v1.0.12 - CDLA-Permissive-2.0
-[macOS] writeable v0.6.4 - Unicode-3.0
-[macOS] yoke v0.8.4 - Unicode-3.0
-[macOS] zerofrom v0.1.8 - Unicode-3.0
-[macOS] zeroize v1.9.2 - Apache-2.0 OR MIT
-[macOS] zerotrie v0.2.5 - Unicode-3.0
-[macOS] zerovec v0.11.9 - Unicode-3.0
+[macOS] aead - MIT OR Apache-2.0
+[macOS] aes - MIT OR Apache-2.0
+[macOS] aes-gcm - Apache-2.0 OR MIT
+[Linux, macOS] annotate-snippets - MIT OR Apache-2.0
+[Linux, macOS] anstyle - MIT OR Apache-2.0
+[macOS] arc-swap - MIT OR Apache-2.0
+[macOS] arrayvec - MIT OR Apache-2.0
+[macOS] atomic-waker - Apache-2.0 OR MIT
+[macOS] aws-lc-rs - ISC AND (Apache-2.0 OR ISC)
+[macOS] aws-lc-sys - ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)
+[macOS] backon - Apache-2.0
+[macOS] base16ct - Apache-2.0 OR MIT
+[macOS] base64 v0.22 - MIT OR Apache-2.0
+[macOS] base64 v0.23 - MIT OR Apache-2.0
+[macOS] base64ct - Apache-2.0 OR MIT
+[macOS] bitflags - MIT OR Apache-2.0
+[macOS] blake3 - CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
+[macOS] block-buffer - MIT OR Apache-2.0
+[macOS] block2 - MIT
+[macOS] bytes - MIT
+[Linux, macOS] cfg-if - MIT OR Apache-2.0
+[macOS] chacha20 - MIT OR Apache-2.0
+[macOS] cipher - MIT OR Apache-2.0
+[Linux, macOS] clap - MIT OR Apache-2.0
+[Linux, macOS] clap_builder - MIT OR Apache-2.0
+[Linux, macOS] clap_lex - MIT OR Apache-2.0
+[macOS] cmov - Apache-2.0 OR MIT
+[macOS] cobs - MIT OR Apache-2.0
+[macOS] const-oid - Apache-2.0 OR MIT
+[macOS] constant_time_eq - CC0-1.0 OR MIT-0 OR Apache-2.0
+[macOS] cordyceps - MIT
+[macOS] core-foundation - MIT OR Apache-2.0
+[macOS] core-foundation-sys - MIT OR Apache-2.0
+[Linux] core_detect - MIT/Apache-2.0
+[macOS] cpubits - MIT OR Apache-2.0
+[macOS] cpufeatures - MIT OR Apache-2.0
+[macOS] crypto-common - MIT OR Apache-2.0
+[macOS] ctr - MIT OR Apache-2.0
+[macOS] ctutils - Apache-2.0 OR MIT
+[macOS] curve25519-dalek - BSD-3-Clause
+[macOS] data-encoding - MIT
+[macOS] data-encoding-macro - MIT
+[macOS] der - Apache-2.0 OR MIT
+[macOS] deranged - MIT OR Apache-2.0
+[macOS] derive_more - MIT
+[macOS] diatomic-waker - MIT OR Apache-2.0
+[macOS] digest - MIT OR Apache-2.0
+[macOS] dispatch2 - Zlib OR Apache-2.0 OR MIT
+[macOS] ed25519 - Apache-2.0 OR MIT
+[macOS] ed25519-compact - MIT
+[macOS] ed25519-dalek - BSD-3-Clause
+[Linux, macOS] encoding_rs - (Apache-2.0 OR MIT) AND BSD-3-Clause
+[Linux, macOS] encoding_rs_io - MIT OR Apache-2.0
+[macOS] equivalent - Apache-2.0 OR MIT
+[macOS] errno - MIT OR Apache-2.0
+[macOS] fallible-iterator - MIT/Apache-2.0
+[macOS] fallible-streaming-iterator - MIT/Apache-2.0
+[macOS] fastrand - Apache-2.0 OR MIT
+[macOS] fixedbitset - MIT OR Apache-2.0
+[macOS] fnv - Apache-2.0 / MIT
+[macOS] foldhash - Zlib
+[macOS] form_urlencoded - MIT OR Apache-2.0
+[macOS] futures-buffered - MIT
+[macOS] futures-channel - MIT OR Apache-2.0
+[macOS] futures-core - MIT OR Apache-2.0
+[macOS] futures-io - MIT OR Apache-2.0
+[macOS] futures-lite - Apache-2.0 OR MIT
+[macOS] futures-sink - MIT OR Apache-2.0
+[macOS] futures-task - MIT OR Apache-2.0
+[macOS] futures-util - MIT OR Apache-2.0
+[macOS] getrandom v0.4 - MIT OR Apache-2.0
+[macOS] ghash - Apache-2.0 OR MIT
+[Linux, macOS] granit-parser - MIT OR Apache-2.0
+[macOS] h2 - MIT
+[macOS] hashbrown v0.17 - MIT OR Apache-2.0
+[macOS] http - MIT OR Apache-2.0
+[macOS] http-body - MIT
+[macOS] http-body-util - MIT
+[macOS] httparse - MIT OR Apache-2.0
+[macOS] httpdate - MIT OR Apache-2.0
+[macOS] hybrid-array - MIT OR Apache-2.0
+[macOS] hyper - MIT
+[macOS] hyper-rustls - Apache-2.0 OR ISC OR MIT
+[macOS] hyper-util - MIT
+[macOS] icu_collections - Unicode-3.0
+[macOS] icu_locale_core - Unicode-3.0
+[macOS] icu_normalizer - Unicode-3.0
+[macOS] icu_normalizer_data - Unicode-3.0
+[macOS] icu_properties - Unicode-3.0
+[macOS] icu_properties_data - Unicode-3.0
+[macOS] icu_provider - Unicode-3.0
+[macOS] identity-hash - Apache-2.0 OR MIT
+[macOS] idna - MIT OR Apache-2.0
+[macOS] idna_adapter - Apache-2.0 OR MIT
+[macOS] indexmap - Apache-2.0 OR MIT
+[macOS] inout - MIT OR Apache-2.0
+[macOS] ipnet - MIT OR Apache-2.0
+[macOS] iroh - MIT OR Apache-2.0
+[macOS] iroh-base - MIT OR Apache-2.0
+[macOS] iroh-dns - MIT OR Apache-2.0
+[macOS] iroh-metrics - MIT OR Apache-2.0
+[macOS] iroh-relay - MIT OR Apache-2.0
+[macOS] itoa - MIT OR Apache-2.0
+[macOS] libc - MIT OR Apache-2.0
+[macOS] libsqlite3-sys - MIT
+[macOS] litemap - Unicode-3.0
+[macOS] log - MIT OR Apache-2.0
+[macOS] lru v0.18 - MIT
+[macOS] lru v0.19 - MIT
+[macOS] lru-slab - MIT OR Apache-2.0 OR Zlib
+[macOS] mac-addr - MIT
+[macOS] memchr - Unlicense OR MIT
+[macOS] memoffset - MIT
+[macOS] mio - MIT
+[macOS] n0-dns-resolver - MIT OR Apache-2.0
+[macOS] n0-error - MIT OR Apache-2.0
+[macOS] n0-future - MIT OR Apache-2.0
+[macOS] n0-watcher - MIT OR Apache-2.0
+[macOS] netdev - MIT
+[macOS] netwatch - MIT OR Apache-2.0
+[macOS] nix - MIT
+[macOS] noq - MIT OR Apache-2.0
+[macOS] noq-proto - MIT OR Apache-2.0
+[macOS] noq-udp - MIT OR Apache-2.0
+[macOS] num-conv - MIT OR Apache-2.0
+[Linux, macOS] num-traits - MIT OR Apache-2.0
+[macOS] num_enum - BSD-3-Clause OR MIT OR Apache-2.0
+[macOS] objc2 - MIT
+[macOS] objc2-core-foundation - Zlib OR Apache-2.0 OR MIT
+[macOS] objc2-encode - MIT
+[macOS] objc2-system-configuration - Zlib OR Apache-2.0 OR MIT
+[macOS] once_cell - MIT OR Apache-2.0
+[macOS] papaya - MIT
+[macOS] parking - Apache-2.0 OR MIT
+[macOS] pem-rfc7468 - Apache-2.0 OR MIT
+[macOS] percent-encoding - MIT OR Apache-2.0
+[macOS] pin-project - Apache-2.0 OR MIT
+[macOS] pin-project-lite - Apache-2.0 OR MIT
+[macOS] pkcs8 - Apache-2.0 OR MIT
+[macOS] plist - MIT
+[macOS] polyval - Apache-2.0 OR MIT
+[macOS] portable-atomic - Apache-2.0 OR MIT
+[macOS] postcard - MIT OR Apache-2.0
+[macOS] potential_utf - Unicode-3.0
+[macOS] powerfmt - MIT OR Apache-2.0
+[macOS] qrcode - MIT OR Apache-2.0
+[macOS] quick-xml - MIT
+[macOS] rand - MIT OR Apache-2.0
+[macOS] rand_core - MIT OR Apache-2.0
+[macOS] rand_pcg - MIT OR Apache-2.0
+[macOS] reqwest - MIT OR Apache-2.0
+[macOS] rusqlite - MIT
+[macOS] rustc-hash - Apache-2.0 OR MIT
+[macOS] rustls - Apache-2.0 OR ISC OR MIT
+[macOS] rustls-pki-types - MIT OR Apache-2.0
+[macOS] rustls-platform-verifier - MIT OR Apache-2.0
+[macOS] rustls-webpki - ISC
+[macOS] ryu - Apache-2.0 OR BSL-1.0
+[Linux, macOS] scopeguard - MIT OR Apache-2.0
+[macOS] security-framework - MIT OR Apache-2.0
+[macOS] security-framework-sys - MIT OR Apache-2.0
+[macOS] seize - MIT
+[macOS] serde - MIT OR Apache-2.0
+[Linux, macOS] serde-saphyr - MIT OR Apache-2.0
+[macOS] serde_bytes - MIT OR Apache-2.0
+[Linux, macOS] serde_core - MIT OR Apache-2.0
+[macOS] serdect - Apache-2.0 OR MIT
+[macOS] sha1_smol - BSD-3-Clause
+[macOS] sha2 - MIT OR Apache-2.0
+[macOS] signal-hook-registry - MIT OR Apache-2.0
+[macOS] signature - Apache-2.0 OR MIT
+[Linux, macOS] simdutf8 - MIT OR Apache-2.0
+[macOS] simple-dns - MIT
+[macOS] slab - MIT
+[macOS] slotmap - Zlib
+[Linux, macOS] smallvec - MIT OR Apache-2.0
+[macOS] socket2 - MIT OR Apache-2.0
+[macOS] spin - MIT
+[macOS] spki - Apache-2.0 OR MIT
+[macOS] stable_deref_trait - MIT OR Apache-2.0
+[macOS] strum - MIT
+[macOS] subtle - BSD-3-Clause
+[macOS] sync_wrapper - Apache-2.0
+[macOS] system-configuration - MIT OR Apache-2.0
+[macOS] system-configuration-sys - MIT OR Apache-2.0
+[macOS] thiserror v2 - MIT OR Apache-2.0
+[macOS] time - MIT OR Apache-2.0
+[macOS] time-core - MIT OR Apache-2.0
+[macOS] tinystr - Unicode-3.0
+[macOS] tinyvec - Zlib OR Apache-2.0 OR MIT
+[macOS] tokio - MIT
+[macOS] tokio-rustls - MIT OR Apache-2.0
+[macOS] tokio-stream - MIT
+[macOS] tokio-util - MIT
+[macOS] tokio-websockets - MIT
+[macOS] tower - MIT
+[macOS] tower-http - MIT
+[macOS] tower-layer - MIT
+[macOS] tower-service - MIT
+[macOS] tracing - MIT
+[macOS] tracing-core - MIT
+[macOS] try-lock - MIT
+[macOS] typenum - MIT OR Apache-2.0
+[Linux, macOS] unicode-width - MIT OR Apache-2.0
+[macOS] universal-hash - MIT OR Apache-2.0
+[macOS] untrusted - ISC
+[macOS] url - MIT OR Apache-2.0
+[macOS] utf8_iter - Apache-2.0 OR MIT
+[macOS] utf_types - Apache-2.0 OR MIT
+[macOS] want - MIT
+[macOS] webpki-roots - CDLA-Permissive-2.0
+[macOS] writeable - Unicode-3.0
+[macOS] yoke - Unicode-3.0
+[macOS] zerofrom - Unicode-3.0
+[macOS] zeroize - Apache-2.0 OR MIT
+[macOS] zerotrie - Unicode-3.0
+[macOS] zerovec - Unicode-3.0
 
-arraydeque v0.5.1 - LICENSE
-
-The MIT License (MIT)
-
-Copyright (c) 2018 Andy Lok <andylokandy@hotmail.com>
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-atomic-waker v1.1.2 - LICENSE-THIRD-PARTY
-futures-lite v2.7.0 - LICENSE-THIRD-PARTY
+atomic-waker - LICENSE-THIRD-PARTY
+futures-lite - LICENSE-THIRD-PARTY
 
 ===============================================================================
 
@@ -296,7 +271,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-aws-lc-rs v1.19.0 - LICENSE
+aws-lc-rs - LICENSE
 
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC)
 
@@ -501,7 +476,7 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-aws-lc-sys v0.47.0 - LICENSE
+aws-lc-sys - LICENSE
 
 AWS Libcrypto (AWS-LC)
 
@@ -820,7 +795,7 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-aws-lc-sys v0.47.0 - aws-lc/third_party/fiat/LICENSE
+aws-lc-sys - aws-lc/third_party/fiat/LICENSE
 
 The MIT License (MIT)
 
@@ -845,9 +820,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-block2 v0.6.2 - objc2-MIT.txt
-objc2 v0.6.5 - objc2-MIT.txt
-objc2-encode v4.1.0 - objc2-MIT.txt
+block2 - objc2-MIT.txt
+objc2 - objc2-MIT.txt
+objc2-encode - objc2-MIT.txt
 
 MIT License
 
@@ -871,7 +846,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-bytes v1.12.2 - LICENSE
+bytes - LICENSE
 
 Copyright (c) 2018 Carl Lerche
 
@@ -899,7 +874,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-cordyceps v0.3.5 - LICENSE
+cordyceps - LICENSE
 
 MIT License
 
@@ -923,7 +898,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-curve25519-dalek v5.1.0 - LICENSE
+curve25519-dalek - LICENSE
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
@@ -956,8 +931,8 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-data-encoding v2.11.1 - LICENSE
-data-encoding-macro v0.1.21 - LICENSE
+data-encoding - LICENSE
+data-encoding-macro - LICENSE
 
 The MIT License (MIT)
 
@@ -982,7 +957,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-derive_more v2.1.1 - LICENSE
+derive_more - LICENSE
 
 The MIT License (MIT)
 
@@ -1006,7 +981,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-ed25519-compact v2.6.1 - LICENSE
+ed25519-compact - LICENSE
 
 MIT License
 
@@ -1030,7 +1005,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-ed25519-dalek v3.0.0 - LICENSE
+ed25519-dalek - LICENSE
 
 Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
 
@@ -1061,7 +1036,7 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-encoding_rs v0.8.44 - LICENSE-WHATWG
+encoding_rs - LICENSE-WHATWG
 
 Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 
@@ -1090,7 +1065,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-encoding_rs v0.8.44 - COPYRIGHT
+encoding_rs - COPYRIGHT
 
 encoding_rs is copyright Mozilla Foundation.
 
@@ -1110,7 +1085,7 @@ source code, are licensed under the BSD 3-Clause License
 Test code within encoding_rs is dedicated to the Public Domain when so
 designated (see the individual files for PD/CC0-dedicated sections).
 
-foldhash v0.2.0 - LICENSE
+foldhash - LICENSE
 
 Copyright (c) 2024 Orson Peters
 
@@ -1132,7 +1107,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
-futures-buffered v0.2.14 - LICENSE
+futures-buffered - LICENSE
 
 The MIT License (MIT)
 
@@ -1156,7 +1131,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-granit-parser v3.0.1 - LICENSE
+granit-parser - LICENSE
 
 Inherited license notices:
 
@@ -1174,7 +1149,7 @@ Modifications after commit `825edf857426d034954523fed19599635cbb5043` are Copyri
 
 Redistributions of this Work must include all inherited and new license notices, including the notices for Chen Yuheng, Ethiraric, and Bourumir Wyngs.
 
-granit-parser v3.0.1 - .licenses/ChenYuheng-MIT
+granit-parser - .licenses/ChenYuheng-MIT
 
 The MIT License (MIT)
 
@@ -1198,7 +1173,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-granit-parser v3.0.1 - .licenses/Ethiraric-MIT
+granit-parser - .licenses/Ethiraric-MIT
 
 The MIT License (MIT)
 
@@ -1222,7 +1197,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-h2 v0.4.21 - LICENSE
+h2 - LICENSE
 
 Copyright (c) 2017 h2 authors
 
@@ -1250,8 +1225,8 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-http-body v1.1.0 - LICENSE
-http-body-util v0.1.5 - LICENSE
+http-body - LICENSE
+http-body-util - LICENSE
 
 Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors
 
@@ -1279,7 +1254,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-hyper v1.13.1 - LICENSE
+hyper - LICENSE
 
 Copyright (c) 2014-2026 Sean McArthur
 
@@ -1301,7 +1276,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-hyper-util v0.1.22 - LICENSE
+hyper-util - LICENSE
 
 Copyright (c) 2023-2025 Sean McArthur
 
@@ -1323,21 +1298,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-icu_collections v2.4.0 - LICENSE
-icu_locale_core v2.4.0 - LICENSE
-icu_normalizer v2.4.0 - LICENSE
-icu_normalizer_data v2.4.0 - LICENSE
-icu_properties v2.4.0 - LICENSE
-icu_properties_data v2.4.0 - LICENSE
-icu_provider v2.4.0 - LICENSE
-litemap v0.8.3 - LICENSE
-potential_utf v0.1.6 - LICENSE
-tinystr v0.8.5 - LICENSE
-writeable v0.6.4 - LICENSE
-yoke v0.8.4 - LICENSE
-zerofrom v0.1.8 - LICENSE
-zerotrie v0.2.5 - LICENSE
-zerovec v0.11.9 - LICENSE
+icu_collections - LICENSE
+icu_locale_core - LICENSE
+icu_normalizer - LICENSE
+icu_normalizer_data - LICENSE
+icu_properties - LICENSE
+icu_properties_data - LICENSE
+icu_provider - LICENSE
+litemap - LICENSE
+potential_utf - LICENSE
+tinystr - LICENSE
+writeable - LICENSE
+yoke - LICENSE
+zerofrom - LICENSE
+zerotrie - LICENSE
+zerovec - LICENSE
 
 UNICODE LICENSE V3
 
@@ -1386,8 +1361,8 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
-libsqlite3-sys v0.41.0 - LICENSE
-rusqlite v0.44.0 - LICENSE
+libsqlite3-sys - LICENSE
+rusqlite - LICENSE
 
 Copyright (c) 2014 The rusqlite developers
 
@@ -1409,8 +1384,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-lru v0.18.5 - LICENSE
-lru v0.19.2 - LICENSE
+lru v0.18 - LICENSE
+lru v0.19 - LICENSE
 
 MIT License
 
@@ -1434,7 +1409,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-mac-addr v0.3.0 - LICENSE
+mac-addr - LICENSE
 
 MIT License
 
@@ -1458,7 +1433,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-memchr v2.8.4 - LICENSE-MIT
+memchr - LICENSE-MIT
 
 The MIT License (MIT)
 
@@ -1482,7 +1457,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-memoffset v0.9.1 - LICENSE
+memoffset - LICENSE
 
 Copyright (c) 2017 Gilad Naaman
 
@@ -1504,7 +1479,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-mio v1.2.6 - LICENSE
+mio - LICENSE
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -1526,7 +1501,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-netdev v0.48.1 - LICENSE
+netdev - LICENSE
 
 MIT License
 
@@ -1550,7 +1525,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-nix v0.32.0 - LICENSE
+nix - LICENSE
 
 The MIT License (MIT)
 
@@ -1574,7 +1549,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-papaya v0.2.5 - LICENSE.md
+papaya - LICENSE.md
 
 MIT License
 
@@ -1596,7 +1571,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-parking v2.2.1 - LICENSE-THIRD-PARTY
+parking - LICENSE-THIRD-PARTY
 
 ===============================================================================
 
@@ -1608,7 +1583,7 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 option. All files in the project carrying such notice may not be
 copied, modified, or distributed except according to those terms.
 
-plist v1.10.5 - LICENCE
+plist - LICENCE
 
 Copyright (c) 2015 Edward Barnard
 
@@ -1630,7 +1605,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-quick-xml v0.42.0 - LICENSE-MIT.md
+quick-xml - LICENSE-MIT.md
 
 The MIT License (MIT)
 
@@ -1656,7 +1631,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-rand v0.10.5 - COPYRIGHT
+rand - COPYRIGHT
 
 Copyrights in the Rand project are retained by their contributors. No
 copyright assignment is required to contribute to the Rand project.
@@ -1671,7 +1646,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 The Rand project includes code from the Rust project
 published under these same licenses.
 
-rand_core v0.10.1 - COPYRIGHT
+rand_core - COPYRIGHT
 
 Copyrights in the Rand project are retained by their contributors. No
 copyright assignment is required to contribute to the Rand project.
@@ -1683,7 +1658,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
-rand_pcg v0.10.3 - COPYRIGHT
+rand_pcg - COPYRIGHT
 
 Copyrights in the Rand project are retained by their contributors. No
 copyright assignment is required to contribute to the Rand project.
@@ -1698,7 +1673,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 The Rand project includes code from the Rust project
 published under these same licenses.
 
-rustls-webpki v0.103.17 - LICENSE
+rustls-webpki - LICENSE
 
 Except as otherwise noted, this project is licensed under the following
 (ISC-style) terms:
@@ -1720,7 +1695,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 
-seize v0.5.1 - LICENSE
+seize - LICENSE
 
 MIT License
 
@@ -1744,7 +1719,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-sha1_smol v1.0.1 - LICENSE
+sha1_smol - LICENSE
 
 BSD 3-Clause License
 
@@ -1807,7 +1782,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-simple-dns v0.13.1 - LICENSE
+simple-dns - LICENSE
 
 MIT License
 
@@ -1831,7 +1806,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-slab v0.4.12 - LICENSE
+slab - LICENSE
 
 Copyright (c) 2019 Carl Lerche
 
@@ -1859,7 +1834,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-slotmap v1.1.1 - LICENSE
+slotmap - LICENSE
 
 Copyright (c) 2021 Orson Peters <orsonpeters@gmail.com>
 
@@ -1881,8 +1856,8 @@ the following restrictions:
 
  3. This notice may not be removed or altered from any source distribution.
 
-spin v0.10.1 - LICENSE
-tracing-core v0.1.36 - src/spin/LICENSE
+spin - LICENSE
+tracing-core - src/spin/LICENSE
 
 The MIT License (MIT)
 
@@ -1906,7 +1881,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-strum v0.28.0 - LICENSE
+strum - LICENSE
 
 MIT License
 
@@ -1930,7 +1905,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-subtle v2.6.1 - LICENSE
+subtle - LICENSE
 
 Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
 Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
@@ -1962,9 +1937,9 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-tokio v1.54.1 - LICENSE
-tokio-stream v0.1.19 - LICENSE
-tokio-util v0.7.20 - LICENSE
+tokio - LICENSE
+tokio-stream - LICENSE
+tokio-util - LICENSE
 
 MIT License
 
@@ -1988,7 +1963,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-tokio-websockets v0.13.3 - LICENSE
+tokio-websockets - LICENSE
 
 Copyright (c) 2021 Jens Reidel
 
@@ -2010,9 +1985,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-tower v0.5.3 - LICENSE
-tower-layer v0.3.3 - LICENSE
-tower-service v0.3.3 - LICENSE
+tower - LICENSE
+tower-layer - LICENSE
+tower-service - LICENSE
 
 Copyright (c) 2019 Tower Contributors
 
@@ -2040,7 +2015,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-tower-http v0.6.11 - LICENSE
+tower-http - LICENSE
 
 Copyright (c) 2019-2021 Tower Contributors
 
@@ -2068,8 +2043,8 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-tracing v0.1.44 - LICENSE
-tracing-core v0.1.36 - LICENSE
+tracing - LICENSE
+tracing-core - LICENSE
 
 Copyright (c) 2019 Tokio Contributors
 
@@ -2097,7 +2072,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-try-lock v0.2.5 - LICENSE
+try-lock - LICENSE
 
 Copyright (c) 2018-2023 Sean McArthur
 Copyright (c) 2016 Alex Crichton
@@ -2120,7 +2095,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-unicode-width v0.2.3 - COPYRIGHT
+unicode-width - COPYRIGHT
 
 Licensed under the Apache License, Version 2.0
 <LICENSE-APACHE or
@@ -2130,7 +2105,7 @@ at your option. All files in the project carrying such
 notice may not be copied, modified, or distributed except
 according to those terms.
 
-untrusted v0.9.0 - LICENSE.txt
+untrusted - LICENSE.txt
 
 // Copyright 2015-2016 Brian Smith.
 //
@@ -2146,7 +2121,7 @@ untrusted v0.9.0 - LICENSE.txt
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-utf8_iter v1.1.0 - COPYRIGHT
+utf8_iter - COPYRIGHT
 
 Copyright Mozilla Foundation
 
@@ -2191,7 +2166,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
-utf_types v1.0.0 - COPYRIGHT
+utf_types - COPYRIGHT
 
 Copyright Mozilla Foundation
 
@@ -2214,7 +2189,7 @@ limitations under the Licenses.
 Test code is dedicated to the Public Domain when so designated (see
 the individual files for PD/CC0-dedicated sections).
 
-want v0.3.2 - LICENSE
+want - LICENSE
 
 Copyright (c) 2018-2019 Sean McArthur
 
@@ -2236,7 +2211,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-webpki-roots v1.0.12 - LICENSE
+webpki-roots - LICENSE
 
 # Community Data License Agreement - Permissive - Version 2.0
 

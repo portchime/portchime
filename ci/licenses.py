@@ -1,8 +1,10 @@
 """Collect one set of notices for the two release executables, using Cargo's lockfile."""
 
 import json
+import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 # Each invocation needs its own features. A single tree with two targets would
@@ -33,7 +35,6 @@ EXTRA = {
         "MIT OR Apache-2.0",
         ["LICENSE", ".licenses/ChenYuheng-MIT", ".licenses/Ethiraric-MIT"],
     ),
-    "arraydeque": ("MIT/Apache-2.0", ["LICENSE"]),
     "memchr": ("Unlicense OR MIT", ["LICENSE-MIT"]),
     "papaya": ("MIT", ["LICENSE.md"]),
     "plist": ("MIT", ["LICENCE"]),
@@ -78,12 +79,14 @@ def license_files(name, version, license_id, root):
     return [root / file for file in files]
 
 
-def notices():
+def notices(versions):
     metadata = json.loads(subprocess.check_output([
         "cargo", "metadata", "--frozen", "--format-version=1", "--features", "desktop",
     ]))
     packages = {(p["name"], p["version"]): p for p in metadata["packages"]}
     graphs = {label: dependencies(*args) for label, args in TARGETS.items()}
+    lock = Path("Cargo.lock").read_text(encoding="utf-8")
+    locked = Counter(re.findall(r'^name = "(.+)"$', lock, re.MULTILINE))
     lines = [
         "Portchime Release Licenses", "",
         "Portchime and the Rust standard library are distributed under Apache-2.0.",
@@ -97,8 +100,16 @@ def notices():
         package = packages[key]
         license_id = package["license"]
         root = Path(package["manifest_path"]).parent
+        if versions:
+            crate = f"{name} v{version}"
+        elif locked[name] > 1:
+            # Cargo locks only one version in each compatible range (e.g. 0.22),
+            # so the build script can find the complete version.
+            crate = f"{name} v" + re.match(r"(0\.)*\d+", version)[0]
+        else:
+            crate = name
         platforms = ", ".join(label for label, graph in graphs.items() if key in graph)
-        lines.append(f"[{platforms}] {name} v{version} - {license_id}")
+        lines.append(f"[{platforms}] {crate} - {license_id}")
         files = license_files(name, version, license_id, root)
         files += sorted(p for p in root.iterdir() if p.is_file() and p.name.startswith(
             ("NOTICE", "COPYRIGHT", "LICENSE-THIRD-PARTY")
@@ -106,11 +117,14 @@ def notices():
         for file in files:
             text = file.read_text(encoding="utf-8").rstrip()
             label = file.relative_to(root) if root in file.parents else file.name
-            sections.setdefault(text, []).append(f"{name} v{version} - {label}")
+            sections.setdefault(text, []).append(f"{crate} - {label}")
     for text, sources in sections.items():
         lines.extend(["", *sources, "", text])
     return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":
-    sys.stdout.buffer.write(notices().encode("utf-8"))
+    # The committed notices omit versions so that they change only when a
+    # dependency or its license does. The build script adds the locked versions.
+    text = notices(versions=sys.argv[1:] == ["--versions"])
+    sys.stdout.buffer.write(text.encode("utf-8"))

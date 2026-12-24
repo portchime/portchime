@@ -4,26 +4,65 @@ updates:
     directory: /
     commit-message:
       prefix: "chore(deps)"
+    assignees: [OkJaybird]
     schedule:
-      interval: daily
+      interval: weekly
     cooldown:
       default-days: 3
     allow:
       - dependency-type: all
+    ignore:
+      # Portchime supports Linux and macOS, so Cargo never builds these crates.
+      - dependency-name: "windows*"
+    groups:
+      # Cryptography, TLS, and key storage updates deserve a closer review, and
+      # a separate PR can be reverted without losing the routine updates.
+      providers:
+        applies-to: version-updates
+        update-types: [patch, minor]
+        patterns:
+          - "aws-lc-*"
+          - "curve25519-*"
+          - "dbus*"
+          - "ed25519*"
+          - "iroh*"
+          - keccak
+          - ml-kem
+          - module-lattice
+          - "noq*"
+          - "openssl*"
+          - ring
+          - "rustls*"
+          - "security-framework*"
+          - "sha*"
+          - subtle
+          - "tokio-rustls*"
+          - "webpki*"
+          - "zeroize*"
+      routine:
+        applies-to: version-updates
+        update-types: [patch, minor]
+        patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: /
     commit-message:
       prefix: "chore(deps)"
+    assignees: [OkJaybird]
     schedule:
       interval: weekly
     cooldown:
       default-days: 3
+    groups:
+      actions:
+        applies-to: version-updates
+        patterns: ["*"]
 
   - package-ecosystem: rust-toolchain
     directory: /
     commit-message:
       prefix: "chore(deps)"
+    assignees: [OkJaybird]
     schedule:
       interval: daily
     cooldown:

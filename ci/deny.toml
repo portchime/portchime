@@ -1,32 +1,37 @@
+# Check the same targets as features.sh. The lockfile also lists dependencies
+# for platforms that Portchime does not support, and Cargo never builds them.
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+
 [advisories]
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
-# netwatch depends on chrono and wmi only on Windows. The feature check
-# rejects chrono on every supported target, including test dependencies.
-ignore = [{ id = "RUSTSEC-2026-0543", reason = "Windows-only dependency of netwatch 0.20.3" }]
 
 [licenses]
 allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+# An exception covers every version of a crate. A license that is not listed
+# still fails the check.
 exceptions = [
-    { crate = "async_io_stream@0.3.3", allow = ["Unlicense"] },
-    { crate = "aws-lc-rs@1.19.0", allow = ["ISC"] },
-    { crate = "aws-lc-sys@0.47.0", allow = ["ISC", "BSD-3-Clause"] },
-    { crate = "curve25519-dalek@5.1.0", allow = ["BSD-3-Clause"] },
-    { crate = "ed25519-dalek@3.0.0", allow = ["BSD-3-Clause"] },
+    { crate = "aws-lc-rs", allow = ["ISC"] },
+    { crate = "aws-lc-sys", allow = ["ISC", "BSD-3-Clause"] },
+    { crate = "curve25519-dalek", allow = ["BSD-3-Clause"] },
+    { crate = "ed25519-dalek", allow = ["BSD-3-Clause"] },
     { crate = "encoding_rs", allow = ["BSD-3-Clause"] },
-    { crate = "foldhash@0.2.0", allow = ["Zlib"] },
-    { crate = "pharos@0.5.3", allow = ["Unlicense"] },
-    { crate = "ring@0.17.14", allow = ["ISC"] },
-    { crate = "rustls-webpki@0.103.17", allow = ["ISC"] },
-    { crate = "sha1_smol@1.0.1", allow = ["BSD-3-Clause"] },
-    { crate = "slotmap@1.1.1", allow = ["Zlib"] },
-    { crate = "spez@0.1.2", allow = ["BSD-2-Clause"] },
-    { crate = "subtle@2.6.1", allow = ["BSD-3-Clause"] },
-    { crate = "untrusted@0.9.0", allow = ["ISC"] },
-    { crate = "webpki-root-certs@1.0.12", allow = ["CDLA-Permissive-2.0"] },
-    { crate = "webpki-roots@1.0.12", allow = ["CDLA-Permissive-2.0"] },
-    { crate = "ws_stream_wasm@0.7.5", allow = ["Unlicense"] },
+    { crate = "foldhash", allow = ["Zlib"] },
+    { crate = "ring", allow = ["ISC"] },
+    { crate = "rustls-webpki", allow = ["ISC"] },
+    { crate = "sha1_smol", allow = ["BSD-3-Clause"] },
+    { crate = "slotmap", allow = ["Zlib"] },
+    { crate = "spez", allow = ["BSD-2-Clause"] },
+    { crate = "subtle", allow = ["BSD-3-Clause"] },
+    { crate = "untrusted", allow = ["ISC"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 [sources]
