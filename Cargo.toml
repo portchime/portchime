@@ -1,4 +1,4 @@
 [workspace]
-members = ["crates/portchime", "ci/relay", "lab/forward"]
+members = ["crates/portchime", "crates/portchime-android", "ci/relay", "lab/forward"]
 default-members = ["crates/portchime"]
 resolver = "3"

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <!--
+        Backup and device transfer are disabled because the client identity is
+        wrapped with an Android Keystore key that cannot move to another phone.
+    -->
+    <application
+        android:name=".PortchimeApp"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Portchime">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            Uses specialUse rather than dataSync because Android 15 caps dataSync
+            at six hours per 24-hour window and a forward must stay open across
+            an active work session. Does not use connectedDevice because, while
+            Android mentions network-connected peripherals under connectedDevice,
+            that type requires CompanionDeviceManager or Bluetooth/USB/NFC
+            prerequisites that Portchime does not use. Note that Google Play
+            distribution requires Play Console review of the specialUse subtype.
+        -->
+        <service
+            android:name=".service.ForwardForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Maintains a user-initiated local loopback TCP port forward over an encrypted peer-to-peer tunnel so other apps on the device can reach authorized remote services." />
+        </service>
+    </application>
+</manifest>

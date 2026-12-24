@@ -48,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        features: [default, network, host, 'host,network', desktop]
+        features: [default, network, client, host, 'host,network', desktop]
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -66,6 +66,9 @@ jobs:
             features: host
           - os: macos-latest
             features: network
+          # Only the Android app uses the portable client.
+          - os: macos-latest
+            features: client
     runs-on: ${{ matrix.os }}
     env:
       CLI_TARGET: ${{ matrix.target }}
@@ -138,6 +141,10 @@ jobs:
           python3 -B -m unittest discover -s lab/physical
           python3 -B lab/physical/rehearse.py --exe target/debug/portchime
 
+      - name: Verify that a phone confirms pairing only after saving the host
+        if: matrix.features == 'desktop' && runner.os == 'Linux'
+        run: cargo test --frozen -p portchime --features desktop,client --lib pairing::portable_tests
+
       - name: Exercise the private relay separately to isolate server features
         if: matrix.features == 'network' || matrix.extra == 'network'
         run: |
@@ -189,20 +196,55 @@ jobs:
           cargo build --frozen --release -p portchime
           python3 ci/benchmark.py "${baseline[@]}" target/release/portchime
 
+  android:
+    name: Check (Android)
+    needs: dependencies
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain and NDK
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-linux-android
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006"
+
+      - name: Lint the native library
+        run: |
+          bin="$ANDROID_HOME/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo clippy --locked --target aarch64-linux-android -p portchime-android \
+            --features android -- -D warnings
+
+      # The runner defaults to Java 25, which Gradle 8.14 does not support. The
+      # device tests need an emulator, so they only compile here.
+      - name: Lint, test, and build the app
+        working-directory: android
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          ./gradlew --no-daemon lintDebug testDebugUnitTest assembleDebug assembleDebugAndroidTest
+
   summary:
     # The main ruleset requires this check rather than the individual jobs, so
     # the matrix can change without a change to the repository settings. A
-    # skipped job can satisfy a required check, so explicitly test both results.
+    # skipped job can satisfy a required check, so explicitly test each result.
     name: CI
     if: always() && github.event_name != 'schedule'
-    needs: [dependencies, check]
+    needs: [dependencies, check, android]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require the audit and every build configuration to pass
+      - name: Require the audit, every build configuration, and the app to pass
         env:
           AUDIT: ${{ needs.dependencies.result }}
           MATRIX: ${{ needs.check.result }}
+          ANDROID: ${{ needs.android.result }}
         run: |
-          echo "Dependency audit = $AUDIT, build matrix = $MATRIX"
-          test "$AUDIT" = success && test "$MATRIX" = success
+          echo "Dependency audit = $AUDIT, build matrix = $MATRIX, Android = $ANDROID"
+          test "$AUDIT" = success && test "$MATRIX" = success && test "$ANDROID" = success

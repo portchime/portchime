@@ -97,9 +97,13 @@ impl Status {
 }
 
 #[cfg(feature = "desktop")]
-pub(crate) use desktop::{FULL, ListReply, Request, UNPAIRED, list, page};
+pub(crate) use desktop::Request;
+#[cfg(any(feature = "desktop", all(test, feature = "client")))]
+pub(crate) use desktop::page;
+#[cfg(any(feature = "desktop", feature = "client"))]
+pub(crate) use desktop::{FULL, ListReply, UNPAIRED, list};
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "client"))]
 mod desktop {
     use super::*;
 
@@ -108,6 +112,7 @@ mod desktop {
     pub(crate) const UNPAIRED: u32 = 3;
     pub(crate) const FULL: u32 = 4;
 
+    #[cfg(feature = "desktop")]
     pub(crate) enum Request {
         List(Option<[u8; 16]>),
         Open(Open),
@@ -120,6 +125,7 @@ mod desktop {
         Ok(())
     }
 
+    #[cfg(feature = "desktop")]
     impl Request {
         pub(crate) async fn read(mut input: impl AsyncRead + Unpin) -> Result<Self, FrameError> {
             let mut header = [0; 5];
@@ -151,6 +157,7 @@ mod desktop {
 
     // The query returns more rows than can fit even at the minimum entry size.
     // A continuation always starts after the last service actually advertised.
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn page(entries: &[(Open, String)]) -> Vec<u8> {
         let mut reply = vec![0; 7];
         let mut count = 0_u16;

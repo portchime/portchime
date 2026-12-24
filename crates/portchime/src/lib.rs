@@ -3,7 +3,7 @@
 #[cfg(all(feature = "host", not(any(target_os = "linux", target_os = "macos"))))]
 compile_error!("The host feature requires macOS or Linux.");
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "client"))]
 pub mod client;
 mod config;
 #[cfg(feature = "desktop")]
@@ -12,9 +12,15 @@ mod policy;
 mod protocol;
 pub use config::read_services;
 
+#[cfg(all(feature = "client", not(feature = "host")))]
+#[path = "host/code.rs"]
+mod code;
 #[cfg(all(feature = "host", any(target_os = "linux", target_os = "macos")))]
 pub mod host;
 #[cfg(all(feature = "host", any(target_os = "linux", target_os = "macos")))]
+mod state;
+#[cfg(all(feature = "client", not(feature = "host")))]
+#[path = "state/shared.rs"]
 mod state;
 
 use std::collections::BTreeMap;
@@ -26,7 +32,7 @@ use serde_saphyr::{MergeKeyPolicy, Tagged, budget, options};
 #[cfg(feature = "network")]
 #[doc(hidden)]
 pub mod forward;
-#[cfg(all(feature = "host", feature = "network"))]
+#[cfg(all(any(feature = "host", feature = "client"), feature = "network"))]
 pub mod pairing;
 #[cfg(feature = "network")]
 pub mod transport;

@@ -4,12 +4,14 @@ use super::*;
 
 pub(crate) const ALPN: &[u8] = b"portchime/pair/1";
 
+#[cfg(feature = "host")]
 pub(crate) struct Listener {
     socket: Restricted,
     budget: HandshakeBudget,
     refusals: JoinSet<()>,
 }
 
+#[cfg(feature = "host")]
 impl Listener {
     pub async fn bind(key: SecretKey, address: SocketAddr) -> Result<Self, Error> {
         let socket = Restricted::bind(key, Route::Direct(address), Purpose::PairingHost).await?;
@@ -108,7 +110,7 @@ fn check(connection: Connection) -> Result<Connection, Error> {
 
 // Hold a full set of one-way routes, optionally returning the Retry to
 // validate the address. Neither case permits the TLS handshake to complete.
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 pub(crate) async fn stall_handshakes(
     host: EndpointId,
     address: SocketAddr,
@@ -149,7 +151,7 @@ pub(crate) async fn stall_handshakes(
     stalled
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
     use iroh::endpoint::ZeroRttStatus;

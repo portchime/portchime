@@ -1,6 +1,6 @@
 //! Restricted transport for pinned sessions and one-use invitations.
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "client"))]
 pub(crate) mod pairing;
 #[cfg(feature = "relay-tests")]
 #[doc(hidden)]
@@ -99,7 +99,7 @@ enum Purpose {
     Session(CaTlsConfig),
     #[cfg(feature = "host")]
     PairingHost,
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "client"))]
     PairingClient,
 }
 
@@ -178,10 +178,10 @@ impl Restricted {
         // A caller can drop the runtime before a queued refusal reaches the
         // network. Bound that silent interval without timing out a comparison
         // while both devices are alive and waiting for operator input.
-        #[cfg(feature = "host")]
+        #[cfg(any(feature = "host", feature = "client"))]
         let transport = match purpose {
             Purpose::Session(_) => transport,
-            Purpose::PairingHost | Purpose::PairingClient => transport
+            _ => transport
                 .max_idle_timeout(Some(iroh::endpoint::VarInt::from_u32(10_000).into()))
                 .keep_alive_interval(Duration::from_secs(2))
                 .default_path_keep_alive_interval(Duration::from_secs(2)),
@@ -190,7 +190,7 @@ impl Restricted {
             Purpose::Session(roots) => (vec![SESSION.to_vec()], roots),
             #[cfg(feature = "host")]
             Purpose::PairingHost => (vec![pairing::ALPN.to_vec()], CaTlsConfig::default()),
-            #[cfg(feature = "host")]
+            #[cfg(any(feature = "host", feature = "client"))]
             Purpose::PairingClient => (vec![], CaTlsConfig::default()),
         };
         let transport = transport.build();
@@ -476,7 +476,23 @@ impl SessionClient {
     }
 }
 
+#[cfg(feature = "client")]
+#[derive(Clone)]
+pub(crate) struct NetworkChange(iroh::Endpoint);
+
+#[cfg(feature = "client")]
+impl NetworkChange {
+    pub(crate) async fn notify(&self) {
+        self.0.network_change().await;
+    }
+}
+
 impl Endpoint {
+    #[cfg(feature = "client")]
+    pub(crate) fn network_change(&self) -> NetworkChange {
+        NetworkChange(self.socket.inner.clone())
+    }
+
     /// Binds one explicit route. The peer key must come from a trusted source.
     pub async fn bind(key: SecretKey, peer: EndpointId, route: Route) -> Result<Self, Error> {
         Self::bind_with_roots(key, peer, route, CaTlsConfig::default()).await

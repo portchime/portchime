@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Portchime</string>
+    <string name="forward_channel_name">Active port forward</string>
+    <string name="forward_channel_description">Shows when a local port forward is open and lets you stop it from the notification shade.</string>
+    <string name="alert_channel_name">Forward status alerts</string>
+    <string name="alert_channel_description">Notifies when an open forward stops because access was revoked or the connection failed.</string>
+    <string name="action_stop">Stop</string>
+</resources>

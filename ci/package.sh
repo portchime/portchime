@@ -41,6 +41,7 @@ $name/README.md
 $name/THIRD-PARTY.txt
 $name/build.rs
 $name/src/client/mod.rs
+$name/src/client/portable.rs
 $name/src/config.rs
 $name/src/desktop_cli.rs
 $name/src/forward/desktop.rs
@@ -58,6 +59,7 @@ $name/src/lib.rs
 $name/src/main.rs
 $name/src/pair_cli.rs
 $name/src/pairing/mod.rs
+$name/src/pairing/profile.rs
 $name/src/pairing/server.rs
 $name/src/policy/mod.rs
 $name/src/protocol/mod.rs
@@ -65,6 +67,7 @@ $name/src/protocol/pairing.rs
 $name/src/protocol/session.rs
 $name/src/state/grants.rs
 $name/src/state/mod.rs
+$name/src/state/shared.rs
 $name/src/transport/mod.rs
 $name/src/transport/pairing.rs
 $name/src/transport/relay_tests.rs

@@ -1,11 +1,13 @@
-# Check the same targets as features.sh. The lockfile also lists dependencies
-# for platforms that Portchime does not support, and Cargo never builds them.
+# Check the same targets as features.sh, and the Android app. The lockfile also
+# lists dependencies for platforms that Portchime does not support, and Cargo
+# never builds them.
 [graph]
 targets = [
     "x86_64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
+    "aarch64-linux-android",
 ]
 
 [advisories]
