@@ -3,8 +3,8 @@ name: Pull request
 on:
   pull_request:
     branches: [main]
-    # A security label holds a dependency update for review. Run the job for
-    # every label because a skipped job can satisfy a required check.
+    # The automerge-disabled label holds a dependency update for review. Run the
+    # job for every label because a skipped job can satisfy a required check.
     types: [opened, edited, reopened, synchronize, labeled]
 
 permissions:

@@ -13,6 +13,7 @@ REPO = "portchime/portchime"
 REVIEWER = "OkJaybird"
 BOT = "dependabot[bot]"
 GROUP = "routine-patches"
+HOLD = "automerge-disabled"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 CI = ".github/workflows/ci.yml"
 PULL_REQUEST = ".github/workflows/pull-request.yml"
@@ -124,7 +125,7 @@ def routine(pr):
         or pr["commits"] != 1
         or pr["changed_files"] != 1
         or not pr["title"].startswith("chore(deps): ")
-        or any("security" in label["name"].lower() for label in pr["labels"])
+        or any(label["name"] == HOLD for label in pr["labels"])
     ):
         return False
     sha = pr["head"]["sha"]

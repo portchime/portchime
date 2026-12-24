@@ -109,7 +109,7 @@ class Maintenance(unittest.TestCase):
                 "sha": "head",
             },
             "base": {"ref": "main", "sha": "base"},
-            "labels": [],
+            "labels": [{"name": "dependencies"}, {"name": "rust"}],
             "state": "open",
             "draft": False,
             "commits": 1,
@@ -231,7 +231,7 @@ class Maintenance(unittest.TestCase):
 
     def test_manual_review_even_when_the_title_says_patch(self):
         for target, change in (
-            (self.pr, {"labels": [{"name": "security"}]}),
+            (self.pr, {"labels": [{"name": "rust"}, {"name": "automerge-disabled"}]}),
             (self.pr, {"title": "security(deps): fix issue"}),
             (self.pr, {"title": "chore(deps): bump another crate"}),
             (self.pr, {"commits": 2}),
@@ -274,7 +274,7 @@ class Maintenance(unittest.TestCase):
         # The workflow runs again after a label is added to the same commit.
         self.writes.clear()
         self.pr["auto_merge"] = {"enabled_by": {"login": "github-actions[bot]"}}
-        self.pr["labels"] = [{"name": "security"}]
+        self.pr["labels"].append({"name": "automerge-disabled"})
         m.handle(passed)
         self.assertEqual(self.writes.pop(0)[-1], "--disable-auto")
         self.assert_review()
