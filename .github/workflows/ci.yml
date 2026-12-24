@@ -222,10 +222,13 @@ jobs:
           cargo clippy --locked --target aarch64-linux-android -p portchime-android \
             --features android -- -D warnings
 
-      # The device tests need an emulator, so they only compile here.
+      # The runner defaults to Java 25, which Gradle 8.14 does not support. The
+      # device tests need an emulator, so they only compile here.
       - name: Lint, test, and build the app
         working-directory: android
-        run: ./gradlew --no-daemon lintDebug testDebugUnitTest assembleDebug assembleDebugAndroidTest
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          ./gradlew --no-daemon lintDebug testDebugUnitTest assembleDebug assembleDebugAndroidTest
 
   summary:
     # The main ruleset requires this check rather than the individual jobs, so

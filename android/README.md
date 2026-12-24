@@ -8,7 +8,7 @@ The Android app pairs a phone with a Mac by QR code and makes the Mac's services
 
 - A phone with an arm64 processor and Android 10 or later
 - A Mac that runs the Portchime host (see [Connecting Two Macs](../README.md#connecting-two-macs))
-- JDK 17 or 21, [rustup](https://rustup.rs/), Android SDK Platform 35, and NDK 27.1.12297006 on the computer that builds the app, because Gradle also builds the [Rust library](../crates/portchime-android/README.md)
+- JDK 17 or 21 (Gradle 8.14 does not support Java 25), [rustup](https://rustup.rs/), Android SDK Platform 35, and NDK 27.1.12297006 on the computer that builds the app, because Gradle also builds the [Rust library](../crates/portchime-android/README.md)
 
 ## Build and Install
 
