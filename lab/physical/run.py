@@ -1278,10 +1278,10 @@ def run_client(args, report):
     require(not listing(args), "expected_zero_grants")
     report.stage("grant_code", initial_grants=0)
     initial = await_grant(args, {}, "code")
-    code_addr = LOCAL, desktop.free_port()
+    code_addr = LOCAL, pairing.free_port()
     with socket.create_server(code_addr):
         refused(args, "code", b"requested loopback port unavailable", code_addr)
-        web_addr = LOCAL, desktop.free_port()
+        web_addr = LOCAL, pairing.free_port()
     refused(args, "web")
     with forward(args, code=code_addr), dial(code_addr) as probe:
         probe.sendall(args.hello)

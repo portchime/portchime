@@ -13,7 +13,7 @@ import time
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
-from pairing import LIMIT, ceremony, command_terminal, host, private_store, require
+from pairing import LIMIT, ceremony, command_terminal, free_port, host, private_store, require
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab" / "forward"))
 from fixture import UPGRADE, WS_HEADERS, _mask, _upgrade
@@ -30,15 +30,6 @@ REMOVED = b"error: the host no longer recognizes this device."
 def address(sock):
     ip, port = sock.getsockname()
     return f"{ip}:{port}"
-
-
-def free_port(kind=socket.SOCK_STREAM):
-    # On macOS, `open` also claims the wildcard. That fails if another user's
-    # process has a connection from the same port on any address, so checking
-    # only loopback would miss it. Bind without listening to expose nothing.
-    with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
 
 
 def available(kind=socket.SOCK_STREAM):

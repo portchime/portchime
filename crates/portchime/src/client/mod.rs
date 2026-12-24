@@ -919,7 +919,7 @@ pub(crate) mod tests {
     use iroh::SecretKey;
     use socket2::SockRef;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpSocket};
+    use tokio::net::TcpListener;
 
     thread_local! {
         /// Hides one local address, as after a move to another network.
@@ -972,9 +972,9 @@ pub(crate) mod tests {
         for (any, ip) in [("0.0.0.0", "127.0.0.1"), ("::", "::1")] {
             let address = free_port(ip.parse().unwrap());
             let reserved = if address.is_ipv4() {
-                TcpSocket::new_v4()
+                tokio::net::TcpSocket::new_v4()
             } else {
-                TcpSocket::new_v6()
+                tokio::net::TcpSocket::new_v6()
             }
             .unwrap();
             reserved.set_reuseaddr(true).unwrap();

@@ -27,8 +27,8 @@ HERE = Path(__file__).resolve().parent
 from run import PAUSES
 
 sys.path.insert(0, str(HERE.parents[1] / "ci"))
-from desktop import PROMPT, free_port
-from pairing import CODE, TOKEN, Screen, require
+from desktop import PROMPT
+from pairing import CODE, TOKEN, Screen, free_port, require
 
 LOCAL = "127.0.0.1"
 COMPARISON = re.compile(rb"Comparison code  (" + CODE.pattern + rb")")

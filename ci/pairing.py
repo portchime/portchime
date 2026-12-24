@@ -3,6 +3,7 @@
 import fcntl
 import os
 import pty
+import random
 import re
 import select
 import signal
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import termios
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 TOKEN = re.compile(rb"(?m)^([A-Za-z0-9_-]{144})\r?$")
@@ -26,6 +27,18 @@ def require(condition, message):
     # Never include process output, terminal contents, or database values in CI errors.
     if not condition:
         raise SystemExit(message)
+
+
+def free_port(kind=socket.SOCK_STREAM):
+    # On macOS, `open` also claims the wildcard. That fails if another user's
+    # process has a connection from the same port, even on another address, and
+    # a check on loopback cannot show it. Stay below the ports that macOS (from
+    # 49152) and Linux (from 32768) assign to connections.
+    for port in random.sample(range(20000, 30000), 20):
+        with socket.socket(socket.AF_INET, kind) as sock, suppress(OSError):
+            sock.bind(("127.0.0.1", port))
+            return port
+    raise SystemExit("No free loopback port")
 
 
 @contextmanager
