@@ -30,6 +30,7 @@ $name/LICENSE
 $name/MUSL-COPYRIGHT
 $name/README.md
 $name/THIRD-PARTY.txt
+$name/build.rs
 $name/src/config.rs
 $name/src/forward/mod.rs
 $name/src/host/code.rs
@@ -87,7 +88,10 @@ fi
 cli=("$@" "$executable")
 "${cli[@]}" --version | diff -u - <(echo "portchime ${name#portchime-}")
 "${cli[@]}" --licenses > LICENSES.txt
-test -s LICENSES.txt
+# The build adds versions to the reviewed notices. The musl and Portchime
+# licenses follow the notices.
+(cd source && python3 "$licenses" --versions) > versioned
+head -c "$(($(wc -c < versioned)))" LICENSES.txt | diff -u versioned -
 "${cli[@]}" init
 test -f portchime.yaml
 "${cli[@]}" config check

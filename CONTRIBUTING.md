@@ -38,11 +38,11 @@ The [packaging check](ci/package.sh) compares the contents of the crate with the
 
 ### Release Licenses
 
-Both downloads embed the same notices so that `portchime --licenses` works offline. The [notice generator](ci/licenses.py) reads the locked dependencies for both release targets. The list excludes build tools, tests, and optional features because the release executables use the default features.
+Both downloads embed the same notices so that `portchime --licenses` works offline. The [notice generator](ci/licenses.py) reads the locked dependencies for both release targets. The list excludes build tools, tests, and optional features because the release executables use the default features. The [build script](crates/portchime/build.rs) adds the version of each dependency from the lockfile, so a version update alone does not change the notices under review.
 
-1. After a dependency change, run `python3 ci/licenses.py > crates/portchime/THIRD-PARTY.txt` and review the diff. Include any additional notices required by the dependency so that they accompany the executable.
+1. When a dependency is added or removed, or its license changes, run `python3 ci/licenses.py > crates/portchime/THIRD-PARTY.txt` and review the diff. Include any additional notices required by the dependency so that they accompany the executable.
 2. When updating Rust, check the version of musl used by the [Rust toolchain](https://github.com/rust-lang/rust/blob/1.100.1/src/ci/docker/scripts/musl.sh). The Linux executable links musl statically, so [MUSL-COPYRIGHT](crates/portchime/MUSL-COPYRIGHT) contains the [upstream notices for musl 1.2.5](https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT?h=v1.2.5).
-3. Run `bash ci/package.sh` to verify that the notices match the dependencies in the packaged crate. Note that `LICENSES.txt` covers the precompiled downloads. Builds with additional features may require additional notices.
+3. Run `bash ci/package.sh` to verify that the notices and the versions reported by the CLI match the dependencies in the packaged crate. Note that `LICENSES.txt` covers the precompiled downloads. Builds with additional features may require additional notices.
 
 ## Pull Request Titles
 

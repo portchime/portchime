@@ -9,7 +9,7 @@ homepage = "https://portchime.com"
 readme = "../../README.md"
 keywords = ["cli", "configuration", "tcp"]
 categories = ["command-line-utilities"]
-include = ["src/**/*.rs", "tests/**/*.rs", "LICENSE", "THIRD-PARTY.txt", "MUSL-COPYRIGHT"]
+include = ["build.rs", "src/**/*.rs", "tests/**/*.rs", "LICENSE", "THIRD-PARTY.txt", "MUSL-COPYRIGHT"]
 
 [features]
 host = [
