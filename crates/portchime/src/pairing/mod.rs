@@ -13,10 +13,10 @@
 mod profile;
 #[cfg(feature = "desktop")]
 mod server;
+#[cfg(all(test, feature = "desktop"))]
+pub(crate) use profile::run as join_with;
 #[cfg(feature = "desktop")]
 pub use profile::{Join, Terminal, invite, join};
-#[cfg(all(test, feature = "desktop"))]
-pub(crate) use profile::{qr, run as join_with};
 #[cfg(feature = "desktop")]
 pub(crate) use server::Server;
 
@@ -153,7 +153,7 @@ impl From<discovery::Error> for Ending {
             discovery::Error::Conflict => Self::Ambiguous,
             discovery::Error::Blocked => Self::Blocked,
             discovery::Error::Taken | discovery::Error::Network => Self::Failed(
-                "could not use this network. Check the connection and the address given with --bind",
+                "could not use this network. Check the connection and any address given with --bind or host run --session",
             ),
         }
     }
@@ -211,14 +211,14 @@ fn validate(name: &str) -> Checked<()> {
 }
 
 /// The single stream of an attempt.
-struct Link {
-    connection: Connection,
-    send: SendStream,
-    recv: RecvStream,
+pub(crate) struct Link {
+    pub connection: Connection,
+    pub send: SendStream,
+    pub recv: RecvStream,
 }
 
 /// Reads one complete frame. Dropping this can lose a part of it.
-async fn read(connection: &Connection, recv: &mut RecvStream) -> Result<Frame> {
+pub(crate) async fn read(connection: &Connection, recv: &mut RecvStream) -> Result<Frame> {
     let mut length = [0; 2];
     let lost = |_| Ending::from_closed(connection);
     recv.read_exact(&mut length).await.map_err(lost)?;
@@ -238,7 +238,7 @@ impl Link {
         written.map_err(|_| Ending::from_closed(&self.connection))
     }
 
-    fn channel(&self, local: EndpointId) -> Result<Channel> {
+    pub fn channel(&self, local: EndpointId) -> Result<Channel> {
         let mut binding = [0; 32];
         self.connection
             .export_keying_material(&mut binding, EXPORTER, b"")
@@ -251,7 +251,11 @@ impl Link {
     }
 
     /// Sends a frame and continues until both devices can show the words.
-    async fn exchange(&mut self, mut exchange: Exchange, mut frame: Frame) -> Result<Comparison> {
+    pub async fn exchange(
+        &mut self,
+        mut exchange: Exchange,
+        mut frame: Frame,
+    ) -> Result<Comparison> {
         loop {
             self.write(&frame).await?;
             let reply = timeout(STEP, read(&self.connection, &mut self.recv))
@@ -342,28 +346,27 @@ impl Link {
     ) -> Result<bool> {
         let known = store.save(&approved.peer())?;
         let (saved, receipt) = approved.saved();
-        let confirm = async {
+        let mut confirmed = false;
+        let finish = async {
             if let Some(vote) = vote {
                 self.write(&vote).await?;
             }
             self.write(&receipt).await?;
             self.send.finish().map_err(|_| Ending::Lost)?;
             saved.confirm(&read(&self.connection, &mut self.recv).await?)?;
-            match self.recv.read(&mut [0]).await {
-                Ok(None) => Ok(()),
-                _ => Err(Ending::Lost),
-            }
+            confirmed = matches!(self.recv.read(&mut [0]).await, Ok(None));
+            // Closing the connection could still discard the receipt on its way.
+            let _ = self.send.stopped().await;
+            Ok::<_, Ending>(())
         };
-        let confirmed = tokio::select! {
+        tokio::select! {
             biased;
-            result = timeout(CONFIRM, confirm) => matches!(result, Ok(Ok(()))),
-            () = async { operator.cancelled().await; sleep(GRACE).await } => false,
-        };
+            _ = timeout(CONFIRM, finish) => {}
+            () = async { operator.cancelled().await; sleep(GRACE).await } => {}
+        }
         if !confirmed {
             return Err(Ending::Unconfirmed);
         }
-        // Closing the connection could discard the receipt on its way.
-        let _ = timeout(CONFIRM, self.send.stopped()).await;
         Ok(known)
     }
 }
@@ -394,44 +397,58 @@ async fn claim(
     let key = SecretKey::generate();
     let local = key.public();
     let host = EndpointId::from_bytes(&offer.listing.key).map_err(|_| Ending::Lost)?;
-    let (client, connection) = unless_cancelled(operator, async {
-        Client::connect(key, (bind, 0).into(), host, offer.address)
-            .await
-            .map_err(|_| Ending::Lost)
-    })
-    .await?;
-    let result = async {
-        let open = async {
-            let opened = timeout(STEP, connection.open_bi()).await;
-            let (send, recv) = opened
-                .map_err(|_| Ending::Lost)?
-                .map_err(|_| Ending::from_closed(&connection))?;
-            let connection = connection.clone();
-            Ok(Link {
-                connection,
+    let connect = Client::connect(key, (bind, 0).into(), host, offer.address);
+    let connect = async { connect.await.map_err(|_| Ending::Lost) };
+    let (client, connection) = unless_cancelled(operator, connect).await?;
+    let open = async {
+        let opened = timeout(STEP, connection.open_bi()).await;
+        opened
+            .map_err(|_| Ending::Lost)?
+            .map_err(|_| Ending::from_closed(&connection))
+    };
+    let result = match unless_cancelled(operator, open).await {
+        Ok((send, recv)) => {
+            let mut link = Link {
+                connection: connection.clone(),
                 send,
                 recv,
-            })
-        };
-        let mut link = unless_cancelled(operator, open).await?;
-        let seed = Zeroizing::new(identity.to_bytes());
-        let (exchange, frame) = Exchange::join(code, &offer.listing, link.channel(local)?, seed)?;
-        // The claim is what uses up the code, on both devices.
-        store.count()?;
-        let comparison = unless_cancelled(operator, link.exchange(exchange, frame)).await?;
-        store.check(&comparison.peer())?;
-        let approved = link.approve(comparison, false, operator).await?;
-        link.save(approved, operator, store)
-            .await
-            .map_err(|ending| match ending {
-                Ending::Failed(_) | Ending::Conflict => Ending::NotSaved,
-                other => other,
-            })
-    }
-    .await;
-    close(&connection, result);
+            };
+            let result = guest(&mut link, (local, identity), (code, offer), store, operator);
+            let result = result.await;
+            // Close the connection before the stream, whose end says nothing.
+            close(&connection, result);
+            result
+        }
+        Err(ending) => {
+            close(&connection, Err(ending));
+            Err(ending)
+        }
+    };
     client.close().await;
     result
+}
+
+/// The joining device's side, on the one connection that carries it.
+async fn guest(
+    link: &mut Link,
+    (local, identity): (EndpointId, &SecretKey),
+    (code, offer): (Code, Offer),
+    store: &mut impl Store,
+    operator: &mut impl Operator,
+) -> Result<bool> {
+    let seed = Zeroizing::new(identity.to_bytes());
+    let (exchange, frame) = Exchange::join(code, &offer.listing, link.channel(local)?, seed)?;
+    // Sending the claim is what uses up the code.
+    store.count()?;
+    let comparison = unless_cancelled(operator, link.exchange(exchange, frame)).await?;
+    store.check(&comparison.peer())?;
+    let approved = link.approve(comparison, false, operator).await?;
+    let saved = link.save(approved, operator, store).await;
+    saved.map_err(|ending| match ending {
+        // The host saved this device before it sent its approval.
+        Ending::Failed(_) | Ending::Conflict => Ending::NotSaved,
+        other => other,
+    })
 }
 
 /// Joins with an identity and a store that the caller owns. `address` is the one
@@ -451,4 +468,155 @@ pub async fn join_with_identity(
     let ask = async { Ok(discovery::ask(bind, code.number(), address).await?) };
     let offer = unless_cancelled(&mut operator, ask).await?;
     claim(&identity, bind, code, offer, &mut store, &mut operator).await
+}
+
+#[cfg(all(test, feature = "desktop", feature = "client"))]
+mod portable_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::AsyncWriteExt;
+
+    use super::profile::{APPROVE, CODE, ENDED, PAIRED, Request, WORDS};
+    use super::*;
+    use crate::policy::Policy;
+    use crate::state::{Profile, State, UNCONFIGURED};
+
+    const IP: [u8; 4] = [127, 0, 0, 1];
+
+    struct Host {
+        server: Server,
+        request: Request,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Host {
+        fn invite(key: SecretKey) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            std::fs::File::create_new(&path).unwrap();
+            let mut state = State::open(&path).unwrap();
+            let profile = Profile {
+                id: "a".repeat(32),
+                public_key: *key.public().as_bytes(),
+            };
+            state
+                .initialize(dir.path(), UNCONFIGURED.as_ref(), &profile)
+                .unwrap();
+            state.prepare_unconfigured().unwrap();
+            let mut server = Server::new(key, state);
+            let (request, mut command) = std::os::unix::net::UnixStream::pair().unwrap();
+            command.write_all(b"\x05phone\x00").unwrap();
+            server.invite(request, Some(IP.into()));
+            command.set_nonblocking(true).unwrap();
+            let request = Request {
+                stream: tokio::net::UnixStream::from_std(command).unwrap(),
+                received: Zeroizing::default(),
+            };
+            Self {
+                server,
+                request,
+                _dir: dir,
+            }
+        }
+
+        async fn reports(&mut self, tag: u8) -> Zeroizing<String> {
+            assert!(self.request.ready().await);
+            let (reported, text) = self.request.take().unwrap();
+            assert_eq!(reported, tag, "{}", *text);
+            text
+        }
+    }
+
+    /// The app's identity, store, and screen.
+    struct Phone {
+        allowed: bool,
+        saves: bool,
+        host: Arc<Policy>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Store for Phone {
+        fn count(&mut self) -> Result<()> {
+            self.calls.lock().unwrap().push("count");
+            self.allowed.then_some(()).ok_or(Ending::Limit(1))
+        }
+
+        fn check(&mut self, _: &[u8; 32]) -> Result<()> {
+            self.calls.lock().unwrap().push("check");
+            Ok(())
+        }
+
+        fn save(&mut self, _: &[u8; 32]) -> Result<bool> {
+            // The host has already saved the phone by the time that it approves.
+            assert!(
+                self.host
+                    .lock()
+                    .unwrap()
+                    .state
+                    .peer("phone")
+                    .unwrap()
+                    .is_some()
+            );
+            self.calls.lock().unwrap().push("save");
+            self.saves.then_some(false).ok_or(Ending::Failed("storage"))
+        }
+    }
+
+    struct Approves;
+
+    impl Operator for Approves {
+        async fn compare(&mut self, words: [&str; 3]) -> bool {
+            words.iter().all(|word| !word.is_empty())
+        }
+
+        async fn cancelled(&mut self) {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_storage_controls_the_completion_report() {
+        let limit = Duration::from_secs(20);
+        for (allowed, saves) in [(false, true), (true, false), (true, true)] {
+            timeout(limit, async {
+                let mut host = Host::invite(SecretKey::generate());
+                let shown = host.reports(CODE).await;
+                let (code, address) = shown.split_at(12);
+                let calls = Arc::default();
+                let phone = Phone {
+                    allowed,
+                    saves,
+                    host: host.server.state.clone(),
+                    calls: Arc::clone(&calls),
+                };
+                let key = SecretKey::generate();
+                let address = address.parse().unwrap();
+                let joined = join_with_identity(key, "mac", code, address, phone, Approves);
+                if !allowed {
+                    // Without an attempt of its own, the phone does not use up the code.
+                    assert_eq!(joined.await, Err(Ending::Limit(1)));
+                    let wait = timeout(Duration::from_millis(100), host.request.ready());
+                    assert!(wait.await.is_err());
+                    assert_eq!(*calls.lock().unwrap(), ["count"]);
+                    return;
+                }
+                let approves = async {
+                    host.reports(WORDS).await;
+                    host.request.stream.write_u8(APPROVE).await.unwrap();
+                    host.reports(if saves { PAIRED } else { ENDED }).await
+                };
+                let (joined, report) = tokio::join!(joined, approves);
+                assert_eq!(*calls.lock().unwrap(), ["count", "check", "save"]);
+                if saves {
+                    assert_eq!(joined, Ok(false));
+                } else {
+                    assert_eq!(joined, Err(Ending::NotSaved));
+                    assert_eq!(*report, Ending::Unconfirmed.text("phone"));
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
 }

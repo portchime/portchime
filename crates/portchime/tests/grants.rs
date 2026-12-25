@@ -10,8 +10,39 @@ use std::time::Duration;
 use portchime::{
     client,
     host::{self, desktop},
-    pairing,
+    pairing::{self, Join, Terminal},
 };
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+/// Approves every comparison. The host shares its code and address, and the
+/// client enters them.
+struct Operator(watch::Sender<Vec<String>>);
+
+impl Terminal for Operator {
+    fn say(&mut self, text: &str) {
+        if text.starts_with("Code ") {
+            let values = text.lines().filter_map(|line| line.get(9..));
+            self.0.send_replace(values.map(str::to_owned).collect());
+        }
+    }
+
+    async fn ask(&mut self, question: &str) -> Option<Zeroizing<String>> {
+        let line = match question {
+            _ if question.starts_with("Enter the code") => 0,
+            _ if question.contains("Enter the address") => 1,
+            _ => return Some("match".to_owned().into()),
+        };
+        let mut shown = self.0.subscribe();
+        let shown = shown.wait_for(|lines| !lines.is_empty()).await.ok()?;
+        let value = shown[line].split("  ").next()?;
+        Some(value.to_owned().into())
+    }
+
+    async fn interrupted(&mut self) {
+        std::future::pending().await
+    }
+}
 
 fn rejected(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_portchime"));
@@ -94,14 +125,22 @@ async fn protected_profiles_recheck_consent_on_apply_revoke_restart_and_unpair()
         std::thread::spawn(move || owner.serve())
     };
     let worker = run();
-    let invite = pairing::invite(&server, ip.into()).unwrap();
-    let (a, b) = tokio::try_join!(
-        pairing::approve(&server, "phone"),
-        pairing::join(&device, true, ip.into(), ip.into(), "laptop", &invite)
+    let (mut owner, mut guest) = {
+        let shown = watch::Sender::new(Vec::new());
+        (Operator(shown.clone()), Operator(shown))
+    };
+    let join = Join {
+        create_profile: true,
+        bind: Some(ip.into()),
+        ..Join::default()
+    };
+    let (host, client) = tokio::try_join!(
+        pairing::invite(&server, "phone", None, false, &mut owner),
+        pairing::join(&device, "laptop", join, &mut guest)
     )
     .unwrap();
-    assert!(a.code() == b.code());
-    tokio::try_join!(a.confirm(true), b.confirm(true)).unwrap();
+    assert_eq!(host, "Paired with phone. Nothing is shared yet.");
+    assert_eq!(client, "Paired with laptop. Nothing is shared yet.");
     let list = || client::list(&device, "laptop", ip.into(), route);
     assert!(list().await.unwrap().is_empty());
     let preview = || desktop::preview(&server, "phone", "code").unwrap().0;

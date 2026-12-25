@@ -109,7 +109,10 @@ pub(super) fn choose(bind: Option<IpAddr>) -> Result<Option<Network>> {
 }
 
 async fn ask_network(terminal: &mut impl Terminal) -> Result<Network> {
-    let mut networks = Network::available()?;
+    pick(Network::available()?, terminal).await
+}
+
+async fn pick(mut networks: Vec<Network>, terminal: &mut impl Terminal) -> Result<Network> {
     let mut list = String::from("This device is on more than one network.\n");
     for (index, network) in networks.iter().enumerate() {
         let _ = write!(
@@ -144,9 +147,9 @@ async fn ask_network(terminal: &mut impl Terminal) -> Result<Network> {
 }
 
 /// The local request of `pair invite`.
-struct Request {
-    stream: UnixStream,
-    received: Zeroizing<Vec<u8>>,
+pub(super) struct Request {
+    pub stream: UnixStream,
+    pub received: Zeroizing<Vec<u8>>,
 }
 
 impl Request {
@@ -176,7 +179,7 @@ impl Request {
 
     /// Waits for a complete message without taking it. This can be dropped and
     /// called again. `false` means that the host is gone.
-    async fn ready(&mut self) -> bool {
+    pub async fn ready(&mut self) -> bool {
         while self.length().is_none() {
             if !matches!(self.stream.read_buf(&mut *self.received).await, Ok(1..)) {
                 return false;
@@ -185,7 +188,7 @@ impl Request {
         true
     }
 
-    fn take(&mut self) -> Option<(u8, Zeroizing<String>)> {
+    pub fn take(&mut self) -> Option<(u8, Zeroizing<String>)> {
         let length = self.length()?;
         let message: Zeroizing<Vec<_>> = Zeroizing::new(self.received.drain(..length).collect());
         let text = str::from_utf8(&message[3..]).ok()?;
@@ -194,7 +197,7 @@ impl Request {
 }
 
 /// What the phone scans, which is the same as what an operator would type.
-pub(crate) fn qr(code: &str, address: &str) -> Zeroizing<String> {
+fn qr(code: &str, address: &str) -> Zeroizing<String> {
     let text = Zeroizing::new(format!("{}/{address}", code.replace(' ', "")));
     let image = QrCode::new(text.as_bytes()).expect("the text is short enough");
     // Force black modules on a white background for dark terminal themes.
@@ -374,8 +377,11 @@ async fn locate(
             // Once a search has worked, this only means that no device uses the
             // address that was typed.
             Err(discovery::Error::Blocked) if !missed => {
-                tokio::time::sleep_until(started + LINGER).await;
-                return Err(Ending::Blocked);
+                let linger = async {
+                    tokio::time::sleep_until(started + LINGER).await;
+                    Err(Ending::Blocked)
+                };
+                return unless_cancelled(terminal, linger).await;
             }
             Err(error) => missed |= error == discovery::Error::NotFound,
         }
@@ -422,5 +428,120 @@ impl Store for Saved {
     fn save(&mut self, key: &[u8; 32]) -> Result<bool> {
         let saved = self.profile.state.save_peer(key, &self.name);
         saved.map_err(conflict)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers each question with the next line, and keeps what was on the screen.
+    struct Script {
+        answers: std::collections::VecDeque<&'static str>,
+        screen: Vec<String>,
+    }
+
+    impl Script {
+        fn new(answers: &[&'static str]) -> Self {
+            Self {
+                answers: answers.iter().copied().collect(),
+                screen: Vec::new(),
+            }
+        }
+    }
+
+    impl Terminal for Script {
+        fn say(&mut self, text: &str) {
+            self.screen.push(text.to_owned());
+        }
+
+        async fn ask(&mut self, question: &str) -> Option<Zeroizing<String>> {
+            self.say(question);
+            self.answers
+                .pop_front()
+                .map(|answer| answer.to_owned().into())
+        }
+
+        async fn interrupted(&mut self) {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn only_match_approves_and_only_an_empty_line_cancels() {
+        for (answers, approved) in [
+            (&["match"][..], true),
+            (
+                &["yes", "0745380261", "Match", "match match", " match "],
+                true,
+            ),
+            (&[""], false),
+            (&["mtach", "  "], false),
+            // The operator pressed Control-C or closed the terminal.
+            (&["mtach"], false),
+        ] {
+            let mut script = Script::new(answers);
+            assert_eq!(
+                script.compare(["harbor", "walnut", "lantern"]).await,
+                approved
+            );
+            assert!(script.answers.is_empty());
+            assert_eq!(
+                script.screen[..2],
+                [
+                    "\nCompare all three words, in this order, with the other screen.\n\n    harbor   walnut   lantern\n",
+                    "Type \"match\" only if they are the same on both screens. Press Enter to cancel: ",
+                ]
+            );
+            let last = script.screen.last().unwrap();
+            assert_eq!(last.starts_with("Approved here."), approved);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_operator_chooses_between_networks_by_number() {
+        let loopback = Network::with_address([127, 0, 0, 1].into()).unwrap();
+        let networks = ["192.168.1.10", "10.0.0.5"].map(|address| {
+            let mut network = loopback.clone();
+            network.address = address.parse().unwrap();
+            network
+        });
+        for (answers, chosen) in [
+            (&["1"][..], Ok("192.168.1.10")),
+            (&["0", "3", "en0", "10.0.0.5", " 2 "], Ok("10.0.0.5")),
+            (&["3", ""], Err(Ending::Cancelled)),
+            (&[], Err(Ending::Cancelled)),
+        ] {
+            let mut script = Script::new(answers);
+            let network = pick(networks.to_vec(), &mut script).await;
+            let address = network.map(|network| network.address);
+            assert_eq!(address, chosen.map(|address| address.parse().unwrap()));
+            assert!(script.screen[0].contains("192.168.1.10"));
+        }
+    }
+
+    #[test]
+    fn names_that_look_like_a_code_are_refused_without_repeating_them() {
+        for name in ["laptop", "mac-2", "J.S_mac", "7a", &"a".repeat(32)] {
+            assert_eq!(validate(name), Ok(()));
+        }
+        for name in [
+            "",
+            "0745380261",
+            "074-538-0261",
+            "a b",
+            "caf\u{e9}",
+            &"a".repeat(33),
+        ] {
+            let error = validate(name).unwrap_err();
+            assert!(name.is_empty() || !error.contains(name));
+        }
+    }
+
+    #[test]
+    fn the_qr_code_holds_what_an_operator_would_type() {
+        let expected = QrCode::new("0745380261/192.168.1.10:52811").unwrap();
+        let expected = expected.render::<Dense1x2>().build();
+        assert!(qr("074 538 0261", "192.168.1.10:52811").contains(&expected));
     }
 }

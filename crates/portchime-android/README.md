@@ -22,7 +22,8 @@
 
 ## Forwarding
 
-- Use a numeric Mac IP address for pairing because the invitation includes its own port. Use the session address (IP and port) or an explicit HTTPS relay URL for service lists and forwards.
+- Pass the ten digits and the address shown below them (IP and port) for pairing, because the phone does not search for the Mac. Use the session address (IP and port) or an explicit HTTPS relay URL for service lists and forwards.
+- Implement `attempt(): Boolean` on the object that the app passes to `nativePair`, so that the app can limit how many codes are entered. The native client calls it right before it uses up a code, and refuses to pair if the method is missing or returns `false`.
 - A service refresh on the same route shares the open session because a relay sends traffic only to the newest endpoint for a device key. Stop the forward before switching hosts or routes.
 - Wait for `stop()` to return before starting another forward so that the listener and its workers have finished. Note that cancelling a pairing after approval has reached the Mac cannot undo a save on the Mac.
 

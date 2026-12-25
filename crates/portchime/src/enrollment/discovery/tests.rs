@@ -12,10 +12,10 @@ const WITHDRAWAL: Duration = Duration::from_millis(500);
 
 /// Chooses digits that no other test uses. Every process on this Mac shares the
 /// local-only interface, so this holds one port per number until the process
-/// ends.
+/// ends. Tests that pair with a real code use the other half of the numbers.
 fn number() -> [u8; 3] {
     static HELD: Mutex<Vec<std::net::UdpSocket>> = Mutex::new(Vec::new());
-    for next in 0..100 {
+    for next in 0..50 {
         if let Ok(socket) = std::net::UdpSocket::bind((LOOPBACK, 21_700 + next)) {
             HELD.lock().unwrap().push(socket);
             return format!("{next:03}").into_bytes().try_into().unwrap();

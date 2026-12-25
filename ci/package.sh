@@ -63,7 +63,6 @@ $name/src/enrollment/mod.rs
 $name/src/enrollment/words.txt
 $name/src/forward/desktop.rs
 $name/src/forward/mod.rs
-$name/src/host/code.rs
 $name/src/host/desktop.rs
 $name/src/host/grant_tests.rs
 $name/src/host/identity.rs
@@ -80,11 +79,10 @@ $name/src/pairing/profile.rs
 $name/src/pairing/server.rs
 $name/src/policy/mod.rs
 $name/src/protocol/mod.rs
-$name/src/protocol/pairing.rs
 $name/src/protocol/session.rs
+$name/src/state/attempts.rs
 $name/src/state/grants.rs
 $name/src/state/mod.rs
-$name/src/state/shared.rs
 $name/src/transport/mod.rs
 $name/src/transport/pairing.rs
 $name/src/transport/relay_tests.rs

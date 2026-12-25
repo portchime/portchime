@@ -9,7 +9,7 @@ use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jstring};
 use jni::{JNIEnv, JavaVM};
 use portchime::client::{Event, Failure, Portable, Reach};
-use portchime::pairing::{self, Confirmation};
+use portchime::pairing::{self, Ending, Operator, Store};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -26,20 +26,49 @@ struct Pending {
     task: JoinHandle<Result<()>>,
 }
 
-impl Pending {
-    fn monitor(mut comparison: Confirmation) -> Result<Self> {
-        let (vote, decision) = oneshot::channel();
-        let task = runtime()?.spawn(async move {
-            tokio::select! {
-                biased;
-                reason = comparison.interrupted() => Err(pairing_failure(reason)),
-                decision = decision => match decision {
-                    Ok(matches) => comparison.confirm_until(matches, cancelled()).await.map_err(pairing_failure),
-                    Err(_) => comparison.cancel().await.map_err(pairing_failure),
-                }
-            }
-        });
-        Ok(Self { vote, task })
+/// The comparison on the app's screen.
+struct Screen {
+    words: Option<oneshot::Sender<String>>,
+    vote: oneshot::Receiver<bool>,
+}
+
+impl Operator for Screen {
+    async fn compare(&mut self, words: [&str; 3]) -> bool {
+        if let Some(shown) = self.words.take() {
+            let _ = shown.send(words.join(" "));
+        }
+        (&mut self.vote).await.unwrap_or(false)
+    }
+
+    async fn cancelled(&mut self) {
+        cancelled().await;
+    }
+}
+
+/// The app's peer store. It keeps the reason for a refusal to itself.
+struct Peers(Callback);
+
+impl Peers {
+    fn call(&self, method: &str, key: &[u8; 32]) -> bool {
+        EndpointId::from_bytes(key).is_ok_and(|pin| self.0.invoke(method, Some(&pin.to_string())))
+    }
+}
+
+impl Store for Peers {
+    fn count(&mut self) -> std::result::Result<(), Ending> {
+        // An app without this method cannot limit the attempts, so it cannot pair.
+        let allowed = self.0.invoke("attempt", None);
+        allowed.then_some(()).ok_or(Ending::Limit(15))
+    }
+
+    fn check(&mut self, key: &[u8; 32]) -> std::result::Result<(), Ending> {
+        let accepted = self.call("accepts", key);
+        accepted.then_some(()).ok_or(Ending::Conflict)
+    }
+
+    fn save(&mut self, key: &[u8; 32]) -> std::result::Result<bool, Ending> {
+        let saved = self.call("save", key);
+        saved.then_some(false).ok_or(Ending::NotSaved)
     }
 }
 
@@ -130,17 +159,17 @@ fn failure(error: Failure) -> &'static str {
     }
 }
 
-fn pairing_failure(error: &str) -> &'static str {
-    match pairing::failure(error) {
-        pairing::Failure::Expired => "Expired",
-        pairing::Failure::InvalidInput => INVALID,
-        pairing::Failure::PairingFailed => "PairingFailed",
-        pairing::Failure::Unavailable => "Unavailable",
-        pairing::Failure::Storage => "Storage",
+fn pairing_failure(ending: Ending) -> &'static str {
+    match ending {
+        Ending::Expired => "Expired",
+        Ending::Conflict | Ending::Failed(_) => INVALID,
+        Ending::NotFound | Ending::Cancelled => "Unavailable",
+        Ending::NotSaved => "Storage",
+        _ => "PairingFailed",
     }
 }
 
-// Never unwind across JNI or include an invitation, identity, or upstream
+// Never unwind across JNI or include a code, an identity, or upstream
 // exception text in a message displayed by the app.
 fn call<T: Default>(mut env: JNIEnv<'_>, f: impl FnOnce(&mut JNIEnv<'_>) -> Result<T>) -> T {
     match catch_unwind(AssertUnwindSafe(|| f(&mut env))).unwrap_or(Err(INTERNAL)) {
@@ -177,11 +206,14 @@ impl Callback {
         })
     }
 
-    fn invoke(&self, method: &str, value: &str) -> bool {
+    fn invoke(&self, method: &str, value: Option<&str>) -> bool {
         let Ok(mut env) = self.vm.attach_current_thread() else {
             return false;
         };
         let result: jni::errors::Result<bool> = env.with_local_frame(4, |env| {
+            let Some(value) = value else {
+                return env.call_method(&self.object, method, "()Z", &[])?.z();
+            };
             let arg = env.new_string(value)?;
             env.call_method(
                 &self.object,
@@ -226,9 +258,9 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeStart(
 extern "system" fn Java_com_portchime_client_NativePortchime_nativePair(
     env: JNIEnv<'_>,
     _: JObject<'_>,
-    invitation: JString<'_>,
+    code: JString<'_>,
     label: JString<'_>,
-    ip: JString<'_>,
+    address: JString<'_>,
     peers: JObject<'_>,
 ) -> jstring {
     call(env, |env| {
@@ -237,29 +269,31 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativePair(
             return Err(BUSY);
         }
         let key = client.key.clone().ok_or(INTERNAL)?;
-        let host = text(env, ip)?.parse().map_err(|_| INVALID)?;
+        let address = text(env, address)?.parse().map_err(|_| INVALID)?;
         let label = text(env, label)?;
-        let invitation = Zeroizing::new(text(env, invitation)?);
-        let save = Arc::new(Callback::new(env, peers)?);
-        let check = save.clone();
-        let join = pairing::join_with_identity(
-            key,
-            host,
-            &label,
-            &invitation,
-            move |pin| check.invoke("accepts", &pin.to_string()),
-            move |pin| save.invoke("save", &pin.to_string()),
-        );
-        let confirmation = runtime()?.block_on(async {
-            tokio::select! {
-                biased;
-                _ = cancelled() => Err(CANCELLED),
-                result = join => result.map_err(pairing_failure),
-            }
-        })?;
-        let code = string(env, confirmation.code())?;
-        client.pending = Some(Pending::monitor(confirmation)?);
-        Ok(code)
+        let code = Zeroizing::new(text(env, code)?);
+        let store = Peers(Callback::new(env, peers)?);
+        let (show, words) = oneshot::channel();
+        let (vote, decision) = oneshot::channel();
+        let screen = Screen {
+            words: Some(show),
+            vote: decision,
+        };
+        let runtime = runtime()?;
+        let task = runtime.spawn(async move {
+            pairing::join_with_identity(key, &label, &code, address, store, screen)
+                .await
+                .map(drop)
+                .map_err(pairing_failure)
+        });
+        // The attempt ends by itself if the app interrupts it before this.
+        let Ok(words) = runtime.block_on(words) else {
+            let ended = runtime.block_on(task).map_err(|_| INTERNAL)?;
+            return Err(ended.err().unwrap_or(INTERNAL));
+        };
+        let words = string(env, &words)?;
+        client.pending = Some(Pending { vote, task });
+        Ok(words)
     })
 }
 
@@ -382,7 +416,7 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeOpen(
                     Event::Connecting | Event::Offline => "Connecting",
                     _ => return,
                 };
-                if !report.invoke("report", status) {
+                if !report.invoke("report", Some(status)) {
                     failed.notify_one();
                     return;
                 }
@@ -400,12 +434,12 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeOpen(
             if let Some(tx) = ready.into_inner().unwrap() {
                 let _ = tx.send(Err(error.unwrap_or(CANCELLED)));
             } else if let Some(error) = error {
-                report.invoke("report", error);
+                report.invoke("report", Some(error));
             }
         });
         let task = runtime.spawn(async move {
             if forward.await.is_err() {
-                notify.invoke("report", INTERNAL);
+                notify.invoke("report", Some(INTERNAL));
             }
         });
         let outcome = runtime.block_on(async {

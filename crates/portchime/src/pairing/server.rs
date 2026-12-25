@@ -101,7 +101,8 @@ impl Server {
                 } = owner;
                 drop(stopped);
                 let (tag, text) = match result {
-                    Ok(known) => (PAIRED, paired(&store.name, known)),
+                    Ok(Some(known)) => (PAIRED, paired(&store.name, known)),
+                    Ok(None) => (CHOOSE, String::new()),
                     Err(ending) => (ENDED, ending.text(&store.name)),
                 };
                 let _ = send(&mut stream, tag, &text).await;
@@ -272,18 +273,19 @@ impl Deadline {
     }
 }
 
+/// Returns whether the other device was already saved, or `None` if the operator
+/// has to choose a network first.
 async fn attempt(
     identity: &SecretKey,
     bind: Option<IpAddr>,
     window: Duration,
     store: &mut Saved,
     owner: &mut Owner,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     // A blocked operator should find out before anything else happens.
     store.wait()?;
     let Some(network) = choose(bind)? else {
-        send(&mut owner.stream, CHOOSE, "").await?;
-        return Err(Ending::Cancelled);
+        return Ok(None);
     };
     let key = SecretKey::generate();
     let local = key.public();
@@ -312,7 +314,7 @@ async fn attempt(
             Ok(()) => {
                 drop(announcement);
                 listener.stop_accepting().await;
-                claimed(
+                host(
                     &mut link,
                     (local, identity),
                     (code, claim),
@@ -329,7 +331,7 @@ async fn attempt(
     }
     .await;
     listener.close().await;
-    result
+    result.map(Some)
 }
 
 /// Announces a code that nobody else on this network uses.
@@ -341,6 +343,12 @@ async fn publish(
     const RANDOM: &str = "could not generate a code";
     for _ in 0..TRIES {
         let code = Code::generate().ok_or(RANDOM)?;
+        // The tests for discovery use the other half of the numbers.
+        #[cfg(test)]
+        let code = std::iter::once(code)
+            .chain(std::iter::from_fn(Code::generate))
+            .find(|code| code.number()[1] >= b'5')
+            .ok_or(RANDOM)?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).map_err(|_| RANDOM)?;
         let listing = Listing {
@@ -417,7 +425,7 @@ async fn reserve(listener: &mut Listener, listing: &Listing) -> Result<(Link, Cl
 }
 
 /// Runs the attempt on the one connection that claimed the code.
-async fn claimed(
+async fn host(
     link: &mut Link,
     (local, identity): (EndpointId, &SecretKey),
     (code, claim): (Code, Claim),
