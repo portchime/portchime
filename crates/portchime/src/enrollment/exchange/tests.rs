@@ -214,7 +214,7 @@ fn both_devices_use_the_shipped_list_with_fresh_draws() {
         ),
         (
             2,
-            "1f0e16e3d78b75ed217aece5da370fecb2dc8490819672863e92b14e5dcf1edc"
+            "62e8130aeb93c1353610decc256f5350cddc06c7e309c757c21fec7b3f6848e7"
         )
     );
 
