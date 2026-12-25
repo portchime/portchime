@@ -235,6 +235,8 @@ pub async fn invite(
         };
         gone = STOPPED;
         match tag {
+            // The operator can cancel while this message is on its way.
+            CHOOSE if !open => return Err(Ending::Cancelled.text(name)),
             CHOOSE => {
                 let network = ask_network(terminal).await.map_err(|e| e.text(name))?;
                 bind = Some(network.address);
@@ -302,7 +304,7 @@ pub async fn join(
     }?;
     #[cfg(not(target_os = "macos"))]
     let profile = ClientProfile::open(directory, options.create_profile)?;
-    match run(profile, name, options, terminal).await {
+    match run(profile, name, options, WINDOW, terminal).await {
         // The host can have granted something after an earlier attempt that only
         // it saved, so this device cannot say that nothing is shared.
         Ok(_) => Ok(format!(
@@ -316,6 +318,7 @@ pub(crate) async fn run(
     profile: ClientProfile,
     name: &str,
     options: Join,
+    window: Duration,
     terminal: &mut impl Terminal,
 ) -> Result<bool> {
     let identity = profile.key.clone();
@@ -345,7 +348,8 @@ pub(crate) async fn run(
         question = "That is not a valid code. Check the ten digits and enter them again: ";
     };
     let (bind, offer) = locate(code.number(), network.as_ref(), options, terminal).await?;
-    claim(&identity, bind, code, offer, &mut store, terminal).await
+    let store = &mut store;
+    claim(&identity, bind, code, offer, window, store, terminal).await
 }
 
 /// Finds the host that shows these digits, and asks for its address if the

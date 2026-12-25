@@ -37,6 +37,9 @@ use crate::enrollment::exchange::{
 };
 use crate::transport::pairing::Client;
 
+/// How long a code is valid, and how long the operators can compare the words
+/// after that.
+const WINDOW: Duration = Duration::from_secs(300);
 /// How long the other device may take for a step that needs no operator.
 const STEP: Duration = Duration::from_secs(5);
 /// How long to wait for the other device to say that it saved this one.
@@ -236,12 +239,16 @@ pub(crate) async fn read(connection: &Connection, recv: &mut RecvStream) -> Resu
     Ok(frame)
 }
 
-impl Link {
-    async fn write(&mut self, frame: &[u8]) -> Result<()> {
-        let written = self.send.write_all(frame).await;
-        written.map_err(|_| Ending::from_closed(&self.connection))
-    }
+/// Sends one frame. Without the limit, a device that stops reading could hold up
+/// this one for as long as it keeps the connection alive.
+async fn write(connection: &Connection, send: &mut SendStream, frame: &[u8]) -> Result<()> {
+    timeout(STEP, send.write_all(frame))
+        .await
+        .map_err(|_| Ending::Lost)?
+        .map_err(|_| Ending::from_closed(connection))
+}
 
+impl Link {
     pub fn channel(&self, local: EndpointId) -> Result<Channel> {
         let mut binding = [0; 32];
         self.connection
@@ -261,7 +268,7 @@ impl Link {
         mut frame: Frame,
     ) -> Result<Comparison> {
         loop {
-            self.write(&frame).await?;
+            write(&self.connection, &mut self.send, &frame).await?;
             let reply = timeout(STEP, read(&self.connection, &mut self.recv))
                 .await
                 .map_err(|_| Ending::Lost)??;
@@ -273,7 +280,7 @@ impl Link {
                 Step::Reply(next, reply) => (exchange, frame) = (next, reply),
                 Step::Compare(comparison, last) => {
                     if let Some(last) = last {
-                        self.write(&last).await?;
+                        write(&self.connection, &mut self.send, &last).await?;
                     }
                     return Ok(comparison);
                 }
@@ -281,22 +288,26 @@ impl Link {
         }
     }
 
-    /// Collects both approvals. The joining device sends its own right away. The
-    /// host gets its own back, to send once it has saved the other device.
+    /// Collects both approvals until `limit`. The joining device sends its own
+    /// right away. The host gets its own back, to send once it has saved the
+    /// other device.
     async fn approve(
         &mut self,
         mut comparison: Comparison,
         host: bool,
         operator: &mut impl Operator,
+        limit: impl Future<Output = ()>,
     ) -> Result<(Approved, Option<Frame>)> {
         let words = comparison.words();
         let mut other = pin!(read(&self.connection, &mut self.recv));
+        let mut limit = pin!(limit);
         let mut received = false;
         {
             let mut answer = pin!(operator.compare(words));
             loop {
                 tokio::select! {
                     biased;
+                    () = &mut limit => return Err(Ending::Expired),
                     vote = &mut other, if !received => {
                         comparison = comparison.receive(&vote?)?;
                         received = true;
@@ -317,8 +328,10 @@ impl Link {
         let vote = if host {
             Some(vote)
         } else {
-            let sent = self.send.write_all(&vote).await;
-            sent.map_err(|_| Ending::from_closed(&self.connection))?;
+            // The host cannot use an approval that is only partly sent, so
+            // stopping here still means that nothing was saved.
+            let sent = write(&self.connection, &mut self.send, &vote);
+            unless_cancelled(operator, sent).await?;
             None
         };
         if !received {
@@ -333,6 +346,7 @@ impl Link {
                 biased;
                 vote = other => vote,
                 () = operator.cancelled() => Err(Ending::Cancelled),
+                () = limit => Err(if host { Ending::Expired } else { Ending::Lost }),
             };
             comparison = vote
                 .and_then(|vote| Ok(comparison.receive(&vote)?))
@@ -353,9 +367,9 @@ impl Link {
         let mut confirmed = false;
         let finish = async {
             if let Some(vote) = vote {
-                self.write(&vote).await?;
+                write(&self.connection, &mut self.send, &vote).await?;
             }
-            self.write(&receipt).await?;
+            write(&self.connection, &mut self.send, &receipt).await?;
             self.send.finish().map_err(|_| Ending::Lost)?;
             saved.confirm(&read(&self.connection, &mut self.recv).await?)?;
             confirmed = matches!(self.recv.read(&mut [0]).await, Ok(None));
@@ -395,6 +409,7 @@ async fn claim(
     bind: IpAddr,
     code: Code,
     offer: Offer,
+    window: Duration,
     store: &mut impl Store,
     operator: &mut impl Operator,
 ) -> Result<bool> {
@@ -417,8 +432,8 @@ async fn claim(
                 send,
                 recv,
             };
-            let result = guest(&mut link, (local, identity), (code, offer), store, operator);
-            let result = result.await;
+            let (own, code) = ((local, identity), (code, offer));
+            let result = guest(&mut link, own, code, window, store, operator).await;
             // Close the connection before the stream, whose end says nothing.
             close(&connection, result);
             result
@@ -437,6 +452,7 @@ async fn guest(
     link: &mut Link,
     (local, identity): (EndpointId, &SecretKey),
     (code, offer): (Code, Offer),
+    window: Duration,
     store: &mut impl Store,
     operator: &mut impl Operator,
 ) -> Result<bool> {
@@ -446,7 +462,10 @@ async fn guest(
     store.count()?;
     let comparison = unless_cancelled(operator, link.exchange(exchange, frame)).await?;
     store.check(&comparison.peer())?;
-    let approved = link.approve(comparison, false, operator).await?;
+    // The host ends the attempt when the time is up. This one only matters if the
+    // host never does, so it leaves the decision to the host's clock.
+    let limit = sleep(window + STEP);
+    let approved = link.approve(comparison, false, operator, limit).await?;
     let saved = link.save(approved, operator, store).await;
     saved.map_err(|ending| match ending {
         // The host saved this device before it sent its approval.
@@ -471,7 +490,8 @@ pub async fn join_with_identity(
     let bind = crate::client::source(address).ok_or(Ending::NotFound)?;
     let ask = async { Ok(discovery::ask(bind, code.number(), address).await?) };
     let offer = unless_cancelled(&mut operator, ask).await?;
-    claim(&identity, bind, code, offer, &mut store, &mut operator).await
+    let (store, operator) = (&mut store, &mut operator);
+    claim(&identity, bind, code, offer, WINDOW, store, operator).await
 }
 
 #[cfg(all(test, feature = "desktop", feature = "client"))]

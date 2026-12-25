@@ -266,7 +266,10 @@ fn main() -> ExitCode {
             matches!(
                 name,
                 Some("grant" | "identity" | "open" | "list" | "--route" | "--session" | "--relay" | "--listen")
-            ) || name.is_some_and(|name| name.starts_with(|c: char| c.is_ascii_digit()))
+            ) || name.is_some_and(|name| {
+                name.trim_start_matches('-')
+                    .starts_with(|c: char| c.is_ascii_digit())
+            })
         }) {
             eprintln!("error: invalid desktop arguments. See 'portchime --help'.");
             std::process::exit(2);

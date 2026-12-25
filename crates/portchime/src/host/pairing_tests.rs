@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::thread;
 
-use iroh::{EndpointId, SecretKey, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use rusqlite::Connection;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -11,15 +11,17 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::enrollment::code::Code;
 use crate::enrollment::discovery::{Announcement, Network, Offer, ask};
-use crate::enrollment::exchange::{Claim, Exchange, Frame};
+use crate::enrollment::exchange::{Claim, Comparison, Exchange, Frame};
 use crate::enrollment::{Listing, exchange};
 use crate::pairing::{Ending, Join, Link, Terminal, invite, join_with, read};
-use crate::transport::pairing::{Client, Listener};
+use crate::transport::pairing::{Client, frugal};
 use crate::transport::{Endpoint, Route};
 
 const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const LOCAL: SocketAddr = SocketAddr::new(IP, 0);
 const LIMIT: Duration = Duration::from_secs(20);
+/// How long operators have to compare the words, unless a test shortens it.
+const WINDOW: Duration = Duration::from_secs(300);
 
 const CODE: &str = "Enter the code shown on the other Mac: ";
 const AGAIN: &str = "That is not a valid code. Check the ten digits and enter them again: ";
@@ -344,9 +346,13 @@ fn join(device: &Device, name: &str, address: SocketAddr) -> Joined {
 }
 
 fn join_as(device: &Device, name: &str, options: Join) -> Joined {
+    join_for(device, name, options, WINDOW)
+}
+
+fn join_for(device: &Device, name: &str, options: Join, window: Duration) -> Joined {
     let (profile, name) = (device.client(), name.to_owned());
     Seat::start(async move |mut screen: Screen| {
-        join_with(profile, &name, options, &mut screen).await
+        join_with(profile, &name, options, window, &mut screen).await
     })
 }
 
@@ -399,6 +405,72 @@ impl Raw {
         let refused = matches!(answer.await, Ok(Err(Ending::Lost)));
         self.client.close().await;
         refused
+    }
+}
+
+/// A host that a test controls frame by frame. It has done its part of the
+/// exchange, so both devices can show the words.
+struct RawHost {
+    endpoint: iroh::Endpoint,
+    link: Link,
+    comparison: Comparison,
+}
+
+impl RawHost {
+    /// Accepts this many bytes from the joining device and nothing after them.
+    async fn meet(lab: &Lab, bytes: u32, window: Duration) -> (Self, Joined) {
+        let network = Network::with_address(IP).unwrap();
+        let key = SecretKey::generate();
+        let local = key.public();
+        let endpoint = frugal(key, bytes).await;
+        let address = endpoint.bound_sockets()[0];
+        let (code, listing, mut announcement) = loop {
+            let code = Code::generate().unwrap();
+            let listing = Listing {
+                number: code.number(),
+                id: [9; 16],
+                // An expiry in the past does not matter, because only the host
+                // decides.
+                expiry: 0,
+                key: *local.as_bytes(),
+            };
+            if code.number()[1] >= b'5'
+                && let Ok(started) = Announcement::start(&network, Offer { listing, address }).await
+            {
+                break (code, listing, started);
+            }
+        };
+        let options = Join {
+            address: Some(announcement.address()),
+            ..Join::default()
+        };
+        let mut guest = join_for(&lab.client, "laptop", options, window);
+        guest.sees(CODE).await;
+        guest.types(&code.text());
+        let connection = tokio::select! {
+            incoming = endpoint.accept() => incoming.unwrap().await.unwrap(),
+            _ = announcement.serve() => unreachable!(),
+        };
+        connection.set_receive_window(0u32.into());
+        let (send, mut recv) = connection.accept_bi().await.unwrap();
+        let claim = read(&connection, &mut recv).await.unwrap();
+        let claim = Claim::read(&listing, &claim).unwrap();
+        let mut link = Link {
+            connection,
+            send,
+            recv,
+        };
+        let seed = Zeroizing::new(lab.host.key.to_bytes());
+        let channel = link.channel(local).unwrap();
+        let (exchange, frame) = Exchange::host(code, claim, channel, seed).unwrap();
+        let comparison = link.exchange(exchange, frame).await.unwrap();
+        guest.words().await;
+        let host = Self {
+            endpoint,
+            link,
+            comparison,
+        };
+        (host, guest)
     }
 }
 
@@ -729,7 +801,7 @@ async fn the_code_expires_unless_someone_claims_it_in_time() {
         assert_eq!(host.ends().await.unwrap_err(), expired);
 
         lab.stop();
-        lab.run_for(Duration::from_secs(4));
+        lab.run_for(Duration::from_secs(6));
         let (mut host, code, address) = lab.issue().await;
         let shown = std::time::Instant::now();
         let mut guest = lab.join(address);
@@ -743,8 +815,34 @@ async fn the_code_expires_unless_someone_claims_it_in_time() {
         guest.approves().await;
         assert_eq!(host.ends().await.unwrap_err(), expired);
         assert_eq!(guest.ends().await, Err(Ending::Expired));
-        assert!(shown.elapsed() > Duration::from_secs(6));
+        assert!(shown.elapsed() > Duration::from_secs(8));
         lab.assert_unpaired();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_claim_in_time_does_not_extend_the_code() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        lab.stop();
+        lab.run_for(Duration::from_secs(4));
+        let (host, code, address) = lab.issue().await;
+        let listed = listed(&code, address).await;
+        let mut raw = Raw::connect(&lab.client.key, &code, &listed).await;
+        raw.link.send.write_all(&raw.claim).await.unwrap();
+        // The host now waits five seconds for the next frame.
+        read(&raw.link.connection, &mut raw.link.recv)
+            .await
+            .unwrap();
+        let ending = Ending::Expired.text("phone");
+        assert_eq!(host.ends().await.unwrap_err(), ending);
+        let closed = read(&raw.link.connection, &mut raw.link.recv).await;
+        assert_eq!(closed.err(), Some(Ending::Expired));
+        raw.client.close().await;
+        lab.stop();
+        assert!(lab.host.peers().is_empty());
     })
     .await
     .unwrap();
@@ -871,57 +969,104 @@ async fn a_host_that_disappears_after_an_approval_never_becomes_trusted() {
     timeout(LIMIT, async {
         let mut lab = Lab::new();
         lab.stop();
-        let network = Network::with_address(IP).unwrap();
-        let key = SecretKey::generate();
-        let local = key.public();
-        let mut listener = Listener::bind(key, LOCAL).await.unwrap();
-        let (code, listing, mut announcement) = loop {
-            let code = Code::generate().unwrap();
-            let listing = Listing {
-                number: code.number(),
-                id: [9; 16],
-                expiry: 0,
-                key: *local.as_bytes(),
-            };
-            let address = listener.address();
-            if code.number()[1] >= b'5'
-                && let Ok(started) = Announcement::start(&network, Offer { listing, address }).await
-            {
-                break (code, listing, started);
-            }
-        };
-        let mut guest = lab.join(announcement.address());
-        guest.sees(CODE).await;
-        guest.types(&code.text());
-        let connection = tokio::select! {
-            connection = listener.accept() => connection.unwrap(),
-            _ = announcement.serve() => unreachable!(),
-        };
-        connection.set_max_concurrent_bi_streams(1u32.into());
-        let (send, mut recv) = connection.accept_bi().await.unwrap();
-        let claim = read(&connection, &mut recv).await.unwrap();
-        // An expiry in the past does not matter, because only the host decides.
-        let claim = Claim::read(&listing, &claim).unwrap();
-        let mut link = Link { connection, send, recv };
-        let seed = Zeroizing::new(lab.host.key.to_bytes());
-        let channel = link.channel(local).unwrap();
-        let (exchange, frame) = Exchange::host(code, claim, channel, seed).unwrap();
-        let comparison = link.exchange(exchange, frame).await.unwrap();
-        guest.words().await;
+        let (mut host, mut guest) = RawHost::meet(&lab, 1024, WINDOW).await;
         guest.approves().await;
-        let vote = read(&link.connection, &mut link.recv).await.unwrap();
-        comparison.receive(&vote).unwrap();
+        let vote = read(&host.link.connection, &mut host.link.recv).await;
+        host.comparison.receive(&vote.unwrap()).unwrap();
         let mut state = State::open(&paths::database(&lab.host.dir, false).unwrap()).unwrap();
         state
             .save_peer(lab.client.key.public().as_bytes(), "phone")
             .unwrap();
         drop(state);
-        link.connection.close(0u32.into(), b"");
-        listener.close().await;
+        host.link.connection.close(0u32.into(), b"");
+        host.endpoint.close().await;
         assert_eq!(guest.ends().await, Err(Ending::LostLate));
         assert_eq!(Ending::LostLate.text("laptop"), "the connection was lost after you approved. Nothing was saved here, but the other device may have saved this one. Run both commands again with the same names");
         assert_eq!(lab.host.peers().len(), 1);
         assert!(lab.client.peers().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_host_that_never_answers_cannot_hold_up_the_joining_device() {
+    for approves in [true, false] {
+        timeout(LIMIT, async {
+            let mut lab = Lab::new();
+            lab.stop();
+            // The joining device allows the host five more seconds than this.
+            let (_host, mut guest) = RawHost::meet(&lab, 1024, Duration::ZERO).await;
+            let ending = if approves {
+                guest.approves().await;
+                Ending::LostLate
+            } else {
+                Ending::Expired
+            };
+            assert_eq!(guest.ends().await, Err(ending));
+            assert!(lab.client.peers().is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_host_that_stops_reading_cannot_keep_the_operator_from_cancelling() {
+    for cancels in [true, false] {
+        timeout(LIMIT, async {
+            let mut lab = Lab::new();
+            lab.stop();
+            // This is enough for the exchange, but not for the approval as well.
+            let (_host, mut guest) = RawHost::meet(&lab, 500, WINDOW).await;
+            guest.approves().await;
+            let started = std::time::Instant::now();
+            if cancels {
+                guest.interrupts();
+                assert_eq!(guest.ends().await, Err(Ending::Cancelled));
+                assert!(started.elapsed() < Duration::from_secs(2));
+            } else {
+                assert_eq!(guest.ends().await, Err(Ending::Lost));
+            }
+            assert!(lab.client.peers().is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_joining_device_that_stops_reading_cannot_hold_up_the_host() {
+    timeout(LIMIT, async {
+        let mut lab = Lab::new();
+        let (host, code, address) = lab.issue().await;
+        let listed = listed(&code, address).await;
+        let key = SecretKey::generate();
+        let local = key.public();
+        let endpoint = frugal(key, 0).await;
+        let target = EndpointAddr::from_parts(
+            EndpointId::from_bytes(&listed.listing.key).unwrap(),
+            [TransportAddr::Ip(listed.address)],
+        );
+        let connection = endpoint.connect(target, exchange::ALPN).await.unwrap();
+        let (send, recv) = connection.open_bi().await.unwrap();
+        let mut link = Link {
+            connection,
+            send,
+            recv,
+        };
+        let seed = Zeroizing::new(lab.client.key.to_bytes());
+        let (code, channel) = (Code::parse(&code).unwrap(), link.channel(local).unwrap());
+        let (_, claim) = Exchange::join(code, &listed.listing, channel, seed).unwrap();
+        link.send.write_all(&claim).await.unwrap();
+        assert_eq!(host.ends().await.unwrap_err(), Ending::Lost.text("phone"));
+
+        // The next attempt can start right away.
+        let (host, ..) = lab.issue().await;
+        host.interrupts();
+        host.ends().await.unwrap_err();
+        lab.stop();
+        assert!(lab.host.peers().is_empty());
     })
     .await
     .unwrap();

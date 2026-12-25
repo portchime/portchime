@@ -153,6 +153,28 @@ pub(crate) async fn stall_handshakes(
     stalled
 }
 
+/// An endpoint on loopback that accepts only this many bytes on a connection. The
+/// test has to set the receive window to zero after connecting, because reading
+/// makes room for more otherwise.
+#[cfg(all(test, feature = "desktop"))]
+pub(crate) async fn frugal(key: SecretKey, bytes: u32) -> iroh::Endpoint {
+    let transport = QuicTransportConfig::builder().receive_window(bytes.into());
+    iroh::Endpoint::builder(presets::Empty)
+        .clear_ip_transports()
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .secret_key(key)
+        .crypto_provider(Arc::new(CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        }))
+        .transport_config(transport.build())
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap()
+}
+
 #[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;

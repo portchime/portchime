@@ -20,9 +20,6 @@ use crate::policy::Policy;
 use crate::state::{Attempt, State};
 use crate::transport::{Error, pairing::Listener};
 
-/// How long a code can be claimed, and how long the operators can compare the
-/// words after that.
-const WINDOW: Duration = Duration::from_secs(300);
 /// A stranger can take the digits of every code that this host tries.
 const TRIES: usize = 10;
 /// Devices that have connected but not sent a valid claim yet.
@@ -309,23 +306,10 @@ async fn attempt(
             error = announcement.serve() => Err(error.into()),
             claimed = reserve(&mut listener, &listing) => claimed,
         }?;
-        // This device might have slept since the last look at the clock.
-        let result = match deadline.check() {
-            Ok(()) => {
-                drop(announcement);
-                listener.stop_accepting().await;
-                host(
-                    &mut link,
-                    (local, identity),
-                    (code, claim),
-                    window,
-                    store,
-                    owner,
-                )
-                .await
-            }
-            Err(expired) => Err(expired),
-        };
+        drop(announcement);
+        listener.stop_accepting().await;
+        let (own, code) = ((local, identity), (code, claim));
+        let result = host(&mut link, own, code, (deadline, window), store, owner).await;
         close(&link.connection, result);
         result
     }
@@ -429,21 +413,27 @@ async fn host(
     link: &mut Link,
     (local, identity): (EndpointId, &SecretKey),
     (code, claim): (Code, Claim),
-    window: Duration,
+    (deadline, window): (Deadline, Duration),
     store: &mut Saved,
     owner: &mut Owner,
 ) -> Result<bool> {
     let seed = Zeroizing::new(identity.to_bytes());
     let (exchange, frame) = Exchange::host(code, claim, link.channel(local)?, seed)?;
-    let comparison = unless_cancelled(owner, link.exchange(exchange, frame)).await?;
-    store.check(&comparison.peer())?;
-    // The operators get the whole time, even for a code claimed at the last second.
-    let deadline = Deadline::after(window);
-    let approved = tokio::select! {
+    // The words may only appear while the code is valid. This device can also
+    // have slept since the claim arrived.
+    let comparison = tokio::select! {
         biased;
         ending = deadline.passed() => Err(ending),
-        approved = link.approve(comparison, true, owner) => approved,
+        comparison = unless_cancelled(owner, link.exchange(exchange, frame)) => comparison,
     }?;
+    store.check(&comparison.peer())?;
+    deadline.check()?;
+    // The operators get the whole time, even for a code claimed at the last second.
+    let deadline = Deadline::after(window);
+    let limit = async {
+        deadline.passed().await;
+    };
+    let approved = link.approve(comparison, true, owner, limit).await?;
     deadline.check()?;
     link.save(approved, owner, store).await
 }
