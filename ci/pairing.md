@@ -49,19 +49,19 @@ The first successful activation upgrades the profile database to schema version 
 
    The terminal displays a ten-digit code and a fallback `Address` (`IP:PORT`), and stays in the foreground. The code lasts five minutes and works once. The host decides when the code expires so that clock skew between two computers does not look like a failed pairing.
 
-4. On the client, start joining with a local name for the host (`laptop`). Use `--create-profile` once on first use so that retries reuse the original protected key. Omit `--address` on macOS to exercise Bonjour local discovery, or pass `--address IP:PORT` (or enter it when prompted) on Linux or on networks that block multicast.
+4. On the client, start joining with a local name for the host (`laptop`). `--create-profile` creates a new client profile on first use and keeps an existing profile if repeated, so the first command can be run again as written. Omit `--address` on macOS to exercise Bonjour local discovery, or pass `--address IP:PORT` (or enter it when prompted) on Linux or on networks that block multicast.
 
    ```sh
    portchime --profile ./client pair join laptop --create-profile --bind 10.73.5.2
    ```
 
-   Note that the CLI reads from the controlling terminal and keeps the code visible while typing so that typos are easy to catch. Spaces are optional, and a typo caught by the check digit can be re-entered without using up an attempt. The code is never a command argument, and a device name consisting only of digits is refused.
+   Note that the CLI reads from the controlling terminal and keeps the code visible while typing so that typos are easy to catch. Spaces are optional, and a typo caught by the check digit can be re-entered without using up an attempt. The code is never a command argument, and a device name that looks like a code (ten digits starting with `0` and containing no letters) is refused.
 
    Note that Apple's Terminal does not need separate permission for the local network on macOS, while another terminal app may trigger a macOS local network prompt. Allow it so that discovery can find the host. If the client cannot find the host, Portchime prompts for the `Address` shown on the host screen.
 
 5. Both terminals now show three words in order and ask to type `match` only if all three words match in the same order on both screens. Compare all three words on both displays. Type `match` on each terminal only if every word matches in order, or press Enter on a blank line to cancel. Either side can confirm first, and the words stay visible while waiting for the other device.
 
-   Both terminals should finish with `Paired with phone. Nothing is shared yet.` on the host and `Paired with laptop. Nothing is shared yet.` on the client. Check the loopback listener for zero accepts. After stopping the host, verify schema version 5, one confirmed peer on each side with matching public keys, and zero grants. Keep codes, words, keys, and private addresses out of logs and reports.
+   The host finishes with `Paired with phone. Nothing is shared yet.` (or `Paired with phone. Existing access has not changed.` when pairing again with a device that is already saved). The client finishes with `Paired with laptop. Pairing shares nothing by itself.`, because only the host knows what it shares. Check the loopback listener for zero accepts. After stopping the host, verify schema version 5, one confirmed peer on each side with matching public keys, and zero grants. Keep codes, words, keys, and private addresses out of logs and reports.
 
 ## Denial, Interruption, and Recovery
 
@@ -71,10 +71,10 @@ The first successful activation upgrades the profile database to schema version 
 - **macOS blocks the local network** - If macOS blocks local network access for the terminal app, Portchime fails with `macOS does not let this terminal app use the local network. Allow it in System Settings, Privacy & Security, Local Network, and try again`.
 - **Wrong secret digits** - Entering a syntactically valid code with different secret digits uses up the code on the first guess. Both devices fail with `the code did not match. Nothing was saved. Start again with a new code`.
 - **Rate limit** - Each profile allows at most three codes shown and three codes entered in 15 minutes, counted separately and saved in the profile database before showing or sending a code. A fourth attempt fails with `three codes were used in the last 15 minutes. Try again in 12 minutes` (or `1 minute`) and shows no code. If a saved timestamp is in the future, Portchime clamps it to the current time so that a clock change can neither lift the limit early nor extend it beyond 15 minutes.
-- **Failed setup** - A bad bind address (such as `0.0.0.0`) or a digit-only device name fails before showing a code and does not consume an attempt.
-- **Different words, blank answer, or cancellation** - Typing anything other than `match` prompts again with `Type "match", or press Enter to cancel: ` so that a typo does not waste one of the three attempts. Pressing Enter on a blank line or pressing Control-C cancels the attempt. The cancelling device reports `cancelled. Nothing was saved`, the other device reports `the other device cancelled. Nothing was saved`, and neither database saves a peer.
+- **Failed setup** - A bad bind address (such as `0.0.0.0`) or a name that looks like a code (ten digits starting with `0`, with no letters) fails before showing a code and does not consume an attempt.
+- **Different words, blank answer, or cancellation** - Typing anything other than `match` prompts again with `Type "match", or press Enter to cancel: ` so that a typo does not waste one of the three attempts. Cancelling works at every point with a blank line or Control-C. Before approval, the cancelling device reports `cancelled. Nothing was saved`, the other device reports `the other device cancelled. Nothing was saved`, and neither database saves a peer. If the client cancels after approving while waiting for the host, it reports `cancelled after you approved. Nothing was saved here, but the other device may have saved this one. Check its screen`.
 - **Disconnected before approving** - If the connection drops before the local operator approves, Portchime fails with `the connection was lost. Nothing was saved. Start again with a new code`.
-- **Expiry** - If the five-minute code deadline passes before pairing completes, Portchime reports `the code expired. Nothing was saved. Start again with a new code`.
+- **Expiry** - The code lasts five minutes for the claim, and the comparison has a separate five-minute window of its own. No attempt can outlast its time limits. If either deadline passes before pairing completes, Portchime reports `the code expired. Nothing was saved. Start again with a new code`.
 - **Competing claim** - Anyone on the same network can see the first three public digits and connect first, consuming the code without being able to pair. The host stops announcing after the first valid claim, and any other claimant is rejected. Run `pair invite` again for a fresh code.
 - **Name conflict** - Pairing a different key under an existing local name (or the same key under a different name) is rejected before showing the words so that a name cannot silently replace a trusted key.
 - **One-sided save or disconnect after approval** - Both devices save with `State::save_peer` after receiving both approvals and then exchange a `saved` confirmation. If one device saves and the other does not confirm, it reports `this device saved <name>, but the other one did not confirm. Check its screen. If it shows an error, run both commands again with the same names`. If the connection drops after local approval before saving, it reports `the connection was lost after you approved. Nothing was saved here, but the other device may have saved this one. Run both commands again with the same names`.
@@ -82,8 +82,8 @@ The first successful activation upgrades the profile database to schema version 
 ### Recovering an Incomplete Pairing
 
 1. Check both screens and keep both existing profiles intact. Do not delete the profile or replace the protected key.
-2. Run `pair invite <device>` on the host and `pair join <host>` on the client again with the same local names, omitting `--create-profile` so that the client reuses its original key.
-3. Compare all three words in order and type `match` on both screens. An exact retry preserves the original peer record and approval time on the side that already saved (printing `Paired with <name>. Existing access has not changed.`), completes the missing side, and grants no services.
+2. Run `pair invite <device>` on the host and `pair join <host>` on the client again with the same local names. `--create-profile` keeps an existing profile intact, so repeating the initial `pair join` command also reuses the original key.
+3. Compare all three words in order and type `match` on both screens. An exact retry preserves the original peer record and approval time on the side that already saved (printing `Paired with <name>. Existing access has not changed.` on the host and `Paired with <name>. Pairing shares nothing by itself.` on the client), completes the missing side, and grants no services.
 
 ### macOS Client Recovery
 
@@ -112,4 +112,4 @@ Both devices open a fresh temporary endpoint per attempt over `portchime/pair/2`
    python3 -B ci/pairing.py target/release/portchime
    ```
 
-   The fixture checks failed setup (wildcard bind and digit-only name), a free check-digit typo, wrong secret digits, a non-match typo re-prompt followed by blank cancellation, a blank cancellation on the host, the 3-code rate limit on both profiles, an interrupted client (`SIGTERM`), first pairing, pairing again with the same names, host restart, schema version 5, unchanged `approved_at`, zero grants, zero TCP accepts, restored terminal echo, and strict redaction of codes, words, and addresses from redirected output and CI errors.
+   The fixture checks failed setup (wildcard bind and a misplaced code in place of a name), a free check-digit typo, wrong secret digits, a non-match typo re-prompt followed by blank cancellation, a blank cancellation on the host, the 3-code rate limit on both profiles, an interrupted client (`SIGTERM`), first pairing (including confirming the host is still asking and has saved nothing after only the client approves), pairing again with the same names, distinct words across attempts, host restart, schema version 5, unchanged `approved_at`, zero grants, zero TCP accepts, restored terminal echo, and strict redaction of codes, words, and addresses from terminal redirected output, `host run` output, and CI errors.

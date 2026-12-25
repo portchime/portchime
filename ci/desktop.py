@@ -4,6 +4,7 @@ import base64
 import os
 import re
 import select
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -23,6 +24,7 @@ from pairing import (
     mac_store as _mac_store,
     private_store,
     require,
+    watch_bag,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab" / "forward"))
@@ -239,8 +241,9 @@ def exercise(exe, code, web):
     )
     run(exe, "server", "host", "setup")
     print("Desktop CLI - pair with zero grants and reject an unconfirmed grant", flush=True)
-    with host(exe, "--session", route):
-        ceremony(exe, "first")
+    watch = watch_bag()
+    with host(exe, "--session", route, watch=watch):
+        ceremony(exe, "first", watch=watch)
         services(exe, route)
         identity(exe)
         for answer in (b"", b"laptop", b"yes"):
@@ -344,6 +347,7 @@ if __name__ == "__main__":
         "Usage: python3 ci/desktop.py PORTCHIME [GRANTS_TEST_BINARY]",
     )
     os.umask(0o077)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         executable = Path(sys.argv[1]).resolve(strict=True)
         grants_test = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) == 3 else None
@@ -361,6 +365,8 @@ if __name__ == "__main__":
                         env=dict(os.environ, PORTCHIME_DISPOSABLE_STORE="yes"),
                         check=True, timeout=60,
                     )
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
     except (OSError, subprocess.SubprocessError, sqlite3.Error) as error:
         # Exceptions can contain local addresses, command arguments, or profile paths.
         raise SystemExit(f"Desktop CLI check failed ({type(error).__name__})") from None

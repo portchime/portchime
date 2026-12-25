@@ -189,6 +189,7 @@ def exercise(args, root):
             client.enter(code, hidden=False)
             stage = "pairing comparison"
             if client.wait_for_either(NOT_FOUND_PROMPT, COMPARE_PROMPT) == NOT_FOUND_PROMPT:
+                require(sys.platform != "darwin", "macOS discovery fell back to typed address")
                 client.enter(address, hidden=False)
             first, second = host.comparison(), client.comparison()
             require(first == second, "Comparison mismatch")

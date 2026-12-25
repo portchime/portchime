@@ -14,7 +14,7 @@ import sys
 import tempfile
 import termios
 import time
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 
 CODE_LINE = re.compile(rb"(?m)^Code[ \t]+(\d{3} \d{3} \d{4})\r?$")
@@ -40,8 +40,6 @@ WRONG_CODE_ERROR = (
 )
 CANCELLED_LOCAL = b"cancelled. Nothing was saved"
 CANCELLED_REMOTE = b"the other device cancelled. Nothing was saved"
-DISCONNECTED_ERROR = b"the connection was lost. Nothing was saved. Start again with a new code"
-EXPIRED_ERROR = b"the code expired. Nothing was saved. Start again with a new code"
 LIMIT_ERROR = re.compile(
     rb"three codes were used in the last 15 minutes\. Try again in (?:1 minute|(?:[2-9]|1[0-5]) minutes)\b"
 )
@@ -106,7 +104,7 @@ def words_pattern(words):
     )
 
 
-def leaked(data, *, codes=(), words=None, addresses=()):
+def leaked(data, *, codes=(), words=None, word_sets=(), addresses=()):
     if b"127.0.0.1" in data or CODE_ANY.search(data):
         return True
     for value in (*codes, *addresses):
@@ -115,8 +113,10 @@ def leaked(data, *, codes=(), words=None, addresses=()):
         compact = value.replace(b" ", b"") if value else b""
         if compact and compact in data:
             return True
-    if words and words_pattern(words).search(data):
-        return True
+    groups = (words, *word_sets) if words else word_sets
+    for group in groups:
+        if group and words_pattern(group).search(data):
+            return True
     return False
 
 
@@ -341,42 +341,51 @@ def terminal(exe, profile, action, *options):
 
 @contextmanager
 def command_terminal(exe, profile, *arguments):
-    master, slave = pty.openpty()
-    try:
-        # This fixture is single-threaded. Acquire the terminal between setsid and
-        # exec so all three standard streams can stay redirected.
-        with subprocess.Popen(
-            [exe, "--profile", profile, *arguments],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            pass_fds=(slave,),
-            preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0),  # noqa: PLW1509
-        ) as child:
-            try:
-                yield Screen(child, master)
-            finally:
+    # macOS can wait for unread PTY output during process exit. Close both
+    # descriptors before killing and reaping the child.
+    with ExitStack() as stack:
+        master, slave = pty.openpty()
+        try:
+            # This fixture is single-threaded. Acquire the terminal between setsid
+            # and exec so all three standard streams can stay redirected.
+            child = subprocess.Popen(
+                [exe, "--profile", profile, *arguments],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                pass_fds=(slave,),
+                preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0),  # noqa: PLW1509
+            )
+
+            def cleanup():
+                child.stdout.close()
+                child.stderr.close()
                 if child.poll() is None:
                     child.kill()
-    finally:
-        os.close(master)
-        os.close(slave)
+                child.wait(timeout=LIMIT)
+
+            stack.callback(cleanup)
+            yield Screen(child, master)
+        finally:
+            os.close(master)
+            os.close(slave)
 
 
 @contextmanager
-def host(exe, *options, profile="server"):
+def host(exe, *options, profile="server", watch=None):
     with subprocess.Popen(
         [exe, "--profile", profile, "host", "run", *options],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as agent:
         try:
-            require(
-                select.select([agent.stdout], [], [], LIMIT)[0]
-                and agent.stdout.readline().startswith(b"Host ready"),
-                "Host startup failed",
+            first = (
+                agent.stdout.readline()
+                if select.select([agent.stdout], [], [], LIMIT)[0]
+                else b""
             )
+            require(first.startswith(b"Host ready"), "Host startup failed")
             yield
             subprocess.run(
                 [exe, "--profile", profile, "host", "stop"],
@@ -384,7 +393,18 @@ def host(exe, *options, profile="server"):
                 check=True,
                 timeout=LIMIT,
             )
-            require(agent.wait(timeout=LIMIT) == 0, "Host shutdown failed")
+            stdout, stderr = agent.communicate(timeout=LIMIT)
+            require(agent.returncode == 0, "Host shutdown failed")
+            combined = first + stdout + stderr
+            require(
+                not leaked(
+                    combined,
+                    codes=watch["codes"] if watch else (),
+                    word_sets=watch["words"] if watch else (),
+                    addresses=watch["addresses"] if watch else (),
+                ),
+                "Pairing data leaked to host output",
+            )
         finally:
             if agent.poll() is None:
                 agent.kill()
@@ -411,12 +431,16 @@ def ceremony(
     use_address=True,
     server_name="phone",
     client_name="laptop",
+    watch=None,
 ):
     # Repeating the first command has to work, so this always passes the option.
     join_options = [client_name, "--create-profile", "--bind", LOCAL]
 
     with terminal(exe, server, "invite", server_name, "--bind", LOCAL) as owner:
         code, address = owner.offer()
+        if watch is not None:
+            watch["codes"].append(code)
+            watch["addresses"].append(address)
         if use_address:
             join_options.extend(["--address", address.decode("ascii")])
         with terminal(exe, client, "join", *join_options) as guest:
@@ -426,6 +450,8 @@ def ceremony(
                 guest.enter(bad_check_code(code), hidden=False)
                 guest.wait_for(BAD_CODE_PROMPT)
                 wrong = wrong_secret_code(code)
+                if watch is not None:
+                    watch["codes"].append(wrong)
                 guest.enter(wrong, hidden=False)
                 secrets = {"codes": (code, wrong), "addresses": (address,)}
                 guest_result = guest.finish(False, **secrets)
@@ -434,12 +460,14 @@ def ceremony(
                     WRONG_CODE_ERROR in guest_result and WRONG_CODE_ERROR in owner_result,
                     "Wrong-code failure misreported",
                 )
-                return
+                return None
 
             guest.enter(code, hidden=False)
             client_words = guest.comparison()
             host_words = owner.comparison()
             require(client_words == host_words, "The comparison words differ")
+            if watch is not None:
+                watch["words"].append(client_words)
             secrets = {"codes": (code,), "words": client_words, "addresses": (address,)}
 
             if scenario == "blank":
@@ -450,7 +478,7 @@ def ceremony(
                     CANCELLED_LOCAL in owner_result and CANCELLED_REMOTE in guest_result,
                     "Blank answer cancellation misreported",
                 )
-                return
+                return client_words
 
             if scenario == "mismatch":
                 guest.enter(b"different", hidden=False)
@@ -462,7 +490,7 @@ def ceremony(
                     CANCELLED_LOCAL in guest_result and CANCELLED_REMOTE in owner_result,
                     "Non-match re-prompt or cancellation misreported",
                 )
-                return
+                return client_words
 
             if scenario == "signal":
                 interrupted = time.monotonic()
@@ -471,14 +499,39 @@ def ceremony(
                 owner_result = owner.finish(False, **secrets)
                 require(time.monotonic() - interrupted < 5, "Client signal left the host waiting")
                 require(CANCELLED_REMOTE in owner_result, "Interrupted client misreported")
-                return
+                return client_words
 
             guest.enter(b"match", hidden=False)
             guest.wait_for(WAITING_OTHER)
+            # Only the client has approved; the host must still be asking and
+            # neither side may have saved the pairing yet.
+            require(
+                owner.child.poll() is None
+                and WAITING_OTHER not in owner.screen
+                and b"Paired with " not in owner.screen,
+                "Host did not wait for its operator",
+            )
+            require(
+                guest.child.poll() is None and b"Paired with " not in guest.screen,
+                "Client finished before host approved",
+            )
+            if scenario != "retry":
+                status = subprocess.run(
+                    [exe, "--profile", server, "status"],
+                    capture_output=True,
+                    check=True,
+                    timeout=LIMIT,
+                )
+                require(
+                    f"{server_name} (".encode("ascii") not in status.stdout
+                    and not leaked(status.stdout + status.stderr, **secrets),
+                    "Host saved peer before its operator approved",
+                )
             owner.enter(b"match", hidden=False)
             guest.finish(True, line=client_line(client_name), **secrets)
             line = host_line(server_name, known=scenario == "retry")
             owner.finish(True, line=line, **secrets)
+            return client_words
 
 
 def check_limit(exe, server, client):
@@ -520,19 +573,34 @@ def records(profile):
         return key, peers
 
 
+def watch_bag():
+    return {"codes": [], "words": [], "addresses": []}
+
+
 def exercise(exe):
+    seen_words = set()
+
+    def record_words(words):
+        if words is not None:
+            require(words not in seen_words, "Two pairing attempts showed the same words")
+            seen_words.add(words)
+
     with socket.create_server((LOCAL, 0)) as target:
         port = target.getsockname()[1]
         Path("portchime.yaml").write_text(f"services:\n  web: {LOCAL}:{port}\n")
 
         # Pair 1: failed setup, three unsuccessful attempts, and the 15-minute limit.
         setup_host(exe, "limit-server")
-        with host(exe, profile="limit-server"):
+        watch = watch_bag()
+        with host(exe, profile="limit-server", watch=watch):
             print("Pairing CLI - failed setup", flush=True)
             failed_setup(exe, "limit-server")
             for scenario in ("wrong_code", "mismatch", "blank"):
                 print(f"Pairing CLI - {scenario}", flush=True)
-                ceremony(exe, scenario, server="limit-server", client="limit-client")
+                words = ceremony(
+                    exe, scenario, server="limit-server", client="limit-client", watch=watch
+                )
+                record_words(words)
             print("Pairing CLI - rate limit", flush=True)
             check_limit(exe, "limit-server", "limit-client")
         limit_server_key, limit_clients = records("limit-server")
@@ -547,9 +615,11 @@ def exercise(exe):
         original = None
         for scenario in ("signal", "first", "retry", "restart"):
             print(f"Pairing CLI - {scenario}", flush=True)
-            with host(exe, profile="server"):
+            watch = watch_bag()
+            with host(exe, profile="server", watch=watch):
                 if scenario != "restart":
-                    ceremony(exe, scenario, server="server", client="client")
+                    words = ceremony(exe, scenario, server="server", client="client", watch=watch)
+                    record_words(words)
             server_key, clients = records("server")
             client_key, servers = records("client")
             if identities is None:
@@ -576,14 +646,17 @@ def exercise(exe):
         if sys.platform == "darwin":
             print("Pairing CLI - macOS loopback discovery", flush=True)
             setup_host(exe, "bonjour-server")
-            with host(exe, profile="bonjour-server"):
-                ceremony(
+            watch = watch_bag()
+            with host(exe, profile="bonjour-server", watch=watch):
+                words = ceremony(
                     exe,
                     "first",
                     server="bonjour-server",
                     client="bonjour-client",
                     use_address=False,
+                    watch=watch,
                 )
+                record_words(words)
             server_key, clients = records("bonjour-server")
             client_key, servers = records("bonjour-client")
             require(
@@ -602,12 +675,15 @@ if __name__ == "__main__":
         "Usage: python3 ci/pairing.py PORTCHIME",
     )
     os.umask(0o077)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         executable = Path(sys.argv[1]).resolve(strict=True)
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
             os.chdir(root)
             with mac_store() if sys.platform == "darwin" else private_store():
                 exercise(executable)
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
     except (OSError, subprocess.SubprocessError, sqlite3.Error) as error:
         # Exceptions can contain local addresses, command arguments, or profile paths.
         raise SystemExit(f"Pairing CLI check failed ({type(error).__name__})") from None

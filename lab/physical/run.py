@@ -40,7 +40,6 @@ import pairing
 import throughput
 
 LOCAL = "127.0.0.1"
-PAIR_LIFETIME = 300
 IO = 25
 # A peer may list, check denials, and bind forwards before reaching the next target.
 PEER_IO = 180
@@ -76,6 +75,7 @@ def source():
     inputs = [
         ROOT / "Cargo.lock",
         ROOT / "crates/portchime/Cargo.toml",
+        ROOT / "crates/portchime/src/enrollment/words.txt",
         *sorted((ROOT / "crates/portchime/src").rglob("*.rs")),
         ROOT / "ci/desktop.py",
         ROOT / "ci/pairing.py",
@@ -343,8 +343,9 @@ def wait_for_input(argv, tty, report, limit, *, pairing_command):
                         report.record("operator", elapsed)
                     else:
                         report.record("pairing_exchange" if pairing_command else "local", elapsed)
-                        budget -= elapsed
-                if budget <= 0:
+                        if budget is not None:
+                            budget -= elapsed
+                if budget is not None and budget <= 0:
                     raise CheckFailed("pairing_timeout" if pairing_command else "command_timeout")
         except KeyboardInterrupt:
             # The 50 ms samples are shorter than the CLI's close allowance.
@@ -381,11 +382,13 @@ def cli(args, *command, denied=None, limit=IO):
         argv = [args.exe, "--profile", profile, *command]
         pair_input = command[:2] in (("pair", "invite"), ("pair", "join"))
         if pair_input or command[0] == "grant":
+            # Pairing enforces its own code and comparison deadlines while waiting
+            # on visible prompts; grant still enforces a local command budget.
             result = wait_for_input(
                 argv,
                 tty,
                 args.evidence,
-                2 * PAIR_LIFETIME + IO if pair_input else limit,
+                None if pair_input else limit,
                 pairing_command=pair_input,
             )
         else:
@@ -406,6 +409,8 @@ def cli(args, *command, denied=None, limit=IO):
             for phrase, reason in (
                 (b"protected key store", "store_unavailable"),
                 (b"three codes were used", "rate_limited"),
+                (b"more than one device uses this code", "code_conflict"),
+                (b"does not let this terminal app use the local network", "local_network_blocked"),
                 (b"the code did not match", "wrong_code"),
                 (b"did not confirm", "pairing_unconfirmed"),
                 (b"other device may have saved this one", "pairing_unconfirmed"),

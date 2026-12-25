@@ -995,6 +995,7 @@ else:
             for name in (
                 "Cargo.lock",
                 "crates/portchime/Cargo.toml",
+                "crates/portchime/src/enrollment/words.txt",
                 "ci/desktop.py",
                 "ci/pairing.py",
                 "lab/forward/fixture.py",
