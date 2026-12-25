@@ -1,24 +1,24 @@
 //! None of these tests reach the network. The typed address uses loopback, for
 //! which Bonjour uses its local-only interface.
 
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use super::*;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-/// Every process on this Mac shares the local-only interface. As such, start at
-/// a random number so that two test runs rarely choose the same ones.
+/// Chooses digits that no other test uses. Every process on this Mac shares the
+/// local-only interface, so this holds one port per number until the process
+/// ends.
 fn number() -> [u8; 3] {
-    static START: LazyLock<u8> = LazyLock::new(|| {
-        let mut byte = [0];
-        getrandom::fill(&mut byte).unwrap();
-        byte[0] % 100
-    });
-    static NEXT: AtomicU8 = AtomicU8::new(0);
-    let next = (*START + NEXT.fetch_add(1, Ordering::Relaxed)) % 100;
-    format!("{next:03}").into_bytes().try_into().unwrap()
+    static HELD: Mutex<Vec<std::net::UdpSocket>> = Mutex::new(Vec::new());
+    for next in 0..100 {
+        if let Ok(socket) = std::net::UdpSocket::bind((LOOPBACK, 21_700 + next)) {
+            HELD.lock().unwrap().push(socket);
+            return format!("{next:03}").into_bytes().try_into().unwrap();
+        }
+    }
+    panic!("other tests use every number");
 }
 
 fn offer(number: [u8; 3], address: &str) -> Offer {
@@ -304,7 +304,7 @@ async fn an_address_must_match_the_chosen_network() {
     let network = Network::with_address(LOOPBACK).unwrap();
     for address in ["127.0.0.2:9", "0.0.0.0:9", "127.0.0.1:0"] {
         assert_eq!(
-            Announcement::start(&network, offer(number(), address))
+            Announcement::start(&network, offer(*b"074", address))
                 .await
                 .err(),
             Some(Error::Network)
