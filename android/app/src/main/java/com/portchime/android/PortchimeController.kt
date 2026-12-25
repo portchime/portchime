@@ -55,7 +55,7 @@ sealed interface PairUiState {
     data object Idle : PairUiState
     data object Claiming : PairUiState
     data class Comparing(val label: String, val words: String) : PairUiState
-    data class Confirming(val words: String, val approved: Boolean) : PairUiState
+    data class Confirming(val words: String, val cancelling: Boolean) : PairUiState
     data class Paired(val label: String) : PairUiState
 
     data class Error(
@@ -335,16 +335,24 @@ class PortchimeController(
         val current = _uiState.value.pairState as? PairUiState.Comparing ?: return
         val generation = ++pairGeneration
         pairJob?.cancel()
-        _uiState.update { it.copy(pairState = PairUiState.Confirming(current.words, matches)) }
+        _uiState.update { it.copy(pairState = PairUiState.Confirming(current.words, cancelling = !matches)) }
         pairJob = scope.launch {
             if (matches && !ensureIdentityReadyForOperation()) return@launch
+            if (generation != pairGeneration) return@launch
+            if (matches && cancellingPairing()) return@launch pairError(Failure.Cancelled)
             val failure = try {
                 withContext(ioDispatcher) { client.confirm(matches) }
                 if (matches) null else Failure.Cancelled
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PortchimeException) {
-                e.failure
+                // Stop can hold the command lock or clear the pending vote before
+                // confirm starts. Preserve the native outcome once the vote was sent.
+                if (cancellingPairing() && (e.failure == Failure.Busy || e.failure == Failure.PairingFailed)) {
+                    Failure.Cancelled
+                } else {
+                    e.failure
+                }
             } catch (_: Exception) {
                 Failure.PairingFailed
             }
@@ -378,10 +386,14 @@ class PortchimeController(
         return true
     }
 
+    private fun cancellingPairing(): Boolean =
+        (_uiState.value.pairState as? PairUiState.Confirming)?.cancelling == true
+
     fun cancelPairing() {
         when (val current = _uiState.value.pairState) {
             is PairUiState.Comparing -> confirmPairing(false)
-            is PairUiState.Confirming -> if (current.approved && pairCancelJob?.isActive != true) {
+            is PairUiState.Confirming -> if (!current.cancelling) {
+                _uiState.update { it.copy(pairState = current.copy(cancelling = true)) }
                 // Let confirm report whether the Mac or the phone could already have saved.
                 pairCancelJob = scope.launch {
                     withContext(ioDispatcher) { runCatching { client.stop() } }
@@ -951,7 +963,7 @@ class PortchimeController(
             return when (failure) {
                 Failure.InvalidInput -> "Check your input and try again."
                 Failure.InvalidCode -> "That is not a valid code. Check the ten digits and try again."
-                Failure.NotFound -> "Could not find the Mac. Check the code, address, and Wi-Fi connection."
+                Failure.NotFound -> "Could not find the Mac. The code may have expired or already been used. Check the code, address, and Wi-Fi connection."
                 Failure.Ambiguous -> "More than one device uses this code. Nothing was saved. Start again with a new code."
                 Failure.WrongCode -> "The code did not match. Nothing was saved. Start again with a new code."
                 Failure.Cancelled -> "Pairing cancelled. Nothing was saved."

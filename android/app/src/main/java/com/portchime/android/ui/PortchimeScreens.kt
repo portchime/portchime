@@ -321,7 +321,7 @@ private fun HomeScreen(
                         onClick = onPairClick,
                         modifier = Modifier.testTag("pair_mac_action"),
                     ) {
-                        Text("Pair Mac")
+                        Text("Pair a Mac")
                     }
                 },
             )
@@ -681,7 +681,7 @@ private fun PairScreen(
             TopAppBar(
                 title = { Text("Pair a Mac") },
                 navigationIcon = {
-                    if (!comparing) {
+                    if (!comparing && !(pairState is PairUiState.Confirming && pairState.cancelling)) {
                         TextButton(onClick = back) { Text(if (pending) "Cancel" else "Back") }
                     }
                 },
@@ -719,7 +719,7 @@ private fun PairScreen(
 
             when (pairState) {
                 is PairUiState.Comparing -> ComparisonCard(pairState.words, null, onConfirm)
-                is PairUiState.Confirming -> ComparisonCard(pairState.words, pairState.approved, onConfirm)
+                is PairUiState.Confirming -> ComparisonCard(pairState.words, pairState.cancelling, onConfirm)
                 is PairUiState.Paired -> {
                     Card(
                         modifier = Modifier
@@ -858,7 +858,7 @@ private fun PairForm(
 @Composable
 private fun ComparisonCard(
     words: String,
-    approved: Boolean?,
+    cancelling: Boolean?,
     onConfirm: (Boolean) -> Unit,
 ) {
     // A second tap on Connect must not vote on a comparison that just appeared.
@@ -892,7 +892,7 @@ private fun ComparisonCard(
                     .padding(vertical = 20.dp)
                     .testTag("comparison_words"),
             )
-            if (approved == null) {
+            if (cancelling == null) {
                 Text("If any word differs, cancel pairing.")
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(
@@ -907,7 +907,7 @@ private fun ComparisonCard(
                     ) { Text("Words match") }
                 }
             } else {
-                Text(if (approved) "Approved here. Waiting for the Mac..." else "Cancelling pairing...")
+                Text(if (cancelling) "Cancelling pairing..." else "Approved here. Waiting for the Mac...")
                 CircularProgressIndicator()
             }
         }

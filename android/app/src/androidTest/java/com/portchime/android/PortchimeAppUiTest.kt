@@ -89,7 +89,7 @@ class PortchimeAppUiTest {
             composeRule.onAllNodesWithTag("pair_mac_action").fetchSemanticsNodes().isNotEmpty()
         }
 
-        composeRule.onNodeWithTag("pair_mac_action").performClick()
+        composeRule.onNodeWithTag("pair_mac_action").assertTextContains("Pair a Mac").performClick()
         composeRule.onNodeWithText("portchime pair invite phone --qr").assertIsDisplayed()
         composeRule.onNodeWithTag("pair_label_input").performTextInput("laptop")
         return restoration

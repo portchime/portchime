@@ -7,11 +7,16 @@ import com.portchime.android.storage.KeyWrappingCipher
 import com.portchime.android.storage.KeystoreIdentityStore
 import com.portchime.android.storage.RoutePreferencesStore
 import com.portchime.android.storage.WrappedBytes
+import com.portchime.client.Comparison
 import com.portchime.client.ConnectionState
 import com.portchime.client.Failure
 import com.portchime.client.Forward
+import com.portchime.client.Portchime
+import com.portchime.client.PortchimeException
 import com.portchime.client.Route
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -57,7 +62,33 @@ class FakePortchimeAndControllerTest {
         }
     }
 
+    private class PendingClaim(private val client: Portchime) : Portchime by client {
+        val claims = mutableListOf<String>()
+        var firstCancelled = false
+        var stopping = false
+        val finishStop = CompletableDeferred<Unit>()
+
+        override suspend fun pair(code: String, label: String, address: String): Comparison {
+            claims.add(label)
+            if (claims.size == 1) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    firstCancelled = true
+                }
+            }
+            return client.pair(code, label, address)
+        }
+
+        override suspend fun stop() {
+            stopping = true
+            finishStop.await()
+            client.stop()
+        }
+    }
+
     private class TestCipher : KeyWrappingCipher {
+        var onDecrypt: () -> Unit = {}
         private var key: SecretKey? = null
         private val random = SecureRandom()
 
@@ -80,6 +111,7 @@ class FakePortchimeAndControllerTest {
         }
 
         override fun decrypt(iv: ByteArray, ciphertext: ByteArray, aad: ByteArray): ByteArray {
+            onDecrypt()
             val k = key ?: throw GeneralSecurityException("no key")
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, iv))
@@ -93,14 +125,16 @@ class FakePortchimeAndControllerTest {
         cipher: TestCipher = TestCipher(),
         launcher: RecordingServiceLauncher = RecordingServiceLauncher(),
         stepDelayMs: Long = 0L,
+        directory: File = tempFolder.root,
+        wrap: (Portchime) -> Portchime = { it },
     ): Triple<PortchimeController, FakePortchime, RecordingServiceLauncher> {
         val dispatcher = StandardTestDispatcher(testScope.testScheduler)
         val fake = FakePortchime(stepDelayMs = stepDelayMs)
         val controller = PortchimeController(
-            identityStore = KeystoreIdentityStore(File(tempFolder.root, "identity.bin"), cipher),
-            peerStore = FilePeerStore(File(tempFolder.root, "peers.tsv")),
-            routeStore = RoutePreferencesStore(File(tempFolder.root, "routes.properties")),
-            client = fake,
+            identityStore = KeystoreIdentityStore(File(directory, "identity.bin"), cipher),
+            peerStore = FilePeerStore(File(directory, "peers.tsv")),
+            routeStore = RoutePreferencesStore(File(directory, "routes.properties")),
+            client = wrap(fake),
             serviceLauncher = launcher,
             ioDispatcher = dispatcher,
             scope = testScope,
@@ -198,6 +232,78 @@ class FakePortchimeAndControllerTest {
     }
 
     @Test
+    fun cancellingDuringTheIdentityCheckSendsNoApproval() = runTest {
+        val cipher = TestCipher()
+        var confirmationSent = false
+        val (controller, fake, _) = createController(this, cipher) { client ->
+            object : Portchime by client {
+                override suspend fun confirm(matches: Boolean) {
+                    confirmationSent = matches
+                    client.confirm(matches)
+                }
+            }
+        }
+        controller.initialize()
+        advanceUntilIdle()
+        controller.startScannedPairing("0745380261/192.168.1.42:52811", "laptop")
+        advanceUntilIdle()
+        cipher.onDecrypt = controller::cancelPairing
+        controller.confirmPairing(true)
+        advanceUntilIdle()
+
+        val error = controller.uiState.value.pairState as PairUiState.Error
+        assertEquals(Failure.Cancelled, error.failure)
+        assertEquals("Pairing cancelled. Nothing was saved.", error.message)
+        assertFalse(confirmationSent)
+        assertTrue(runCatching { fake.confirm(true) }.exceptionOrNull() is PortchimeException)
+        assertTrue(controller.uiState.value.peers.isEmpty())
+        controller.close()
+    }
+
+    @Test
+    fun cancellationRacingNativeConfirmationPreservesTheSaveOutcome() = runTest {
+        for ((native, expected) in listOf(
+            Failure.Busy to Failure.Cancelled,
+            Failure.PairingFailed to Failure.Cancelled,
+            Failure.CancelledLate to Failure.CancelledLate,
+            Failure.LostLate to Failure.LostLate,
+            Failure.NotSaved to Failure.NotSaved,
+            Failure.Unconfirmed to Failure.Unconfirmed,
+        )) {
+            val entered = CompletableDeferred<Unit>()
+            val stopped = CompletableDeferred<Unit>()
+            val (controller, _, _) = createController(this, directory = tempFolder.newFolder()) { client ->
+                object : Portchime by client {
+                    override suspend fun confirm(matches: Boolean) {
+                        entered.complete(Unit)
+                        stopped.await()
+                        throw PortchimeException(native)
+                    }
+                    override suspend fun stop() {
+                        client.stop()
+                        stopped.complete(Unit)
+                    }
+                }
+            }
+            controller.initialize()
+            advanceUntilIdle()
+            controller.startScannedPairing("0745380261/192.168.1.42:52811", "laptop")
+            advanceUntilIdle()
+            controller.confirmPairing(true)
+            runCurrent()
+            assertTrue(entered.isCompleted)
+            controller.cancelPairing()
+            advanceUntilIdle()
+            val error = controller.uiState.value.pairState as PairUiState.Error
+            assertEquals(expected, error.failure)
+            if (native == Failure.LostLate) {
+                assertTrue(error.message.contains("the Mac may have saved this phone"))
+            }
+            controller.close()
+        }
+    }
+
+    @Test
     fun cancelWhileWaitingForTheMacWarnsThatItMayHaveSavedThePhone() = runTest {
         val (controller, _, _) = createController(this, stepDelayMs = 100)
         controller.initialize()
@@ -232,27 +338,34 @@ class FakePortchimeAndControllerTest {
         assertEquals(PairUiState.Idle, controller.uiState.value.pairState)
 
         val confirmAfterReset = runCatching { fake.confirm(true) }.exceptionOrNull()
-        assertTrue(confirmAfterReset is com.portchime.client.PortchimeException)
+        assertTrue(confirmAfterReset is PortchimeException)
         assertTrue(controller.uiState.value.peers.isEmpty())
         controller.close()
     }
 
     @Test
     fun cancelDuringClaimingThenImmediateRetryDoesNotInterruptReplacement() = runTest {
-        val (controller, _, _) = createController(this, stepDelayMs = 100L)
+        lateinit var pending: PendingClaim
+        val (controller, _, _) = createController(this) { PendingClaim(it).also { claim -> pending = claim } }
         controller.initialize()
         advanceUntilIdle()
 
-        // Start a delayed pairing, cancel mid-claim, and immediately start a replacement.
         controller.startPairing("0745380261", "first", "192.168.1.42:52811")
-        advanceTimeBy(30L)
         runCurrent()
-        assertEquals(PairUiState.Claiming, controller.uiState.value.pairState)
-
-        controller.resetPairState()
+        assertEquals(listOf("first"), pending.claims)
+        controller.cancelPairing()
         controller.startPairing("0745380261", "second", "192.168.1.42:52811")
         advanceUntilIdle()
 
+        try {
+            assertTrue(pending.stopping)
+            assertTrue(pending.firstCancelled)
+            assertEquals(listOf("first"), pending.claims)
+        } finally {
+            pending.finishStop.complete(Unit)
+        }
+        advanceUntilIdle()
+        assertEquals(listOf("first", "second"), pending.claims)
         val comparing = controller.uiState.value.pairState as PairUiState.Comparing
         assertEquals("second", comparing.label)
         controller.confirmPairing(true)
@@ -445,20 +558,29 @@ class FakePortchimeAndControllerTest {
     }
 
     @Test
-    fun cancelledPairingAndHostSwitchDiscardStaleResponses() = runTest {
+    fun cancellingAClaimInterruptsTheCallAndStopsTheClient() = runTest {
+        lateinit var pending: PendingClaim
+        val (controller, _, _) = createController(this) { PendingClaim(it).also { claim -> pending = claim } }
+        controller.initialize()
+        advanceUntilIdle()
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
+        runCurrent()
+        assertEquals(listOf("laptop"), pending.claims)
+        controller.cancelPairing()
+        pending.finishStop.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(pending.firstCancelled)
+        assertTrue(pending.stopping)
+        assertEquals(Failure.Cancelled, (controller.uiState.value.pairState as PairUiState.Error).failure)
+        controller.close()
+    }
+
+    @Test
+    fun switchingHostsDiscardsThePreviousServiceList() = runTest {
         val (controller, _, _) = createController(this, stepDelayMs = 100L)
         controller.initialize()
         advanceUntilIdle()
 
-        // Start pairing and cancel before pair() completes
-        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
-        advanceTimeBy(30L)
-        runCurrent()
-        controller.cancelPairing()
-        advanceUntilIdle()
-        assertEquals(Failure.Cancelled, (controller.uiState.value.pairState as PairUiState.Error).failure)
-
-        // Pair two hosts so we can test host switching during a slow service list
         controller.startPairing("0745380261", "host-a", "192.168.1.42:52811")
         advanceUntilIdle()
         controller.confirmPairing(true)
