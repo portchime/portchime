@@ -30,6 +30,7 @@ class NativeCancellationTest {
         client.initialize(context)
         val peers = object : PeerStore {
             override fun load() = listOf(Peer("mac", "58" + "66".repeat(31)))
+            override fun countAttempt() = error("Unexpected pairing")
             override fun save(peer: Peer) = error("Unexpected pairing")
         }
         val seed = ByteArray(32).also { SecureRandom().nextBytes(it) }

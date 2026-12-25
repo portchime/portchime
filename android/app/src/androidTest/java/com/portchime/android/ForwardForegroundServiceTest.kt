@@ -68,7 +68,7 @@ class ForwardForegroundServiceTest {
             testController.initialize()
             waitUntil { testController.uiState.value.identityStatus == IdentityStatus.Ready }
 
-            testController.startPairing("demo:fgs-host", "fgs-host", "192.168.1.42")
+            testController.startPairing("0745380261", "fgs-host", "192.168.1.42:52811")
             waitUntil { testController.uiState.value.pairState is PairUiState.Comparing }
             testController.confirmPairing(true)
             waitUntil { testController.uiState.value.peers.any { it.label == "fgs-host" } }

@@ -3,6 +3,7 @@ package com.portchime.client
 import android.content.Context
 import androidx.annotation.Keep
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.supervisorScope
@@ -18,17 +19,38 @@ internal class NativeFailure(message: String) : Exception(message)
 
 @Keep
 private class PairStore(private val peers: PeerStore, private val label: String) {
+    val interrupted = CompletableDeferred<Failure>()
+
+    @Volatile
     var rejection: PortchimeException? = null
         private set
+
+    fun attempt(): Boolean {
+        rejection = try {
+            val minutes = peers.countAttempt()
+            if (minutes == 0) null else {
+                val unit = if (minutes == 1) "minute" else "minutes"
+                PortchimeException(
+                    Failure.Limit,
+                    "Three codes were used in the last 15 minutes. Try again in $minutes $unit.",
+                )
+            }
+        } catch (_: Exception) {
+            PortchimeException(Failure.Storage)
+        }
+        return rejection == null
+    }
+
+    fun ended(reason: String): Boolean = interrupted.complete(Failure.valueOf(reason))
 
     fun accepts(key: String): Boolean {
         rejection = try {
             val saved = peers.load()
             when {
                 saved.any { it.label == label && it.publicKey != key } ->
-                    PortchimeException(Failure.InvalidInput, "That name belongs to a different Mac. Choose another name.")
+                    PortchimeException(Failure.Conflict, "That name belongs to another Mac. Nothing was saved. Choose a new name and code.")
                 saved.any { it.publicKey == key && it.label != label } ->
-                    PortchimeException(Failure.InvalidInput, "This Mac is already paired. Use its saved name.")
+                    PortchimeException(Failure.Conflict, "This Mac is already paired. Nothing was saved. Use its saved name and a new code.")
                 else -> null
             }
         } catch (_: Exception) {
@@ -107,10 +129,10 @@ object NativePortchime : Portchime {
         status.value = ConnectionState.Offline
     }
 
-    override suspend fun pair(invitation: String, label: String, hostIp: String) = execute(retainsResource = true) {
+    override suspend fun pair(code: String, label: String, address: String) = execute(retainsResource = true) {
         val binding = PairStore(peers(), label)
         try {
-            nativePair(invitation, label, hostIp, binding)
+            Comparison(nativePair(code, label, address, binding), binding.interrupted)
         } catch (error: NativeFailure) {
             throw binding.rejection ?: error
         }
@@ -162,7 +184,7 @@ object NativePortchime : Portchime {
     }
 
     private external fun nativeStart(identity: ByteArray)
-    private external fun nativePair(invitation: String, label: String, hostIp: String, peers: PairStore): String
+    private external fun nativePair(code: String, label: String, address: String, peers: PairStore): String
     private external fun nativeConfirm(matches: Boolean)
     private external fun nativeServices(pin: String, address: String, relay: Boolean): String
     private external fun nativeOpen(pin: String, address: String, relay: Boolean, service: String, port: Int)

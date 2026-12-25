@@ -6,6 +6,7 @@ import com.portchime.client.PortchimeException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -17,6 +18,43 @@ class FilePeerStoreTest {
 
     private val keyA = "a".repeat(64)
     private val keyB = "b".repeat(64)
+
+    @Test
+    fun threeAttemptsSurviveRestartAndExpireIndividually() {
+        val file = File(tempFolder.root, "peers.tsv")
+        fun attempt(at: Long) = FilePeerStore(file) { at }.countAttempt()
+        assertEquals(0, attempt(1000))
+        assertEquals(0, attempt(1100))
+        assertEquals(0, attempt(1200))
+        assertEquals(12, attempt(1200))
+        assertEquals(1, attempt(1899))
+        assertEquals(0, attempt(1900))
+        assertEquals(2, attempt(1900))
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun settingTheClockBackRestartsTheWindowOnlyOnce() {
+        val file = File(tempFolder.root, "peers.tsv")
+        fun attempt(at: Long) = FilePeerStore(file) { at }.countAttempt()
+        repeat(3) { assertEquals(0, attempt(86_400)) }
+        assertEquals(15, attempt(0))
+        assertEquals(5, attempt(600))
+        assertEquals(0, attempt(900))
+    }
+
+    @Test
+    fun unreadableOrUnwritableHistoryCannotAuthorizeAnAttempt() {
+        val blocked = tempFolder.newFile()
+        val store = FilePeerStore(File(blocked, "peers.tsv"))
+        assertThrows(java.io.IOException::class.java) { store.countAttempt() }
+        val history = File(tempFolder.root, "pairing-attempts")
+        history.writeText("broken")
+        assertThrows(NumberFormatException::class.java) {
+            FilePeerStore(File(tempFolder.root, "peers.tsv")).countAttempt()
+        }
+        assertEquals("broken", history.readText())
+    }
 
     @Test
     fun savesIdempotentlyAndRejectsConflicts() {

@@ -54,21 +54,9 @@ enum class ForwardPhase {
 sealed interface PairUiState {
     data object Idle : PairUiState
     data object Claiming : PairUiState
-    data class Comparing(
-        val label: String,
-        val hostIp: String,
-        val code: String,
-    ) : PairUiState
-
-    data class Confirming(
-        val label: String,
-        val code: String,
-    ) : PairUiState
-
-    data class Paired(
-        val label: String,
-        val hostIp: String,
-    ) : PairUiState
+    data class Comparing(val label: String, val words: String) : PairUiState
+    data class Confirming(val words: String, val approved: Boolean) : PairUiState
+    data class Paired(val label: String) : PairUiState
 
     data class Error(
         val failure: Failure,
@@ -286,67 +274,52 @@ class PortchimeController(
         _uiState.update { it.copy(homeError = null) }
     }
 
-    fun startPairing(invitation: String, label: String, hostIp: String) {
-        val trimmedLabel = label.trim()
-        val trimmedHostIp = hostIp.trim()
-        if (_uiState.value.forwardPhase != ForwardPhase.Idle) {
-            _uiState.update {
-                it.copy(
-                    pairState = PairUiState.Error(
-                        Failure.Busy,
-                        "Stop the active forward before pairing a new host.",
-                    ),
-                )
-            }
+    fun startScannedPairing(text: String, label: String) {
+        val code = text.substringBefore('/')
+        val address = text.substringAfter('/', "")
+        if (code.length != 10 || !ClientValidation.isValidDirectAddress(address)) {
+            pairError(Failure.InvalidInput, "Scan the QR code shown by Portchime on your Mac.")
             return
         }
+        startPairing(code, label, address)
+    }
+
+    fun startPairing(code: String, label: String, address: String) {
+        when (_uiState.value.pairState) {
+            PairUiState.Claiming, is PairUiState.Comparing, is PairUiState.Confirming -> return
+            else -> Unit
+        }
+        if (_uiState.value.forwardPhase != ForwardPhase.Idle) {
+            return pairError(Failure.Busy, "Stop the active forward before pairing a new host.")
+        }
+        val name = label.trim()
+        if (!ClientValidation.isValidPairingLabel(name)) {
+            return pairError(Failure.InvalidInput, "Enter a Mac name using 1 to 32 letters, digits, hyphens, underscores, or periods. Keep the code in the code field.")
+        }
+        val digits = ClientValidation.pairingDigits(code) ?: return pairError(Failure.InvalidCode)
+        val destination = address.trim()
+        if (!ClientValidation.isValidDirectAddress(destination)) {
+            return pairError(Failure.InvalidInput, "Enter the address on your Mac, including the port.")
+        }
+
         val generation = ++pairGeneration
-        val priorJob = pairJob
         val priorCancel = pairCancelJob
+        _uiState.update { it.copy(pairState = PairUiState.Claiming) }
         pairJob = scope.launch {
             priorCancel?.join()
-            priorJob?.cancelAndJoin()
-            if (generation != pairGeneration) return@launch
-            if (!ensureIdentityReadyForOperation()) return@launch
-            _uiState.update { it.copy(pairState = PairUiState.Claiming) }
+            if (generation != pairGeneration || !ensureIdentityReadyForOperation()) return@launch
             try {
-                val code = withContext(ioDispatcher) {
-                    client.pair(invitation = invitation, label = trimmedLabel, hostIp = trimmedHostIp)
-                }
-                if (generation != pairGeneration) {
-                    return@launch
-                }
-                _uiState.update {
-                    it.copy(
-                        pairState = PairUiState.Comparing(
-                            label = trimmedLabel,
-                            hostIp = trimmedHostIp,
-                            code = code,
-                        ),
-                    )
-                }
+                val comparison = withContext(ioDispatcher) { client.pair(digits, name, destination) }
+                if (generation != pairGeneration) return@launch
+                _uiState.update { it.copy(pairState = PairUiState.Comparing(name, comparison.words)) }
+                val reason = comparison.interrupted.await()
+                if (generation == pairGeneration) pairError(reason)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PortchimeException) {
-                if (generation != pairGeneration) return@launch
-                _uiState.update {
-                    it.copy(
-                        pairState = PairUiState.Error(
-                            failure = e.failure,
-                            message = userMessage(e.failure, e.message),
-                        ),
-                    )
-                }
+                if (generation == pairGeneration) pairError(e.failure, e.message)
             } catch (_: Exception) {
-                if (generation != pairGeneration) return@launch
-                _uiState.update {
-                    it.copy(
-                        pairState = PairUiState.Error(
-                            failure = Failure.Internal,
-                            message = "Could not start pairing.",
-                        ),
-                    )
-                }
+                if (generation == pairGeneration) pairError(Failure.PairingFailed)
             }
         }
     }
@@ -355,64 +328,51 @@ class PortchimeController(
         val current = _uiState.value.pairState as? PairUiState.Comparing ?: return
         val generation = ++pairGeneration
         pairJob?.cancel()
+        _uiState.update { it.copy(pairState = PairUiState.Confirming(current.words, matches)) }
         pairJob = scope.launch {
-            if (!ensureIdentityReadyForOperation()) return@launch
-            _uiState.update {
-                it.copy(pairState = PairUiState.Confirming(label = current.label, code = current.code))
-            }
+            if (matches && !ensureIdentityReadyForOperation()) return@launch
             try {
-                withContext(ioDispatcher) {
-                    client.confirm(matches)
-                }
+                withContext(ioDispatcher) { client.confirm(matches) }
                 if (generation != pairGeneration) return@launch
-                if (!matches) {
-                    _uiState.update {
-                        it.copy(
-                            pairState = PairUiState.Error(
-                                failure = Failure.PairingFailed,
-                                message = "Pairing declined because the codes did not match. No host was saved. Request a new invitation on your Mac.",
-                            ),
-                        )
-                    }
-                    return@launch
-                }
-                val peers = withContext(ioDispatcher) { peerStore.load() }
-                val routes = loadRoutesForPeers(peers)
-                _uiState.update {
-                    it.copy(
-                        peers = peers,
-                        savedRoutes = routes,
-                        pairState = PairUiState.Paired(label = current.label, hostIp = current.hostIp),
-                    )
+                if (!matches) return@launch pairError(Failure.Cancelled)
+                reloadPairedHosts()
+                if (generation == pairGeneration) {
+                    _uiState.update { it.copy(pairState = PairUiState.Paired(current.label)) }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PortchimeException) {
-                if (generation != pairGeneration) return@launch
-                _uiState.update {
-                    it.copy(
-                        pairState = PairUiState.Error(
-                            failure = e.failure,
-                            message = userMessage(e.failure, e.message),
-                        ),
-                    )
-                }
+                if (e.failure == Failure.Unconfirmed) reloadPairedHosts()
+                if (generation == pairGeneration) pairError(e.failure, e.message)
             } catch (_: Exception) {
-                if (generation != pairGeneration) return@launch
-                _uiState.update {
-                    it.copy(
-                        pairState = PairUiState.Error(
-                            failure = Failure.Internal,
-                            message = "Pairing did not complete.",
-                        ),
-                    )
-                }
+                if (generation == pairGeneration) pairError(Failure.PairingFailed)
             }
         }
     }
 
+    private fun pairError(failure: Failure, message: String? = null) {
+        _uiState.update { it.copy(pairState = PairUiState.Error(failure, userMessage(failure, message))) }
+    }
+
+    private suspend fun reloadPairedHosts() {
+        val peers = withContext(ioDispatcher) { peerStore.load() }
+        val routes = loadRoutesForPeers(peers)
+        _uiState.update { it.copy(peers = peers, savedRoutes = routes) }
+    }
+
     fun cancelPairing() {
-        resetPairState()
+        when (val current = _uiState.value.pairState) {
+            is PairUiState.Comparing -> confirmPairing(false)
+            is PairUiState.Confirming -> if (current.approved && pairCancelJob?.isActive != true) {
+                // Let confirm report whether the Mac or the phone could already have saved.
+                pairCancelJob = scope.launch { withContext(ioDispatcher) { client.stop() } }
+            }
+            PairUiState.Claiming -> {
+                resetPairState()
+                pairError(Failure.Cancelled)
+            }
+            else -> Unit
+        }
     }
 
     /**
@@ -976,8 +936,22 @@ class PortchimeController(
             }
             return when (failure) {
                 Failure.InvalidInput -> "Check your input and try again."
-                Failure.Expired -> "Invitation expired. Request a new invitation on your Mac."
-                Failure.PairingFailed -> "Pairing failed. Check the comparison code and request a new invitation."
+                Failure.InvalidCode -> "That is not a valid code. Check the ten digits and try again."
+                Failure.NotFound -> "Could not find the Mac. Check the code, address, and Wi-Fi connection."
+                Failure.Ambiguous -> "More than one device uses this code. Nothing was saved. Start again with a new code."
+                Failure.WrongCode -> "The code did not match. Nothing was saved. Start again with a new code."
+                Failure.Cancelled -> "Pairing cancelled. Nothing was saved."
+                Failure.CancelledLate -> "Cancelled after you approved. Nothing was saved here, but the Mac may have saved this phone. Check its screen."
+                Failure.OtherCancelled -> "The Mac cancelled pairing. Nothing was saved."
+                Failure.Expired -> "The code expired. Nothing was saved. Start again with a new code."
+                Failure.Limit -> "Three codes were used in the last 15 minutes. Try again in 15 minutes."
+                Failure.Lost -> "The connection was lost. Nothing was saved. Start again with a new code."
+                Failure.LostLate -> "The connection was lost after you approved. Nothing was saved here, but the Mac may have saved this phone. Pair again with the same names."
+                Failure.Conflict -> "The Mac or its name conflicts with a saved host. Nothing was saved. Check the name and start again with a new code."
+                Failure.NotSaved -> "Could not save the Mac, but it may have saved this phone. Check phone storage and pair again with the same names."
+                Failure.OtherFailed -> "The Mac could not continue. Nothing was saved. Check its screen."
+                Failure.Unconfirmed -> "This phone saved the Mac, but the Mac did not confirm. Check its screen. If it shows an error, pair again with the same names."
+                Failure.PairingFailed -> "Pairing did not complete. Check the Mac and try again with a new code."
                 Failure.Storage -> "Could not save local state. Check device storage and try again."
                 Failure.Unavailable -> "Could not reach the host. Check your route and network connection."
                 Failure.Revoked -> "Access to this service was revoked by the Mac."

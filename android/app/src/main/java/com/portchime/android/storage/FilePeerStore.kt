@@ -7,18 +7,40 @@ import com.portchime.client.PeerStore
 import com.portchime.client.PortchimeException
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 
 /**
  * Synchronous, durable store for paired hosts.
  *
  * Uses a strict tab-separated format (label + tab + 64 lowercase hex public key) and atomic
- * fsync-and-rename commits because v1 pairing reports save success to the Mac only after
+ * fsync-and-rename commits because pairing reports save success to the Mac only after
  * save() returns without error.
  */
 class FilePeerStore(
     private val storageFile: File,
+    private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
 ) : PeerStore {
     private val lock = Any()
+
+    override fun countAttempt(): Int = synchronized(lock) {
+        val file = File(storageFile.parentFile, "pairing-attempts")
+        val now = nowSeconds()
+        val saved = try {
+            Files.readAllLines(file.toPath()).map { it.toLong() }
+        } catch (_: NoSuchFileException) {
+            emptyList()
+        }
+        // Persist the correction even when refusing a code. Otherwise setting
+        // the clock back could start another 15 minutes on every retry.
+        val recent = saved.map { minOf(it, now) }.filter { it > now - WINDOW_SECONDS }
+        val allowed = recent.size < ATTEMPT_LIMIT
+        if (allowed || recent != saved) {
+            val times = if (allowed) recent + now else recent
+            KeystoreIdentityStore.atomicWrite(file, times.joinToString("\n").toByteArray())
+        }
+        if (allowed) 0 else ((recent.min() + WINDOW_SECONDS - now + 59) / 60).toInt()
+    }
 
     override fun load(): List<Peer> = synchronized(lock) {
         readLocked()
@@ -143,6 +165,8 @@ class FilePeerStore(
     }
 
     companion object {
+        private const val ATTEMPT_LIMIT = 3
+        private const val WINDOW_SECONDS = 15 * 60
         private const val HEADER = "# portchime-peers-v1"
     }
 }

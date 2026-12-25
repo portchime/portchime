@@ -46,7 +46,7 @@ impl Operator for Screen {
 }
 
 /// The app's peer store. It keeps the reason for a refusal to itself.
-struct Peers(Callback);
+struct Peers(Arc<Callback>);
 
 impl Peers {
     fn call(&self, method: &str, key: &[u8; 32]) -> bool {
@@ -114,7 +114,7 @@ fn client() -> std::sync::MutexGuard<'static, Client> {
     if client
         .pending
         .as_ref()
-        .is_some_and(|pending| pending.task.is_finished())
+        .is_some_and(|pending| pending.vote.is_closed() || pending.task.is_finished())
     {
         client.pending = None;
     }
@@ -161,11 +161,22 @@ fn failure(error: Failure) -> &'static str {
 
 fn pairing_failure(ending: Ending) -> &'static str {
     match ending {
+        Ending::NotFound | Ending::Blocked => "NotFound",
+        Ending::Ambiguous => "Ambiguous",
+        Ending::WrongCode => "WrongCode",
+        Ending::Cancelled => "Cancelled",
+        Ending::CancelledLate => "CancelledLate",
+        Ending::OtherCancelled => "OtherCancelled",
         Ending::Expired => "Expired",
-        Ending::Conflict | Ending::Failed(_) => INVALID,
-        Ending::NotFound | Ending::Cancelled => "Unavailable",
-        Ending::NotSaved => "Storage",
-        _ => "PairingFailed",
+        Ending::Limit(_) => "Limit",
+        Ending::Lost => "Lost",
+        Ending::LostLate => "LostLate",
+        Ending::Conflict => "Conflict",
+        Ending::NotSaved => "NotSaved",
+        Ending::OtherFailed => "OtherFailed",
+        Ending::Unconfirmed => "Unconfirmed",
+        Ending::Failed("invalid code") => "InvalidCode",
+        Ending::Failed(_) => "PairingFailed",
     }
 }
 
@@ -272,7 +283,8 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativePair(
         let address = text(env, address)?.parse().map_err(|_| INVALID)?;
         let label = text(env, label)?;
         let code = Zeroizing::new(text(env, code)?);
-        let store = Peers(Callback::new(env, peers)?);
+        let binding = Arc::new(Callback::new(env, peers)?);
+        let store = Peers(binding.clone());
         let (show, words) = oneshot::channel();
         let (vote, decision) = oneshot::channel();
         let screen = Screen {
@@ -281,10 +293,15 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativePair(
         };
         let runtime = runtime()?;
         let task = runtime.spawn(async move {
-            pairing::join_with_identity(key, &label, &code, address, store, screen)
+            let result = pairing::join_with_identity(key, &label, &code, address, store, screen)
                 .await
                 .map(drop)
-                .map_err(pairing_failure)
+                .map_err(pairing_failure);
+            // The comparison can end before the app calls nativeConfirm.
+            if let Err(reason) = result {
+                binding.invoke("ended", Some(reason));
+            }
+            result
         });
         // The attempt ends by itself if the app interrupts it before this.
         let Ok(words) = runtime.block_on(words) else {
@@ -312,8 +329,7 @@ extern "system" fn Java_com_portchime_client_NativePortchime_nativeConfirm(
             .take()
             .ok_or("PairingFailed")?;
         let _ = pending.vote.send(matches != 0);
-        let result = runtime()?.block_on(pending.task).map_err(|_| INTERNAL)?;
-        if matches == 0 { Ok(()) } else { result }
+        runtime()?.block_on(pending.task).map_err(|_| INTERNAL)?
     })
 }
 

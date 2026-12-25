@@ -2,6 +2,7 @@ package com.portchime.android.fake
 
 import com.portchime.android.client.ClientValidation
 import com.portchime.android.storage.KeystoreIdentityStore
+import com.portchime.client.Comparison
 import com.portchime.client.ConnectionState
 import com.portchime.client.Failure
 import com.portchime.client.Forward
@@ -11,6 +12,7 @@ import com.portchime.client.Portchime
 import com.portchime.client.PortchimeException
 import com.portchime.client.Route
 import com.portchime.client.Service
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,9 +23,10 @@ import java.security.MessageDigest
 
 enum class FakePairScenario {
     Normal,
-    ExpiredOnScan,
-    ExpiredOnConfirm,
-    RemoteMismatch,
+    Expired,
+    WrongCode,
+    OtherCancelled,
+    Unconfirmed,
     HostUnreachable,
 }
 
@@ -37,7 +40,7 @@ data class FakeControlState(
  * In-memory fake implementation of Portchime for UI development and testing.
  *
  * Covers the edge cases that are hard to trigger on demand against a live host:
- * every ConnectionState, mismatched codes, expired invitations, revoked services,
+ * every ConnectionState, wrong codes, expired comparisons, revoked services,
  * removed devices, and forwards that fail to open.
  */
 class FakePortchime(
@@ -63,7 +66,7 @@ class FakePortchime(
     private data class PendingPair(
         val label: String,
         val publicKey: String,
-        val comparisonCode: String,
+        val interrupted: CompletableDeferred<Failure>,
         val scenario: FakePairScenario,
     )
 
@@ -83,106 +86,50 @@ class FakePortchime(
         }
     }
 
-    override suspend fun pair(invitation: String, label: String, hostIp: String): String {
-        val trimmedInvitation = invitation.trim()
-        val trimmedLabel = label.trim()
-        val trimmedHostIp = hostIp.trim()
-        if (trimmedInvitation.isEmpty()) {
-            throw PortchimeException(Failure.InvalidInput, "Scan or enter an invitation first.")
+    override suspend fun pair(code: String, label: String, address: String): Comparison {
+        if (ClientValidation.pairingDigits(code) == null) throw PortchimeException(Failure.InvalidCode)
+        if (!ClientValidation.isValidPairingLabel(label) || !ClientValidation.isValidDirectAddress(address)) {
+            throw PortchimeException(Failure.InvalidInput)
         }
-        if (!ClientValidation.isValidHostLabel(trimmedLabel)) {
-            throw PortchimeException(
-                Failure.InvalidInput,
-                "Use 1 to 32 letters, digits, hyphens, underscores, or periods for the host name.",
-            )
-        }
-        if (!ClientValidation.isValidNumericIp(trimmedHostIp)) {
-            throw PortchimeException(
-                Failure.InvalidInput,
-                "Enter the Mac's numeric IPv4 or IPv6 address.",
-            )
-        }
-
         if (stepDelayMs > 0) delay(stepDelayMs)
 
         return mutex.withLock {
             ensureStartedLocked()
-            val scenario = resolvePairScenario(trimmedInvitation, _controls.value.pairScenario)
-            when {
-                trimmedInvitation.startsWith(PREFIX_INVALID, ignoreCase = true) -> {
-                    throw PortchimeException(
-                        Failure.InvalidInput,
-                        "Invalid invitation or the Mac IP does not match the invitation.",
-                    )
-                }
-                scenario == FakePairScenario.ExpiredOnScan -> {
-                    throw PortchimeException(
-                        Failure.Expired,
-                        "Invitation expired or clocks disagree. Request a new invitation on your Mac.",
-                    )
-                }
-                scenario == FakePairScenario.HostUnreachable -> {
-                    throw PortchimeException(
-                        Failure.Unavailable,
-                        "Could not reach the Mac at $trimmedHostIp. Check that both devices are on the same Wi-Fi.",
-                    )
-                }
+            if (pendingPair != null) throw PortchimeException(Failure.Busy)
+            val scenario = _controls.value.pairScenario
+            if (scenario == FakePairScenario.HostUnreachable) throw PortchimeException(Failure.NotFound)
+            val store = checkNotNull(peerStore)
+            if (store.countAttempt() != 0) throw PortchimeException(Failure.Limit)
+            if (scenario == FakePairScenario.WrongCode) throw PortchimeException(Failure.WrongCode)
+            if (scenario == FakePairScenario.Expired) throw PortchimeException(Failure.Expired)
+            val publicKey = sha256Hex(address.substringBeforeLast(':'))
+            if (store.load().any { (it.label == label) != (it.publicKey == publicKey) }) {
+                throw PortchimeException(Failure.Conflict)
             }
-
-            val seedMaterial = "$trimmedInvitation|$trimmedHostIp"
-            val publicKey = sha256Hex("host-key:$seedMaterial")
-            val comparison = formatComparisonCode(sha256Bytes("compare:$seedMaterial"))
-            pendingPair = PendingPair(
-                label = trimmedLabel,
-                publicKey = publicKey,
-                comparisonCode = comparison,
-                scenario = scenario,
-            )
-            comparison
+            val interrupted = CompletableDeferred<Failure>()
+            pendingPair = PendingPair(label, publicKey, interrupted, scenario)
+            Comparison("harbor walnut lantern", interrupted)
         }
+    }
+
+    suspend fun interruptComparison(reason: Failure) = mutex.withLock {
+        val pending = checkNotNull(pendingPair)
+        pendingPair = null
+        pending.interrupted.complete(reason)
     }
 
     override suspend fun confirm(matches: Boolean) {
         if (stepDelayMs > 0) delay(stepDelayMs)
-
         mutex.withLock {
             ensureStartedLocked()
-            val pending = pendingPair
-                ?: throw PortchimeException(Failure.PairingFailed, "No pairing comparison is waiting.")
+            val pending = pendingPair ?: throw PortchimeException(Failure.PairingFailed)
             pendingPair = null
-
-            if (!matches) {
-                return
+            if (!matches) throw PortchimeException(Failure.Cancelled)
+            if (pending.scenario == FakePairScenario.OtherCancelled) {
+                throw PortchimeException(Failure.OtherCancelled)
             }
-
-            when (pending.scenario) {
-                FakePairScenario.ExpiredOnConfirm -> {
-                    throw PortchimeException(
-                        Failure.Expired,
-                        "Invitation expired before confirmation completed. Request a new invitation.",
-                    )
-                }
-                FakePairScenario.RemoteMismatch -> {
-                    throw PortchimeException(
-                        Failure.PairingFailed,
-                        "The Mac declined pairing because the comparison codes did not match.",
-                    )
-                }
-                else -> Unit
-            }
-
-            val store = peerStore
-                ?: throw PortchimeException(Failure.Internal, "Peer store is not initialized.")
-            try {
-                store.save(Peer(label = pending.label, publicKey = pending.publicKey))
-            } catch (e: PortchimeException) {
-                throw e
-            } catch (e: Exception) {
-                throw PortchimeException(
-                    Failure.Storage,
-                    e.message ?: "Could not save paired host.",
-                )
-            }
+            checkNotNull(peerStore).save(Peer(pending.label, pending.publicKey))
+            if (pending.scenario == FakePairScenario.Unconfirmed) throw PortchimeException(Failure.Unconfirmed)
             removedHosts.remove(pending.label)
             revokedServices.remove(pending.label)
             hostServices.putIfAbsent(pending.label, DEFAULT_SERVICES.toMutableList())
@@ -361,16 +308,6 @@ class FakePortchime(
         }
     }
 
-    private fun resolvePairScenario(invitation: String, configured: FakePairScenario): FakePairScenario {
-        return when {
-            invitation.startsWith(PREFIX_EXPIRED, ignoreCase = true) -> FakePairScenario.ExpiredOnScan
-            invitation.startsWith(PREFIX_EXPIRE_CONFIRM, ignoreCase = true) -> FakePairScenario.ExpiredOnConfirm
-            invitation.startsWith(PREFIX_MISMATCH, ignoreCase = true) -> FakePairScenario.RemoteMismatch
-            invitation.startsWith(PREFIX_UNREACHABLE, ignoreCase = true) -> FakePairScenario.HostUnreachable
-            else -> configured
-        }
-    }
-
     private fun invalidRouteMessage(route: Route): String = when (route) {
         is Route.Direct -> "Enter a numeric host IP and port (for example 192.168.1.42:4242)."
         is Route.Relay -> "Enter an explicit https:// relay URL."
@@ -387,34 +324,17 @@ class FakePortchime(
             Failure.PortInUse -> "That local loopback port is already in use by another app."
             Failure.Busy -> "Host '$host' is busy or reached its session limit."
             Failure.Unavailable -> "Could not reach '$host'. Check the route and network connection."
-            Failure.Expired -> "Invitation expired. Request a new invitation."
-            Failure.PairingFailed -> "Pairing failed."
-            Failure.InvalidInput -> "Invalid input."
-            Failure.Storage -> "Storage error."
-            Failure.Internal -> "Internal client error."
+            else -> failure.name
         }
         return PortchimeException(failure, message)
     }
 
     companion object {
-        const val PREFIX_EXPIRED = "expired:"
-        const val PREFIX_EXPIRE_CONFIRM = "expire-confirm:"
-        const val PREFIX_MISMATCH = "mismatch:"
-        const val PREFIX_UNREACHABLE = "unreachable:"
-        const val PREFIX_INVALID = "invalid:"
-
         val DEFAULT_SERVICES = listOf("t3-code", "web-preview", "docs-server")
 
-        private fun sha256Bytes(input: String): ByteArray {
-            return MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        }
-
         private fun sha256Hex(input: String): String {
-            return sha256Bytes(input).joinToString("") { "%02x".format(it) }
-        }
-
-        private fun formatComparisonCode(hash: ByteArray): String {
-            return "%02X%02X %02X%02X".format(hash[0], hash[1], hash[2], hash[3])
+            return MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+                .joinToString("") { "%02x".format(it) }
         }
     }
 }

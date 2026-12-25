@@ -109,54 +109,91 @@ class FakePortchimeAndControllerTest {
     }
 
     @Test
-    fun pairingCoversMismatchExpiredAndSuccess() = runTest {
+    fun localTyposAndFailedLookupsAreFreeButWrongAndCancelledCodesCount() = runTest {
         val (controller, fake, _) = createController(this)
         controller.initialize()
         advanceUntilIdle()
-        assertEquals(IdentityStatus.Ready, controller.uiState.value.identityStatus)
+        fun expectError(failure: Failure) {
+            advanceUntilIdle()
+            val state = controller.uiState.value.pairState as PairUiState.Error
+            assertEquals(failure, state.failure)
+            assertFalse(state.message.contains("074538026"))
+            assertTrue(controller.uiState.value.peers.isEmpty())
+        }
 
-        // Expired invitation on scan
-        controller.startPairing("${FakePortchime.PREFIX_EXPIRED}tok", "laptop", "192.168.1.42")
-        advanceUntilIdle()
-        val expiredError = controller.uiState.value.pairState as PairUiState.Error
-        assertEquals(Failure.Expired, expiredError.failure)
-        assertTrue(controller.uiState.value.peers.isEmpty())
+        controller.startPairing("0745380262", "laptop", "192.168.1.42:52811")
+        expectError(Failure.InvalidCode)
+        controller.startPairing("0745380261", "laptop", "192.168.1.42")
+        expectError(Failure.InvalidInput)
+        controller.startScannedPairing("0745380261/192.168.1.42:52811/extra", "laptop")
+        expectError(Failure.InvalidInput)
+        for ((scenario, failure) in listOf(
+            FakePairScenario.HostUnreachable to Failure.NotFound,
+            FakePairScenario.WrongCode to Failure.WrongCode,
+            FakePairScenario.Expired to Failure.Expired,
+        )) {
+            fake.setPairScenario(scenario)
+            controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
+            expectError(failure)
+        }
 
-        // Local mismatch (user taps Codes do not match)
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        fake.setPairScenario(FakePairScenario.Normal)
+        controller.startScannedPairing("0745380261/[::1]:52811", "laptop")
         advanceUntilIdle()
         val comparing = controller.uiState.value.pairState as PairUiState.Comparing
-        assertTrue(comparing.code.matches(Regex("^[0-9A-F]{4} [0-9A-F]{4}$")))
-        controller.confirmPairing(matches = false)
-        advanceUntilIdle()
-        assertEquals(Failure.PairingFailed, (controller.uiState.value.pairState as PairUiState.Error).failure)
-        assertTrue(controller.uiState.value.peers.isEmpty())
+        assertEquals("harbor walnut lantern", comparing.words)
+        controller.confirmPairing(false)
+        expectError(Failure.Cancelled)
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
+        expectError(Failure.Limit)
+        controller.close()
+    }
 
-        // Remote mismatch (Mac declines during confirm(true))
-        fake.setPairScenario(FakePairScenario.RemoteMismatch)
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+    @Test
+    fun interruptionsDismissOnlyTheCurrentWordsAndLeaveTheForwardStateAlone() = runTest {
+        val (controller, fake, launcher) = createController(this)
+        controller.initialize()
         advanceUntilIdle()
-        controller.confirmPairing(matches = true)
+        for (reason in listOf(Failure.OtherCancelled, Failure.Expired)) {
+            controller.startScannedPairing("0745380261/192.168.1.42:52811", "laptop")
+            advanceUntilIdle()
+            fake.interruptComparison(reason)
+            advanceUntilIdle()
+            assertEquals(reason, (controller.uiState.value.pairState as PairUiState.Error).failure)
+            assertTrue(controller.uiState.value.peers.isEmpty())
+            assertEquals(ConnectionState.Offline, controller.uiState.value.connectionState)
+            assertEquals(0, launcher.stopCount)
+        }
+        controller.startPairing("074 538 0261", "laptop", "192.168.1.42:52811")
         advanceUntilIdle()
-        assertEquals(Failure.PairingFailed, (controller.uiState.value.pairState as PairUiState.Error).failure)
-        assertTrue(controller.uiState.value.peers.isEmpty())
-
-        // Invitation expires while comparing
-        fake.setPairScenario(FakePairScenario.ExpiredOnConfirm)
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.confirmPairing(true)
+        controller.confirmPairing(false)
         advanceUntilIdle()
-        controller.confirmPairing(matches = true)
-        advanceUntilIdle()
-        assertEquals(Failure.Expired, (controller.uiState.value.pairState as PairUiState.Error).failure)
-
-        // Successful pairing persists the host
-        fake.setPairScenario(FakePairScenario.Normal)
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
-        advanceUntilIdle()
-        controller.confirmPairing(matches = true)
-        advanceUntilIdle()
-        assertTrue(controller.uiState.value.pairState is PairUiState.Paired)
+        assertEquals(PairUiState.Paired("laptop"), controller.uiState.value.pairState)
         assertEquals(listOf("laptop"), controller.uiState.value.peers.map { it.label })
+        controller.close()
+    }
+
+    @Test
+    fun remoteCancellationAfterApprovalAndUnconfirmedSaveHaveDifferentResults() = runTest {
+        val (controller, fake, _) = createController(this, stepDelayMs = 100)
+        controller.initialize()
+        advanceUntilIdle()
+        for ((scenario, reason) in listOf(
+            FakePairScenario.OtherCancelled to Failure.OtherCancelled,
+            FakePairScenario.Unconfirmed to Failure.Unconfirmed,
+        )) {
+            fake.setPairScenario(scenario)
+            controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
+            advanceUntilIdle()
+            val words = (controller.uiState.value.pairState as PairUiState.Comparing).words
+            controller.confirmPairing(true)
+            runCurrent()
+            assertEquals(words, (controller.uiState.value.pairState as PairUiState.Confirming).words)
+            advanceUntilIdle()
+            assertEquals(reason, (controller.uiState.value.pairState as PairUiState.Error).failure)
+            assertEquals(reason == Failure.Unconfirmed, controller.uiState.value.peers.isNotEmpty())
+        }
         controller.close()
     }
 
@@ -166,7 +203,7 @@ class FakePortchimeAndControllerTest {
         controller.initialize()
         advanceUntilIdle()
 
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
         advanceUntilIdle()
         assertTrue(controller.uiState.value.pairState is PairUiState.Comparing)
 
@@ -189,13 +226,13 @@ class FakePortchimeAndControllerTest {
         advanceUntilIdle()
 
         // Start a delayed pairing, cancel mid-claim, and immediately start a replacement.
-        controller.startPairing("demo:first", "first", "192.168.1.42")
+        controller.startPairing("0745380261", "first", "192.168.1.42:52811")
         advanceTimeBy(30L)
         runCurrent()
         assertEquals(PairUiState.Claiming, controller.uiState.value.pairState)
 
         controller.resetPairState()
-        controller.startPairing("demo:second", "second", "192.168.1.42")
+        controller.startPairing("0745380261", "second", "192.168.1.42:52811")
         advanceUntilIdle()
 
         val comparing = controller.uiState.value.pairState as PairUiState.Comparing
@@ -212,7 +249,7 @@ class FakePortchimeAndControllerTest {
         controller.initialize()
         advanceUntilIdle()
 
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
         advanceUntilIdle()
         assertTrue(controller.uiState.value.pairState is PairUiState.Comparing)
 
@@ -240,7 +277,7 @@ class FakePortchimeAndControllerTest {
         controller.initialize()
         advanceUntilIdle()
 
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
         advanceUntilIdle()
         controller.confirmPairing(true)
         advanceUntilIdle()
@@ -314,7 +351,7 @@ class FakePortchimeAndControllerTest {
         controller.initialize()
         advanceUntilIdle()
 
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
         advanceUntilIdle()
         controller.confirmPairing(true)
         advanceUntilIdle()
@@ -336,7 +373,7 @@ class FakePortchimeAndControllerTest {
         controller.initialize()
         advanceUntilIdle()
 
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
         advanceUntilIdle()
         controller.confirmPairing(true)
         advanceUntilIdle()
@@ -364,7 +401,7 @@ class FakePortchimeAndControllerTest {
         controller.initialize()
         advanceUntilIdle()
 
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
         advanceUntilIdle()
         controller.confirmPairing(true)
         advanceUntilIdle()
@@ -396,19 +433,19 @@ class FakePortchimeAndControllerTest {
         advanceUntilIdle()
 
         // Start pairing and cancel before pair() completes
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
         advanceTimeBy(30L)
         runCurrent()
         controller.cancelPairing()
         advanceUntilIdle()
-        assertEquals(PairUiState.Idle, controller.uiState.value.pairState)
+        assertEquals(Failure.Cancelled, (controller.uiState.value.pairState as PairUiState.Error).failure)
 
         // Pair two hosts so we can test host switching during a slow service list
-        controller.startPairing("demo:host-a", "host-a", "192.168.1.42")
+        controller.startPairing("0745380261", "host-a", "192.168.1.42:52811")
         advanceUntilIdle()
         controller.confirmPairing(true)
         advanceUntilIdle()
-        controller.startPairing("demo:host-b", "host-b", "192.168.1.43")
+        controller.startPairing("0745380261", "host-b", "192.168.1.43:52811")
         advanceUntilIdle()
         controller.confirmPairing(true)
         advanceUntilIdle()
@@ -434,7 +471,7 @@ class FakePortchimeAndControllerTest {
         controller.initialize()
         advanceUntilIdle()
 
-        controller.startPairing("demo:laptop", "laptop", "192.168.1.42")
+        controller.startPairing("0745380261", "laptop", "192.168.1.42:52811")
         advanceUntilIdle()
         controller.confirmPairing(true)
         advanceUntilIdle()

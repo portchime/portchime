@@ -1,5 +1,6 @@
 package com.portchime.client
 
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.StateFlow
 
 data class Peer(val label: String, val publicKey: String)
@@ -7,6 +8,9 @@ data class Peer(val label: String, val publicKey: String)
 interface PeerStore {
     fun load(): List<Peer>
     fun save(peer: Peer)
+
+    /** Returns zero after committing the attempt, or the minutes until another is allowed. */
+    fun countAttempt(): Int
 }
 
 sealed interface Route {
@@ -20,7 +24,21 @@ data class Forward(val host: String, val service: String, val port: Int)
 
 enum class Failure {
     InvalidInput,
+    InvalidCode,
+    NotFound,
+    Ambiguous,
+    WrongCode,
+    Cancelled,
+    CancelledLate,
+    OtherCancelled,
     Expired,
+    Limit,
+    Lost,
+    LostLate,
+    Conflict,
+    NotSaved,
+    OtherFailed,
+    Unconfirmed,
     PairingFailed,
     Storage,
     Unavailable,
@@ -52,9 +70,12 @@ sealed interface ConnectionState {
     data class Failed(val reason: Failure) : ConnectionState
 }
 
+/** Only this attempt can interrupt its comparison while the user is deciding. */
+class Comparison(val words: String, val interrupted: Deferred<Failure>)
+
 interface Portchime {
     suspend fun start(identity: ByteArray, peers: PeerStore)
-    suspend fun pair(invitation: String, label: String, hostIp: String): String
+    suspend fun pair(code: String, label: String, address: String): Comparison
     suspend fun confirm(matches: Boolean)
     suspend fun services(host: String, route: Route): List<Service>
     suspend fun open(host: String, route: Route, service: String, port: Int): Forward
