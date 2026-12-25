@@ -997,6 +997,7 @@ async fn a_host_that_never_answers_cannot_hold_up_the_joining_device() {
             lab.stop();
             // The joining device allows the host five more seconds than this.
             let (_host, mut guest) = RawHost::meet(&lab, 1024, Duration::ZERO).await;
+            let started = std::time::Instant::now();
             let ending = if approves {
                 guest.approves().await;
                 Ending::LostLate
@@ -1004,6 +1005,7 @@ async fn a_host_that_never_answers_cannot_hold_up_the_joining_device() {
                 Ending::Expired
             };
             assert_eq!(guest.ends().await, Err(ending));
+            assert!(started.elapsed() > Duration::from_secs(4));
             assert!(lab.client.peers().is_empty());
         })
         .await

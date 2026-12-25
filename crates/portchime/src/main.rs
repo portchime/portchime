@@ -266,9 +266,11 @@ fn main() -> ExitCode {
             matches!(
                 name,
                 Some("grant" | "identity" | "open" | "list" | "--route" | "--session" | "--relay" | "--listen")
-            ) || name.is_some_and(|name| {
-                name.trim_start_matches('-')
-                    .starts_with(|c: char| c.is_ascii_digit())
+            ) || arg.to_str().is_some_and(|text| {
+                text.split('=').any(|part| {
+                    part.trim_start_matches(['-', ' '])
+                        .starts_with(|c: char| c.is_ascii_digit())
+                })
             })
         }) {
             eprintln!("error: invalid desktop arguments. See 'portchime --help'.");

@@ -31,6 +31,10 @@ fn arguments_never_echo_a_misplaced_code() {
         &["host", "stop", "538", "0261"],
         &[CODE],
         &["--0745380261"],
+        &[" 074 538 0261"],
+        &["code=0745380261"],
+        &["status", " 0745380261"],
+        &["host", "run", "--allow-keychain-prompt=0745380261"],
     ] {
         let output = cli().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2));

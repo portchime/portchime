@@ -221,13 +221,13 @@ pub async fn invite(
     loop {
         let present = tokio::select! {
             biased;
-            present = request.ready() => present,
             () = terminal.interrupted(), if open => {
                 // The host still has to say whether it saved anything.
                 open = false;
                 let _ = request.stream.shutdown().await;
                 continue;
             }
+            present = request.ready() => present,
             () = sleep(CLOSING), if !open => false,
         };
         let Some((tag, text)) = request.take().filter(|_| present) else {
@@ -235,8 +235,10 @@ pub async fn invite(
         };
         gone = STOPPED;
         match tag {
-            // The operator can cancel while this message is on its way.
+            // The operator can cancel while one of these is on its way. The host
+            // ends the attempt by itself, unless it is only asking for a network.
             CHOOSE if !open => return Err(Ending::Cancelled.text(name)),
+            CODE | WORDS if !open => {}
             CHOOSE => {
                 let network = ask_network(terminal).await.map_err(|e| e.text(name))?;
                 bind = Some(network.address);
