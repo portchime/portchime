@@ -786,7 +786,7 @@ async fn only_the_first_claim_wins_and_another_key_cannot_take_its_name() {
         guest.sees(CODE).await;
         guest.types(&code);
         let error = (&mut host.task).await.unwrap().unwrap_err();
-        assert!(error.contains("phone is the name of another saved device"));
+        assert!(error.contains("the name phone belongs to another saved device"));
         assert!(host.shown.recv().await.is_none());
         assert_eq!(guest.ends().await, Err(Ending::OtherFailed));
 

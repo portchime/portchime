@@ -97,7 +97,7 @@ impl Ending {
             }
             Self::Lost => "the connection was lost. Nothing was saved. Start again with a new code".into(),
             Self::LostLate => "the connection was lost after you approved. Nothing was saved here, but the other device may have saved this one. Run both commands again with the same names".into(),
-            Self::Conflict => format!("{name} is the name of another saved device, or this device is already saved under another name. Nothing was saved. Start again with a different name"),
+            Self::Conflict => format!("the name {name} belongs to another saved device, or the other device is already saved here under a different name. Nothing was saved. Use the saved name or a new one, and start again with a new code"),
             Self::NotSaved => format!("could not save {name}, but the other device may have saved this one. Check the storage here, then run both commands again with the same names"),
             Self::OtherFailed => "the other device could not continue. Nothing was saved. Check its screen".into(),
             Self::Unconfirmed => format!("this device saved {name}, but the other one did not confirm. Check its screen. If it shows an error, run both commands again with the same names"),
