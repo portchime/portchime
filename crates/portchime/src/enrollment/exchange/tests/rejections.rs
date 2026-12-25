@@ -91,7 +91,7 @@ fn reject(name: &str, change: &Value) {
     let frame = bytes(&change["frame"]);
     assert!(frame != bytes(&baseline()[index]), "{name}");
     match index {
-        0 => assert!(!claims(&listing(), &frame), "{name}"),
+        0 => assert!(Claim::read(&listing(), &frame).is_none(), "{name}"),
         2 | 3 if name.starts_with("commitment.") => changed_commitment(index, change),
         1..=10 => {
             let (receiver, _, _) = through(index);
@@ -135,7 +135,7 @@ fn changed_frames_stop_at_the_specified_step() {
     }
     assert_eq!(count, 114);
     let reissued = Listing::decode(&fixed(&REJECTIONS["reissued"])).unwrap();
-    assert!(!claims(&reissued, &bytes(&baseline()[0])));
+    assert!(Claim::read(&reissued, &bytes(&baseline()[0])).is_none());
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn the_frame_length_and_each_field_are_exact() {
         let role = if n % 2 == 0 { Role::J } else { Role::I };
         let accepts = |packet: &[u8]| {
             if n == 0 {
-                claims(&listing(), packet)
+                Claim::read(&listing(), packet).is_some()
             } else {
                 wire::receive(packet, role).is_ok()
             }
@@ -172,7 +172,7 @@ fn an_attempt_needs_two_distinct_temporary_keys_and_the_listed_host() {
         let check = |channel, listing: &Listing| {
             let result = match role {
                 Role::J => Exchange::join(code("code"), listing, channel, seed("J")),
-                Role::I => Exchange::host(code("code"), listing, channel, seed("I")),
+                Role::I => Exchange::host(code("code"), Claim(*listing), channel, seed("I")),
             };
             assert_eq!(result.err(), Some(Error::Rejected));
         };
@@ -239,9 +239,9 @@ fn a_valid_opening_cannot_pair_a_device_with_itself() {
     let listing = listing();
     let (mut j, claim) =
         Exchange::join(code("code"), &listing, channel(Role::J), seed("J")).unwrap();
-    assert!(claims(&listing, &claim));
+    let claim = Claim::read(&listing, &claim).unwrap();
     let (mut i, mut frame) =
-        Exchange::host(code("code"), &listing, channel(Role::I), seed("J")).unwrap();
+        Exchange::host(code("code"), claim, channel(Role::I), seed("J")).unwrap();
     for _ in 0..3 {
         (j, frame) = reply(j, &frame).unwrap();
         (i, frame) = reply(i, &frame).unwrap();

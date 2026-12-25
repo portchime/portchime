@@ -20,7 +20,7 @@ use pake::{Confirmed, Pake, Pending};
 use transcript::{Commitments, LocalCommitment, Statement};
 use wire::{Message, send};
 
-use super::{Listing, VERSION, code::Code};
+use super::{Listing, Secret, VERSION, code::Code};
 
 /// A complete frame, including its two-byte length.
 pub(crate) type Frame = Zeroizing<Vec<u8>>;
@@ -32,6 +32,10 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 pub(crate) enum Error {
     /// A complete password confirmation failed. Different secret digits and
     /// different views of the same exchange are indistinguishable here.
+    ///
+    /// Normally only the host gets this, because it checks the first
+    /// confirmation and then has nothing to send. The caller has to tell the
+    /// joining device, where the operator typed the code.
     WrongCode,
     /// A frame was malformed, out of order, or did not match the attempt.
     Rejected,
@@ -45,12 +49,14 @@ pub(crate) struct Channel {
     /// Temporary public keys, used for this connection only.
     pub local: [u8; 32],
     pub remote: [u8; 32],
-    /// The TLS exporter value for `EXPORTER-Channel-Binding` with no context.
+    /// The TLS exporter value for `EXPORTER`, with an empty context.
     pub binding: [u8; 32],
 }
 
 pub(crate) const MAX_PAYLOAD: usize = 1024;
-const ALPN: &[u8] = b"portchime/pair/2";
+pub(crate) const ALPN: &[u8] = b"portchime/pair/2";
+/// The label from RFC 9266 for a value that identifies one connection.
+pub(crate) const EXPORTER: &[u8] = b"EXPORTER-Channel-Binding";
 const WORDS: &str = include_str!("words.txt");
 
 type Id = [u8; 16];
@@ -89,13 +95,13 @@ impl Role {
     }
 }
 
-fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
+fn random<const N: usize>() -> Result<Secret<N>> {
     #[cfg(test)]
     if let Some(draw) = tests::draw() {
         return Ok(draw);
     }
-    let mut bytes = Zeroizing::new([0; N]);
-    getrandom::fill(bytes.as_mut()).map_err(|_| Error::Random)?;
+    let mut bytes = Secret::new([0; N].into());
+    getrandom::fill(&mut bytes[..]).map_err(|_| Error::Random)?;
     Ok(bytes)
 }
 
@@ -190,9 +196,14 @@ pub(crate) enum Step {
     Compare(Comparison, Option<Frame>),
 }
 
-/// Lets the host ignore a claim for something else without using up the code.
-pub(crate) fn claims(listing: &Listing, frame: &[u8]) -> bool {
-    frame == wire::claim(listing).as_slice()
+/// A claim for one listing. The host's side only starts with one of these, so
+/// that a claim for something else never uses up the code.
+pub(crate) struct Claim(Listing);
+
+impl Claim {
+    pub fn read(listing: &Listing, frame: &[u8]) -> Option<Self> {
+        (frame == wire::claim(listing).as_slice()).then_some(Self(*listing))
+    }
 }
 
 impl Exchange {
@@ -209,16 +220,16 @@ impl Exchange {
         Ok((Self { attempt, phase }, wire::claim(listing)))
     }
 
-    /// Starts on the host after `claims` accepted a frame, and returns the
-    /// reservation to send. The code is used up from here on.
+    /// Starts on the host and returns the reservation to send. The code is used
+    /// up from here on.
     pub fn host(
         code: Code,
-        listing: &Listing,
+        Claim(listing): Claim,
         channel: Channel,
         seed: Zeroizing<[u8; 32]>,
     ) -> Result<(Self, Frame)> {
-        let attempt = Box::new(Attempt::new(Role::I, &code, listing, channel, seed)?);
-        let id = *random()?;
+        let attempt = Box::new(Attempt::new(Role::I, &code, &listing, channel, seed)?);
+        let id = **random()?;
         let phase = Box::new(Phase::Commit(code, attempt.commit(id)?));
         Ok((
             Self { attempt, phase },
@@ -226,6 +237,8 @@ impl Exchange {
         ))
     }
 
+    /// Takes the other device's next frame. The step that uses the digits runs
+    /// for about 40 ms and needs 16 MiB, so call this where blocking is allowed.
     pub fn receive(self, frame: &[u8]) -> Result<Step> {
         let Self { attempt, phase } = self;
         let role = attempt.role;

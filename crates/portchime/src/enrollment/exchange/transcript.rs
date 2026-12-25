@@ -5,10 +5,9 @@ use curve25519_dalek::{edwards::CompressedEdwardsY, scalar::Scalar};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
 
 use super::{
-    ALPN, Attempt, Digest, Error, Frame, Id, Key, Result, Role, Share, Sig, VERSION,
+    ALPN, Attempt, Digest, Error, Frame, Id, Key, Result, Role, Secret, Share, Sig, VERSION,
     pake::Confirmed,
     random,
     wire::{input, send},
@@ -59,7 +58,7 @@ fn commitment(context: &[u8], role: Role, key: &Key, nonce: &Digest) -> Digest {
 pub(super) struct LocalCommitment {
     id: Id,
     context: Frame,
-    nonce: Zeroizing<Digest>,
+    nonce: Secret<32>,
     digest: Digest,
 }
 
@@ -129,7 +128,7 @@ impl Commitments {
         send(
             b"open",
             attempt.role,
-            &[&attempt.key(), self.local.nonce.as_ref()],
+            &[&attempt.key(), &self.local.nonce[..]],
         )
     }
 
@@ -151,7 +150,7 @@ impl Commitments {
         }
         validate(peer)?;
         let [j, i] = role.ordered(attempt.key(), *peer);
-        let [nj, ni] = role.ordered(&*self.local.nonce, nonce);
+        let [nj, ni] = role.ordered(&**self.local.nonce, nonce);
         let transcript = hash(&input(
             b"transcript",
             &[
@@ -199,5 +198,66 @@ impl Statement {
 
     pub(super) fn verify_proof(&self, sender: Role, sig: &Sig) -> Result<()> {
         verify(&self.peer, &self.possession(sender), sig)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        Phase,
+        tests::{reference, through},
+    };
+    use super::*;
+    use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION};
+    use ed25519_dalek::Verifier;
+    use sha2::Sha512;
+
+    #[test]
+    fn a_committed_key_still_has_to_be_valid_and_new_to_the_attempt() {
+        let (host, _, _) = reference(|| through(8));
+        let Phase::Open(mut both, shares, confirmed) = *host.phase else {
+            panic!()
+        };
+        let nonce = [1; 32];
+        // The commitment always matches, so only the key itself can be wrong.
+        let mut check = |key: Key| {
+            both.peer = commitment(&both.local.context, Role::J, &key, &nonce);
+            both.check(&host.attempt, &shares, &confirmed, &key, &nonce)
+                .err()
+        };
+        let mixed = ED25519_BASEPOINT_POINT + EIGHT_TORSION[1];
+        let [j, i] = host.attempt.temps;
+        for key in [
+            j,
+            i,
+            host.attempt.key(),
+            [0xff; 32],
+            EIGHT_TORSION[1].compress().to_bytes(),
+            mixed.compress().to_bytes(),
+        ] {
+            assert_eq!(check(key), Some(Error::Rejected));
+        }
+        assert_eq!(check(ED25519_BASEPOINT_POINT.compress().to_bytes()), None);
+    }
+
+    #[test]
+    fn a_signature_with_the_identity_point_is_rejected() {
+        let identity = SigningKey::from_bytes(&[1; 32]);
+        let key = identity.verifying_key();
+        let mut r = [0; 32];
+        r[0] = 1;
+        let digest = Sha512::new()
+            .chain_update(r)
+            .chain_update(key.as_bytes())
+            .chain_update(b"message")
+            .finalize();
+        let s = Scalar::from_bytes_mod_order_wide(&digest.into()) * identity.to_scalar();
+        let signature = Signature::from_components(r, s.to_bytes());
+        // The ordinary check accepts this one.
+        key.verify(b"message", &signature).unwrap();
+        assert_eq!(
+            verify(key.as_bytes(), b"message", &signature.to_bytes()),
+            Err(Error::Rejected)
+        );
     }
 }

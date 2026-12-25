@@ -14,6 +14,9 @@ pub(crate) mod exchange;
 
 const VERSION: u8 = 2;
 
+/// On the heap, so that moving a secret never leaves a copy of it behind.
+type Secret<const N: usize> = Box<zeroize::Zeroizing<[u8; N]>>;
+
 /// What the host publishes about one invitation. Anyone on the network can read
 /// or forge a listing, so the exchange binds every field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

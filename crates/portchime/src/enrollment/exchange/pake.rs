@@ -1,7 +1,7 @@
 //! SPAKE2 uses its own transcript encoding internally (RFC 9382). The two
 //! identities and the confirmation data use Portchime's field encoding.
 
-use super::{Code, Digest, Error, Id, Key, Result, Role, Share, wire::input};
+use super::{Code, Digest, Error, Id, Key, Result, Role, Secret, Share, wire::input};
 use p256::{Scalar, elliptic_curve::ff::Field};
 use pakery_core::{
     SharedSecret,
@@ -77,7 +77,7 @@ impl Pake {
         method: &[u8],
         temps: &[Key; 2],
         aad: &[u8],
-        draw: Zeroizing<[u8; 32]>,
+        draw: Secret<32>,
     ) -> Result<(Self, Share)> {
         let w = password(code, invitation, method)?;
         let j = input(b"identity", &[b"J", &temps[0]]);

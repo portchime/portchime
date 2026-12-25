@@ -3,13 +3,15 @@
 
 use zeroize::Zeroizing;
 
+use super::Secret;
+
 /// Three public digits that find the host, six secret ones, and a check digit.
-pub(crate) struct Code(Zeroizing<[u8; 10]>);
+pub(crate) struct Code(Secret<10>);
 
 impl Code {
     /// `None` means that the system could not supply random digits.
     pub fn generate() -> Option<Self> {
-        let mut digits = Zeroizing::new([b'0'; 10]);
+        let mut digits = Secret::new([b'0'; 10].into());
         // Local discovery uses 000 to 099. Discard the last six byte values
         // so that each decimal digit has exactly 25 possible draws.
         for digit in &mut digits[1..9] {
@@ -32,7 +34,7 @@ impl Code {
             return None;
         }
         let mut bytes = text.bytes().filter(|&b| b != b' ');
-        let mut digits = Zeroizing::new([0; 10]);
+        let mut digits = Secret::new([0; 10].into());
         for digit in digits.iter_mut() {
             *digit = bytes.next().filter(u8::is_ascii_digit)?;
         }
@@ -120,11 +122,18 @@ mod tests {
     }
 
     #[test]
-    fn generated_codes_can_be_typed_as_shown() {
-        for _ in 0..100 {
+    fn generated_codes_can_be_typed_as_shown_and_use_every_digit() {
+        let mut seen = [[false; 10]; 10];
+        for _ in 0..1000 {
             let code = Code::generate().unwrap();
             let copy = Code::parse(&code.text()).unwrap();
             assert!(copy.0 == code.0);
+            for (place, digit) in seen.iter_mut().zip(code.0.iter()) {
+                place[usize::from(digit - b'0')] = true;
+            }
         }
+        // The first digit is always zero. A digit that is missing from any
+        // other place by chance is far less likely than a hardware error.
+        assert!(seen[1..].iter().flatten().all(|&used| used));
     }
 }

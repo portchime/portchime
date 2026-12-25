@@ -34,10 +34,10 @@ thread_local! {
     static DRAWS: RefCell<Option<VecDeque<&'static Value>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn draw<const N: usize>() -> Option<Zeroizing<[u8; N]>> {
+pub(super) fn draw<const N: usize>() -> Option<Secret<N>> {
     DRAWS.with_borrow_mut(|queue| {
         let value = queue.as_mut()?.pop_front().expect("unexpected draw");
-        Some(Zeroizing::new(fixed(value)))
+        Some(Secret::new(fixed(value).into()))
     })
 }
 
@@ -107,10 +107,10 @@ fn check_frame(index: usize, frame: &[u8], frames: &[Value]) {
 fn start(joining: Code) -> (Exchange, Exchange, Frame) {
     let listing = listing();
     let (joiner, claim) = Exchange::join(joining, &listing, channel(Role::J), seed("J")).unwrap();
-    assert!(claims(&listing, &claim));
     check_frame(0, &claim, baseline());
+    let claim = Claim::read(&listing, &claim).unwrap();
     let (host, reserved) =
-        Exchange::host(code("code"), &listing, channel(Role::I), seed("I")).unwrap();
+        Exchange::host(code("code"), claim, channel(Role::I), seed("I")).unwrap();
     if DRAWS.with_borrow(Option::is_some) {
         check_frame(1, &reserved, baseline());
     }
@@ -205,6 +205,18 @@ fn both_devices_use_the_shipped_list_with_fresh_draws() {
             .iter()
             .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))
     );
+    // Two devices with different lists cannot pair, and it looks like a wrong
+    // code. A released list may therefore only change along with the version.
+    assert_eq!(
+        (
+            VERSION,
+            hex::encode(transcript::hash(WORDS.as_bytes())).as_str()
+        ),
+        (
+            2,
+            "1f0e16e3d78b75ed217aece5da370fecb2dc8490819672863e92b14e5dcf1edc"
+        )
+    );
 
     let (mut j, mut i, mut frame) = start(code("code"));
     for _ in 0..4 {
@@ -222,7 +234,10 @@ fn both_devices_use_the_shipped_list_with_fresh_draws() {
     assert!(j.words().iter().all(|w| words.contains(w)));
     let (j, a) = j.approve().unwrap();
     let (i, b) = i.approve().unwrap();
-    let j = j.receive(&b).unwrap().finish().unwrap();
+    assert!(!j.is_complete());
+    let j = j.receive(&b).unwrap();
+    assert!(j.is_complete());
+    let j = j.finish().unwrap();
     let i = i.receive(&a).unwrap().finish().unwrap();
     assert_eq!(j.peer(), fixed(&INPUTS["I"]["key"]));
     assert_eq!(i.peer(), fixed(&INPUTS["J"]["key"]));
@@ -230,6 +245,25 @@ fn both_devices_use_the_shipped_list_with_fresh_draws() {
     let (i, b) = i.saved();
     j.confirm(&b).unwrap();
     i.confirm(&a).unwrap();
+}
+
+#[test]
+fn nothing_after_the_claim_repeats_in_another_attempt() {
+    // Everything that goes into the two attempts is the same, except for the
+    // random values. Each kind has a frame that would otherwise repeat.
+    let attempt = || {
+        let (mut receiver, mut sender, mut frame) = start(code("code"));
+        let mut frames = vec![frame.clone()];
+        for _ in 2..=10 {
+            let (next, sent) = reply(receiver, &frame).unwrap();
+            frames.push(sent.clone());
+            (receiver, sender, frame) = (sender, next, sent);
+        }
+        frames
+    };
+    for (n, (a, b)) in attempt().iter().zip(&attempt()).enumerate() {
+        assert!(a != b, "frame {}", n + 1);
+    }
 }
 
 #[test]
