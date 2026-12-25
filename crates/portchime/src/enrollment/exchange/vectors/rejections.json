@@ -134,14 +134,16 @@
       {
         "index": 3,
         "frame": "003a000b706f72746368696d652f320006636f6d6d697400014900206636320a9901147bc275565ced6979d4a7fd5b75c7695bf87793dbf3341df13b",
-        "sent_cA": "f10e92c79ee755a5a1986f4acd29bf72181ac40ba6300297e19d496a7e76d837"
+        "sent_cA": "f10e92c79ee755a5a1986f4acd29bf72181ac40ba6300297e19d496a7e76d837",
+        "expected_cA": "cf78372fdeed28d8435c8847c2761f34cf4a022007e9cf236b16a688cd28a8b5"
       }
     ],
     "commitment.mutate_M_J_in_transit": [
       {
         "index": 2,
         "frame": "003a000b706f72746368696d652f320006636f6d6d697400014a00200823e8e74caf1cd75117fdbf5afffd04a357d000169fbdaa2eb05a7da67a1b76",
-        "sent_cA": "cf78372fdeed28d8435c8847c2761f34cf4a022007e9cf236b16a688cd28a8b5"
+        "sent_cA": "cf78372fdeed28d8435c8847c2761f34cf4a022007e9cf236b16a688cd28a8b5",
+        "expected_cA": "62983504923a52517bffd9e12cfe4e637a66cb2e92732983b5ba78ed313e3199"
       }
     ],
     "confirm_a.wrong_full_length_cA": [

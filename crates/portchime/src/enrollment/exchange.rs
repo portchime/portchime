@@ -16,20 +16,21 @@ use ed25519_dalek::SigningKey;
 use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) use decision::Comparison;
-pub(crate) type Approved = decision::Approved;
 use pake::{Confirmed, Pake, Pending};
-use transcript::{Commitments, Local, Statement};
+use transcript::{Commitments, LocalCommitment, Statement};
 use wire::{Message, send};
 
 use super::{Listing, VERSION, code::Code};
 
 /// A complete frame, including its two-byte length.
 pub(crate) type Frame = Zeroizing<Vec<u8>>;
+pub(crate) type Approved = decision::Approved;
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
-    /// The two devices used different secret digits.
+    /// A complete password confirmation failed. Different secret digits and
+    /// different views of the same exchange are indistinguishable here.
     WrongCode,
     /// A frame was malformed, out of order, or did not match the attempt.
     Rejected,
@@ -167,7 +168,7 @@ impl Attempt {
 // joiner's share so that both commitments arrive before either password calculation.
 enum Phase {
     Reserved(Code),
-    Commit(Code, Local),
+    Commit(Code, LocalCommitment),
     JoinerShare(Code, Commitments),
     HostShare(Commitments, Pake, Share),
     Confirm(Commitments, [Share; 2], Pending),
@@ -236,20 +237,20 @@ impl Exchange {
                 let reply = local.frame(role);
                 (Phase::Commit(code, local), reply)
             }
-            (Phase::Commit(code, local), Message::Commit(peer)) => {
-                let reply = local.frame(role);
-                let both = local.bind(role, *peer);
-                match role {
-                    Role::I => (Phase::JoinerShare(code, both), reply),
-                    Role::J => {
-                        let (pake, share) = attempt.start(code, &both)?;
-                        (
-                            Phase::HostShare(both, pake, share),
-                            send(b"share", role, &[&share]),
-                        )
-                    }
+            (Phase::Commit(code, local), Message::Commit(peer)) => match role {
+                Role::I => {
+                    let reply = local.frame(role);
+                    (Phase::JoinerShare(code, local.bind(role, *peer)), reply)
                 }
-            }
+                Role::J => {
+                    let both = local.bind(role, *peer);
+                    let (pake, share) = attempt.start(code, &both)?;
+                    (
+                        Phase::HostShare(both, pake, share),
+                        send(b"share", role, &[&share]),
+                    )
+                }
+            },
             (Phase::JoinerShare(code, both), Message::Share(j)) => {
                 let (pake, i) = attempt.start(code, &both)?;
                 let pending = pake.finish(j)?;

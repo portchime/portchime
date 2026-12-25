@@ -18,6 +18,8 @@ use pakery_crypto::Spake2P256 as Suite;
 #[cfg(test)]
 mod observe;
 #[cfg(test)]
+mod tests;
+#[cfg(test)]
 use observe::Suite;
 
 fn derive(salt: &[u8], secret: &[u8], info: &[u8], len: usize) -> Result<Zeroizing<Vec<u8>>> {

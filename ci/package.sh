@@ -51,7 +51,9 @@ $name/src/enrollment/exchange/decision.rs
 $name/src/enrollment/exchange/pake.rs
 $name/src/enrollment/exchange/pake/observe.rs
 $name/src/enrollment/exchange/pake/sampler.rs
+$name/src/enrollment/exchange/pake/tests.rs
 $name/src/enrollment/exchange/tests.rs
+$name/src/enrollment/exchange/tests/rejections.rs
 $name/src/enrollment/exchange/transcript.rs
 $name/src/enrollment/exchange/wire.rs
 $name/src/enrollment/mod.rs

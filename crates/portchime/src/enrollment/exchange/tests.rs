@@ -1,6 +1,8 @@
 //! The reference draws are public test inputs. Only these tests read them.
 //! The crate includes the real list and leaves the reference data out.
 
+mod rejections;
+
 use super::*;
 use serde_json::Value;
 use std::{cell::RefCell, collections::VecDeque, path::Path, sync::LazyLock};
@@ -10,19 +12,19 @@ fn data(name: &str) -> String {
     std::fs::read_to_string(dir.join(name)).unwrap()
 }
 
-static INPUTS: LazyLock<Value> =
+pub(super) static INPUTS: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(&data("inputs.json")).unwrap());
-static EXPECTED: LazyLock<Value> =
+pub(super) static EXPECTED: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(&data("exchange.json")).unwrap());
-static REJECTIONS: LazyLock<Value> =
+pub(super) static REJECTIONS: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(&data("rejections.json")).unwrap());
 static SYNTHETIC: LazyLock<String> = LazyLock::new(|| data("synthetic.txt"));
 
-fn bytes(value: &Value) -> Vec<u8> {
+pub(super) fn bytes(value: &Value) -> Vec<u8> {
     hex::decode(value.as_str().unwrap()).unwrap()
 }
 
-fn fixed<const N: usize>(value: &Value) -> [u8; N] {
+pub(super) fn fixed<const N: usize>(value: &Value) -> [u8; N] {
     let mut raw = [0; N];
     hex::decode_to_slice(value.as_str().unwrap(), &mut raw).unwrap();
     raw
@@ -47,7 +49,7 @@ pub(super) fn list() -> &'static str {
     }
 }
 
-fn reference<T>(run: impl FnOnce() -> T) -> T {
+pub(super) fn reference<T>(run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -124,7 +126,7 @@ fn reply(receiver: Exchange, frame: &[u8]) -> Result<(Exchange, Frame)> {
 
 // At each step the sender becomes the next receiver. Check every frame up
 // to and including the one a rejection case will replace.
-fn through(index: usize) -> (Exchange, Exchange, Frame) {
+pub(super) fn through(index: usize) -> (Exchange, Exchange, Frame) {
     let (mut receiver, mut sender, mut frame) = start(code("code"));
     for n in 2..=index {
         let (next, sent) = reply(receiver, &frame).unwrap();
@@ -134,7 +136,7 @@ fn through(index: usize) -> (Exchange, Exchange, Frame) {
     (receiver, sender, frame)
 }
 
-fn compare() -> [Comparison; 2] {
+pub(super) fn compare() -> [Comparison; 2] {
     let (host, joiner, proof) = through(10);
     let Step::Compare(i, Some(last)) = host.receive(&proof).unwrap() else {
         panic!("missing host proof")
@@ -190,7 +192,7 @@ fn every_frame_matches_for_both_vote_and_save_orders() {
 }
 
 #[test]
-fn the_shipped_words_are_distinct_and_the_digest_includes_the_last_newline() {
+fn both_devices_use_the_shipped_list_with_fresh_draws() {
     let words: std::collections::HashSet<_> = WORDS.lines().collect();
     assert_eq!(words.len(), 2048);
     assert_eq!(WORDS.lines().count(), 2048);
@@ -227,4 +229,24 @@ fn the_shipped_words_are_distinct_and_the_digest_includes_the_last_newline() {
     let b = i.saved().unwrap();
     j.confirm(&b).unwrap();
     i.confirm(&a).unwrap();
+}
+
+#[test]
+fn the_proof_votes_and_save_cover_the_expected_inputs() {
+    let (_, j, _) = reference(|| through(10));
+    let Phase::Prove(statement, _) = *j.phase else {
+        panic!()
+    };
+    assert!(statement.transcript == fixed(&EXPECTED["T"]));
+    assert!(statement.encoded.as_slice() == bytes(&EXPECTED["R"]));
+    let [j, i] = approve(reference(compare), "JI", baseline());
+    for (device, role) in [(j, Role::J), (i, Role::I)] {
+        let frame = device.saved().unwrap();
+        let Message::Saved(id, evidence, binding, _) = wire::receive(&frame, role).unwrap() else {
+            panic!()
+        };
+        assert_eq!(*id, fixed(&INPUTS["enrollment"]));
+        assert_eq!(*evidence, fixed(&EXPECTED["Q"]));
+        assert_eq!(*binding, fixed(&EXPECTED["U"]));
+    }
 }

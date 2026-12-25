@@ -56,7 +56,7 @@ fn commitment(context: &[u8], role: Role, key: &Key, nonce: &Digest) -> Digest {
     hash(&input(b"commitment", &[context, role.byte(), key, nonce]))
 }
 
-pub(super) struct Local {
+pub(super) struct LocalCommitment {
     id: Id,
     context: Frame,
     nonce: Zeroizing<Digest>,
@@ -68,7 +68,7 @@ impl Attempt {
         self.identity.verifying_key().to_bytes()
     }
 
-    pub(super) fn commit(&self, id: Id) -> Result<Local> {
+    pub(super) fn commit(&self, id: Id) -> Result<LocalCommitment> {
         if id == self.listing.id {
             return Err(Error::Rejected);
         }
@@ -92,7 +92,7 @@ impl Attempt {
         );
         let nonce = random()?;
         let digest = commitment(&context, self.role, &self.key(), &nonce);
-        Ok(Local {
+        Ok(LocalCommitment {
             id,
             context,
             nonce,
@@ -101,7 +101,7 @@ impl Attempt {
     }
 }
 
-impl Local {
+impl LocalCommitment {
     pub(super) fn frame(&self, role: Role) -> Frame {
         send(b"commit", role, &[&self.digest])
     }
@@ -118,7 +118,7 @@ impl Local {
 }
 
 pub(super) struct Commitments {
-    local: Local,
+    local: LocalCommitment,
     peer: Digest,
     pub(super) aad: Frame,
 }
