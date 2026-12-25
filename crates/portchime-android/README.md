@@ -20,10 +20,16 @@
 3. Call `com.portchime.client.NativePortchime.initialize(applicationContext)` in `Application.onCreate()` before starting any network workers. This initializes the native library and registers a default network callback so that iroh can check its path when Android switches networks. The library retains the application for the life of the process because workers can outlive an activity. Note that `netdev` remembers a missing context, so initializing it after the first network operation can leave the process without interface information.
 4. Return the `NativePortchime` singleton from the app's client factory so that the screens and foreground service share one identity and one active session. Call `start` with the 32-byte identity and a synchronous `PeerStore`. The app can clear its copy of the identity when the call returns. Note that `PeerStore.save` must commit before returning because the phone immediately reports the result to the Mac.
 
+## Pairing
+
+1. Call `pair(code, label, address)` with the ten digits, the local name for the Mac, and the address (IP and port) shown by `portchime pair invite phone --qr`. The phone uses the address because it does not search for the Mac. The QR code supplies the same two values separated by a slash (e.g. `0745380261/192.168.1.10:52811`).
+2. Implement `PeerStore.countAttempt()` so that the limit of three codes in 15 minutes survives a restart. The native client calls `PairStore.attempt()` just before sending the claim, so a failed check digit or address lookup does not count. Return zero from `countAttempt()` only after saving the time of the attempt, or return the number of minutes until another code is allowed. If a saved time is in the future, replace it with the current time and save the correction even when refusing an attempt. Otherwise, setting the clock back could extend the wait on every retry. A storage error stops the attempt.
+3. Show `Comparison.words` in order and wait for a separate decision on each screen. While the user is comparing the words, await `Comparison.interrupted` so that a cancellation or expiry on the Mac closes the comparison on the phone. Each call to `pair` has its own result, because an earlier attempt can finish while the user starts another one.
+4. Call `confirm(true)` only if the user confirms all three words in order, or `confirm(false)` to cancel. Keep the words on screen until the call returns. Note that the Mac saves first, so a lost connection after approval can leave only the Mac with a saved pairing. If either device reports a missing confirmation, check the other screen and pair again with the same names if needed.
+
 ## Forwarding
 
-- Pass the ten digits and the address shown below them (IP and port) for pairing, because the phone does not search for the Mac. Use the session address (IP and port) or an explicit HTTPS relay URL for service lists and forwards.
-- Implement `attempt(): Boolean` on the object that the app passes to `nativePair`, so that the app can limit how many codes are entered. The native client calls it right before it uses up a code, and refuses to pair if the method is missing or returns `false`.
+- Use the session address (IP and port) or an explicit HTTPS relay URL for service lists and forwards. The pairing address lasts only for the attempt.
 - A service refresh on the same route shares the open session because a relay sends traffic only to the newest endpoint for a device key. Stop the forward before switching hosts or routes.
 - Wait for `stop()` to return before starting another forward so that the listener and its workers have finished. Note that cancelling a pairing after approval has reached the Mac cannot undo a save on the Mac.
 
