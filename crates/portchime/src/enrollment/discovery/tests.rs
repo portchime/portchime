@@ -6,6 +6,9 @@ use std::sync::Mutex;
 use super::*;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// Bonjour notices only after a moment that a program has closed a request.
+#[cfg(target_os = "macos")]
+const WITHDRAWAL: Duration = Duration::from_millis(500);
 
 /// Chooses digits that no other test uses. Every process on this Mac shares the
 /// local-only interface, so this holds one port per number until the process
@@ -86,6 +89,7 @@ fn a_record_has_one_layout_for_each_kind_of_address() {
         "255.255.255.255:9",
         "[::]:9",
         "[ff02::fb]:9",
+        "[fe80::1]:9",
         "[::ffff:192.168.1.10]:9",
     ] {
         assert_eq!(Offer::decode(&offer(*b"074", address).encode()), None);
@@ -294,6 +298,7 @@ async fn an_address_must_match_the_chosen_network() {
         ("192.168.1.20", "127.0.0.1:9"),
         ("127.0.0.1", "[::1]:9"),
         ("::1", "[fe80::1%1]:9"),
+        ("::", "[fe80::1]:9"),
         // This device does not have the address to send from.
         ("192.0.2.1", "192.0.2.2:9"),
     ] {
@@ -326,14 +331,15 @@ fn each_suitable_interface_is_listed_once() {
         );
         #[cfg(target_os = "macos")]
         {
-            assert!(network.scope.contains(network.address));
-            assert!(!matches!(network.bonjour, None | Some(0 | u32::MAX)));
+            let (interface, scope) = network.bonjour.unwrap();
+            assert!(!matches!(interface, 0 | bonjour::LOCAL_ONLY));
+            assert!(scope.contains(network.address));
         }
     }
     let loopback = Network::with_address(LOOPBACK).unwrap();
     assert_eq!(loopback.address, LOOPBACK);
     #[cfg(target_os = "macos")]
-    assert_eq!(loopback.bonjour, Some(bonjour::LOCAL_ONLY));
+    assert_eq!(loopback.bonjour.unwrap().0, bonjour::LOCAL_ONLY);
     for unassigned in ["192.0.2.1", "0.0.0.0", "2001:db8::1"] {
         assert_eq!(
             Network::with_address(unassigned.parse().unwrap()),
@@ -397,6 +403,7 @@ async fn bonjour_finds_an_offer_until_it_is_withdrawn() {
     assert_eq!(find(&network, number).await, Ok(host.offer));
 
     drop(host);
+    sleep(WITHDRAWAL).await;
     assert_eq!(find(&network, number).await, Err(Error::NotFound));
 }
 
@@ -425,6 +432,7 @@ async fn a_lost_registration_does_not_end_an_announcement() {
     assert_eq!(found, Ok(other.offer));
 
     drop(other);
+    sleep(WITHDRAWAL).await;
     assert_eq!(find(&network, number).await, Ok(expected));
     assert!(!serving.is_finished());
 }

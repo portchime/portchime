@@ -10,6 +10,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use nix::errno::Errno;
 use nix::libc;
 use tokio::io::{Interest, unix::AsyncFd};
 
@@ -113,6 +114,16 @@ struct State<T> {
     value: T,
 }
 
+impl<T> State<T> {
+    /// The library can deliver several reports at once. This keeps an error even
+    /// if a success follows it.
+    fn report(&mut self, error: i32) {
+        if matches!(self.report, None | Some(NO_ERROR)) {
+            self.report = Some(error);
+        }
+    }
+}
+
 /// One registration or query, which ends when this is dropped.
 ///
 /// Fields are dropped in this order. Tokio has to stop watching the socket
@@ -141,6 +152,9 @@ impl<T: Copy> Request<T> {
         // SAFETY: The library initialized the reference, since it reported no
         // error.
         let socket = unsafe { DNSServiceRefSockFD(service.0) };
+        if socket < 0 {
+            return Err(Error::Network);
+        }
         // SAFETY: The library keeps this socket open until `service` is dropped,
         // which happens after this registration in `Request`. If this fails,
         // there is no registration.
@@ -165,19 +179,22 @@ impl<T: Copy> Request<T> {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // Tokio can report a socket as ready that has been read since, and
-            // reading an empty one would block.
+            // Tokio still reports a socket as ready after everything in it has
+            // been read, and reading an empty one would block.
             // SAFETY: The pointer refers to one initialized entry.
-            let result = if unsafe { libc::poll(&mut socket, 1, 0) } > 0 {
-                // SAFETY: The reference is live, and `&mut self` rules out
-                // another call at the same time. The callbacks never panic and
-                // never end the request.
-                unsafe { DNSServiceProcessResult(self.service.0) }
-            } else {
-                NO_ERROR
-            };
-            ready.clear_ready();
-            check(result)?;
+            match Errno::result(unsafe { libc::poll(&mut socket, 1, 0) }) {
+                Ok(0) => {
+                    ready.clear_ready();
+                    continue;
+                }
+                Err(Errno::EINTR) => continue,
+                Err(_) => return Err(Error::Network),
+                Ok(_) => {}
+            }
+            // SAFETY: The reference is live, and `&mut self` rules out another
+            // call at the same time. The callbacks never panic and never end the
+            // request.
+            check(unsafe { DNSServiceProcessResult(self.service.0) })?;
             let mut state = lock(&self.state);
             if let Some(error) = state.report.take() {
                 check(error)?;
@@ -271,7 +288,7 @@ extern "C" fn registered(
     let state = unsafe { &*context.cast::<Mutex<State<()>>>() };
     // A name that is lost later can be reported without an error.
     let lost = error == NO_ERROR && flags & ADD == 0;
-    lock(state).report = Some(if lost { NAME_CONFLICT } else { error });
+    lock(state).report(if lost { NAME_CONFLICT } else { error });
 }
 
 extern "C" fn answered(
@@ -289,7 +306,7 @@ extern "C" fn answered(
 ) {
     // SAFETY: `query` passed a context of this type, which is still alive.
     let mut state = lock(unsafe { &*context.cast::<Mutex<State<Answers>>>() });
-    state.report = Some(error);
+    state.report(error);
     // The other parameters are undefined after an error. Without `ADD`, this is
     // the withdrawal of an earlier answer, which still counts toward a conflict.
     if error != NO_ERROR || flags & ADD == 0 || record_type != TXT || data.is_null() {

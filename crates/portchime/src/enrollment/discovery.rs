@@ -100,7 +100,7 @@ impl Offer {
             _ => return None,
         };
         let address = SocketAddr::new(ip, u16::from_be_bytes(*port));
-        if address.port() == 0 || !valid_ip(address) {
+        if address.port() == 0 || !usable(address) {
             return None;
         }
         Some(Self {
@@ -108,6 +108,12 @@ impl Offer {
             address,
         })
     }
+}
+
+/// Whether another device can use this address. A link-local IPv6 address needs
+/// the name of an interface, which differs between the two devices.
+fn usable(address: SocketAddr) -> bool {
+    valid_ip(address) && !matches!(address.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
 }
 
 /// The addresses that a listing on the network may lead to. Without this, a
@@ -283,7 +289,7 @@ fn unreachable(error: &io::Error) -> bool {
 /// for it for 20 seconds, so entering a wrong address twice also ends here.
 pub(crate) async fn ask(bind: IpAddr, number: [u8; 3], address: SocketAddr) -> Result<Offer> {
     if address.port() == 0
-        || !valid_ip(address)
+        || !usable(address)
         || bind.is_ipv4() != address.is_ipv4()
         || bind.is_loopback() != address.ip().is_loopback()
     {
@@ -389,7 +395,7 @@ impl Announcement {
             offer,
             #[cfg(target_os = "macos")]
             registration: match network.bonjour {
-                Some(interface) => Some(register(interface, offer).await?),
+                Some((interface, _)) => Some(register(interface, offer).await?),
                 None => None,
             },
         })
@@ -463,8 +469,8 @@ impl Source for Query {
 /// Searches one network for the host that shows these public digits.
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub(crate) async fn find(network: &Network, number: [u8; 3]) -> Result<Offer> {
-    let interface = network.bonjour.ok_or(Error::Unsupported)?;
-    let answers = Answers::new(number, network.scope);
+    let (interface, scope) = network.bonjour.ok_or(Error::Unsupported)?;
+    let answers = Answers::new(number, scope);
     search(Query {
         request: Repeat::new(move || bonjour::query(interface, answers)),
         blocked: false,

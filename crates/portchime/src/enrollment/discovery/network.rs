@@ -4,8 +4,7 @@ use nix::ifaddrs::{InterfaceAddress, getifaddrs};
 use nix::net::if_::InterfaceFlags as Flags;
 use nix::sys::socket::SockaddrStorage;
 
-use super::{Error, Result};
-use crate::transport::valid_ip;
+use super::{Error, Result, usable};
 
 /// One address of this device on a network that it can pair over.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,11 +12,10 @@ pub(crate) struct Network {
     /// The system's name for the interface, such as `en0`.
     pub name: String,
     pub address: IpAddr,
+    /// The interface to give to Bonjour, and the addresses that share its
+    /// network. A VPN has neither, because Bonjour does not work over it.
     #[cfg(target_os = "macos")]
-    pub(super) scope: super::Scope,
-    /// The interface to give to Bonjour, which does not work over a VPN.
-    #[cfg(target_os = "macos")]
-    pub(super) bonjour: Option<u32>,
+    pub(super) bonjour: Option<(u32, super::Scope)>,
 }
 
 impl Network {
@@ -66,31 +64,29 @@ impl Network {
 
     fn new(entry: &InterfaceAddress) -> Option<Self> {
         let address = ip(entry.address.as_ref())?;
-        // A link-local IPv6 address needs the name of an interface, which
-        // differs between the two devices.
-        if !valid_ip(SocketAddr::new(address, 0))
-            || matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local())
-        {
+        if !usable(SocketAddr::new(address, 0)) {
             return None;
         }
         Some(Self {
             name: entry.interface_name.clone(),
             address,
             #[cfg(target_os = "macos")]
-            scope: super::Scope {
-                address,
-                mask: ip(entry.netmask.as_ref())?,
-            },
-            #[cfg(target_os = "macos")]
-            bonjour: if entry.flags.contains(Flags::IFF_LOOPBACK) {
-                Some(super::bonjour::LOCAL_ONLY)
-            } else if local(entry.flags) {
-                nix::net::if_::if_nametoindex(entry.interface_name.as_str()).ok()
-            } else {
-                None
-            },
+            bonjour: bonjour(entry, address),
         })
     }
+}
+
+#[cfg(target_os = "macos")]
+fn bonjour(entry: &InterfaceAddress, address: IpAddr) -> Option<(u32, super::Scope)> {
+    let interface = if entry.flags.contains(Flags::IFF_LOOPBACK) {
+        super::bonjour::LOCAL_ONLY
+    } else if local(entry.flags) {
+        nix::net::if_::if_nametoindex(entry.interface_name.as_str()).ok()?
+    } else {
+        return None;
+    };
+    let mask = ip(entry.netmask.as_ref())?;
+    Some((interface, super::Scope { address, mask }))
 }
 
 /// Whether other devices share this interface's network, as with Wi-Fi and
