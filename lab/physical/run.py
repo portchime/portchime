@@ -409,6 +409,7 @@ def cli(args, *command, denied=None, limit=IO):
                 (b"the code did not match", "wrong_code"),
                 (b"did not confirm", "pairing_unconfirmed"),
                 (b"connection was lost after you approved", "pairing_unconfirmed"),
+                (b"connection was lost", "session_interrupted"),
                 (b"cancelled", "cancelled"),
                 (b"the code expired", "code_expired"),
                 (b"expired", "code_expired"),

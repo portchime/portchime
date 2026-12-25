@@ -117,7 +117,7 @@ Pairing tells each Mac which device to trust from then on. The host shows a ten-
    Expires in 5 minutes and works once. Press Control-C to cancel.
    ```
 
-   Note that Apple's Terminal does not need separate permission for the local network, while macOS may ask for local network access when Portchime runs from another terminal app. Allow it so that the two Macs can find each other.
+   Note that Apple's Terminal does not need separate permission for the local network, while macOS may ask for local network access when Portchime runs from another terminal app. Allow it so that the two Macs can find each other. If macOS blocks local network access, Portchime reports that it cannot use the local network - allow the terminal app in **System Settings > Privacy & Security > Local Network** and try again.
 
 2. **On the client**, start joining with the name the client will use for the host (`studio`). `--create-profile` creates the client's profile and key in the macOS Keychain on first use. Leave out `--create-profile` if the client already created its profile on an earlier attempt.
 
@@ -125,7 +125,7 @@ Pairing tells each Mac which device to trust from then on. The host shows a ten-
    portchime pair join studio --create-profile
    ```
 
-   If macOS asks whether the terminal app can find devices on local networks, allow it. If the client has more than one suitable network (such as Wi-Fi and Ethernet), Portchime asks which one to use.
+   If macOS asks whether the terminal app can find devices on local networks, allow it (or enable it in **System Settings > Privacy & Security > Local Network** if it was previously declined). If the client has more than one suitable network (such as Wi-Fi and Ethernet), Portchime asks which one to use.
 
    Type the ten-digit code shown on the host screen at the prompt (spaces are optional). The digits stay visible while typing so that typos are easy to spot. If a typo fails the check digit, Portchime asks for the digits again without using up an attempt.
 
@@ -134,7 +134,7 @@ Pairing tells each Mac which device to trust from then on. The host shows a ten-
    Looking for the other Mac...
    ```
 
-   **If the client cannot find the host** (for example, on a network that blocks local discovery or if macOS blocked local network access), Portchime asks for the host's address:
+   **If the client cannot find the host** (for example, on a network that blocks local discovery), Portchime asks for the host's address:
 
    ```text
    Could not find the other Mac. Enter the address on its screen, or press Enter to cancel:

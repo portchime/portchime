@@ -40,9 +40,10 @@ WRONG_CODE_ERROR = (
 )
 CANCELLED_LOCAL = b"cancelled. Nothing was saved"
 CANCELLED_REMOTE = b"the other device cancelled. Nothing was saved"
+DISCONNECTED_ERROR = b"the connection was lost. Nothing was saved. Start again with a new code"
 EXPIRED_ERROR = b"the code expired. Nothing was saved. Start again with a new code"
 LIMIT_ERROR = re.compile(
-    rb"three codes were used in the last 15 minutes\. Try again at \d{2}:\d{2}"
+    rb"three codes were used in the last 15 minutes\. Try again in (?:1 minute|(?:[2-9]|1[0-5]) minutes)\b"
 )
 
 LOCAL = "127.0.0.1"
@@ -473,7 +474,7 @@ def ceremony(
                 guest.finish(False, **secrets)
                 owner_result = owner.finish(False, **secrets)
                 require(time.monotonic() - interrupted < 5, "Client signal left the host waiting")
-                require(CANCELLED_REMOTE in owner_result, "Interrupted client misreported")
+                require(DISCONNECTED_ERROR in owner_result, "Interrupted client misreported")
                 return
 
             guest.enter(b"match", hidden=False)
