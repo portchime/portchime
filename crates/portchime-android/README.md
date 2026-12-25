@@ -7,12 +7,12 @@
 1. Build the native library with the `android` feature to include the portable Rust client without the desktop host. The default workspace build leaves the Android dependencies disabled. For an arm64 build on macOS, run the following from the repository root with the Android Native Development Kit (NDK) installed.
 
    ```sh
-   rustup target add aarch64-linux-android --toolchain 1.100.1
+   rustup target add aarch64-linux-android
    bin="${ANDROID_HOME:-$HOME/Library/Android/sdk}/ndk/27.1.12297006/toolchains/llvm/prebuilt/darwin-x86_64/bin"
    export CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang"
    export AR_aarch64_linux_android="$bin/llvm-ar"
    export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-   rustup run 1.100.1 cargo build --locked --release --target aarch64-linux-android \
+   cargo build --locked --release --target aarch64-linux-android \
        -p portchime-android --features android
    ```
 
@@ -31,11 +31,11 @@
 The x86-64 emulator requires a separate build because the arm64 library contains instructions for a different processor. After setting `bin` as above, run the following from the repository root and package the resulting library under `lib/x86_64/`.
 
 ```sh
-rustup target add x86_64-linux-android --toolchain 1.100.1
+rustup target add x86_64-linux-android
 export CC_x86_64_linux_android="$bin/x86_64-linux-android29-clang"
 export AR_x86_64_linux_android="$bin/llvm-ar"
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
-rustup run 1.100.1 cargo build --locked --release --target x86_64-linux-android \
+cargo build --locked --release --target x86_64-linux-android \
     -p portchime-android --features android
 ```
 
