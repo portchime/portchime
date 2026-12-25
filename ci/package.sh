@@ -46,6 +46,9 @@ $name/src/config.rs
 $name/src/desktop_cli.rs
 $name/src/enrollment/code.rs
 $name/src/enrollment/discovery.rs
+$name/src/enrollment/discovery/bonjour.rs
+$name/src/enrollment/discovery/network.rs
+$name/src/enrollment/discovery/tests.rs
 $name/src/enrollment/exchange.rs
 $name/src/enrollment/exchange/decision.rs
 $name/src/enrollment/exchange/pake.rs
