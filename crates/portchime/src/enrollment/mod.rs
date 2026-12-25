@@ -30,6 +30,8 @@ pub(crate) struct Listing {
 impl Listing {
     pub const LEN: usize = 60;
 
+    // Only a computer publishes a listing.
+    #[cfg(any(feature = "desktop", test))]
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut bytes = [0; Self::LEN];
         bytes[0] = VERSION;
