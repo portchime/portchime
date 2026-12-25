@@ -15,6 +15,8 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::ending::pairing_failure;
+
 type Result<T> = std::result::Result<T, &'static str>;
 const INTERNAL: &str = "Internal";
 const INVALID: &str = "InvalidInput";
@@ -156,27 +158,6 @@ fn failure(error: Failure) -> &'static str {
         Failure::Revoked => "Revoked",
         Failure::DeviceRemoved => "DeviceRemoved",
         Failure::PortInUse => "PortInUse",
-    }
-}
-
-fn pairing_failure(ending: Ending) -> &'static str {
-    match ending {
-        Ending::NotFound | Ending::Blocked => "NotFound",
-        Ending::Ambiguous => "Ambiguous",
-        Ending::WrongCode => "WrongCode",
-        Ending::Cancelled => "Cancelled",
-        Ending::CancelledLate => "CancelledLate",
-        Ending::OtherCancelled => "OtherCancelled",
-        Ending::Expired => "Expired",
-        Ending::Limit(_) => "Limit",
-        Ending::Lost => "Lost",
-        Ending::LostLate => "LostLate",
-        Ending::Conflict => "Conflict",
-        Ending::NotSaved => "NotSaved",
-        Ending::OtherFailed => "OtherFailed",
-        Ending::Unconfirmed => "Unconfirmed",
-        Ending::Failed("invalid code") => "InvalidCode",
-        Ending::Failed(_) => "PairingFailed",
     }
 }
 

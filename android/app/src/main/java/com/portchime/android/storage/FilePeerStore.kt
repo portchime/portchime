@@ -26,20 +26,40 @@ class FilePeerStore(
     override fun countAttempt(): Int = synchronized(lock) {
         val file = File(storageFile.parentFile, "pairing-attempts")
         val now = nowSeconds()
-        val saved = try {
-            Files.readAllLines(file.toPath()).map { it.toLong() }
-        } catch (_: NoSuchFileException) {
-            emptyList()
+        val saved = readAttempts(file)
+        if (saved == null) {
+            // Count a damaged record as a full window once. Replacing it makes
+            // the wait expire even across restarts and repeated retries.
+            writeAttempts(file, List(ATTEMPT_LIMIT) { now })
+            return WINDOW_SECONDS / 60
         }
         // Persist the correction even when refusing a code. Otherwise setting
         // the clock back could start another 15 minutes on every retry.
         val recent = saved.map { minOf(it, now) }.filter { it > now - WINDOW_SECONDS }
         val allowed = recent.size < ATTEMPT_LIMIT
         if (allowed || recent != saved) {
-            val times = if (allowed) recent + now else recent
-            KeystoreIdentityStore.atomicWrite(file, times.joinToString("\n").toByteArray())
+            writeAttempts(file, if (allowed) recent + now else recent)
         }
         if (allowed) 0 else ((recent.min() + WINDOW_SECONDS - now + 59) / 60).toInt()
+    }
+
+    private fun readAttempts(file: File): List<Long>? {
+        val text = try {
+            Files.readAllBytes(file.toPath()).toString(Charsets.UTF_8)
+        } catch (_: NoSuchFileException) {
+            return emptyList()
+        }
+        val lines = text.split('\n')
+        if (lines.size > ATTEMPT_LIMIT) return null
+        return lines.map { line ->
+            val time = line.toLongOrNull() ?: return null
+            if (time < 0 || time.toString() != line) return null
+            time
+        }
+    }
+
+    private fun writeAttempts(file: File, times: List<Long>) {
+        KeystoreIdentityStore.atomicWrite(file, times.joinToString("\n").toByteArray())
     }
 
     override fun load(): List<Peer> = synchronized(lock) {

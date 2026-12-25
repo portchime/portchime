@@ -18,7 +18,7 @@ import kotlinx.coroutines.withContext
 internal class NativeFailure(message: String) : Exception(message)
 
 @Keep
-private class PairStore(private val peers: PeerStore, private val label: String) {
+internal class PairStore(private val peers: PeerStore, private val label: String) {
     val interrupted = CompletableDeferred<Failure>()
 
     @Volatile

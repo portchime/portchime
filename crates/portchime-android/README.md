@@ -23,7 +23,7 @@
 ## Pairing
 
 1. Call `pair(code, label, address)` with the ten digits, the local name for the Mac, and the address (IP and port) shown by `portchime pair invite phone --qr`. The phone uses the address because it does not search for the Mac. The QR code supplies the same two values separated by a slash (e.g. `0745380261/192.168.1.10:52811`).
-2. Implement `PeerStore.countAttempt()` so that the limit of three codes in 15 minutes survives a restart. The native client calls `PairStore.attempt()` just before sending the claim, so a failed check digit or address lookup does not count. Return zero from `countAttempt()` only after saving the time of the attempt, or return the number of minutes until another code is allowed. If a saved time is in the future, replace it with the current time and save the correction even when refusing an attempt. Otherwise, setting the clock back could extend the wait on every retry. A storage error stops the attempt.
+2. Implement `PeerStore.countAttempt()` so that the limit of three codes in 15 minutes survives a restart. The native client calls `PairStore.attempt()` just before sending the claim, so a failed check digit or address lookup does not count. Return zero from `countAttempt()` only after saving the time of the attempt, or return the number of minutes until another code is allowed. If a saved time is in the future, replace it with the current time and save the correction even when refusing an attempt. Otherwise, setting the clock back could extend the wait on every retry. The app replaces an empty or malformed record with three attempts at the current time, so that damage to the file neither lifts the limit nor prevents pairing indefinitely. A read or write error stops the attempt.
 3. Show `Comparison.words` in order and wait for a separate decision on each screen. While the user is comparing the words, await `Comparison.interrupted` so that a cancellation or expiry on the Mac closes the comparison on the phone. Each call to `pair` has its own result, because an earlier attempt can finish while the user starts another one.
 4. Call `confirm(true)` only if the user confirms all three words in order, or `confirm(false)` to cancel. Keep the words on screen until the call returns. Note that the Mac saves first, so a lost connection after approval can leave only the Mac with a saved pairing. If either device reports a missing confirmation, check the other screen and pair again with the same names if needed.
 
@@ -46,7 +46,15 @@ cargo build --locked --release --target x86_64-linux-android \
     -p portchime-android --features android
 ```
 
-## Emulator Checks
+## Tests
+
+The [app's unit tests](../../android/README.md#tests) check the Kotlin callbacks that count attempts, check names and keys, and save the Mac. From the repository root, run the following to check the Rust mapping of pairing results to Kotlin failures. The mapping runs with the portable client so that the test needs neither an emulator nor the Android runtime.
+
+```sh
+cargo test -p portchime-android --features client --test endings
+```
+
+### Emulator Checks
 
 Run [smoke/run.sh](smoke/run.sh) with an arm64 emulator running on `emulator-5554`, Android SDK Platform 35, Build Tools 35.0.0, and a JDK. The script builds Portchime with the `client` feature so that the test exercises the Rust transport and forwarding code without the desktop host. It installs a disposable test app, verifies the context from a second thread, and forwards a request and response over loopback. It repeats the check after a second initialization and removes the test app on exit. The probe builds as a separate library so that running the check leaves the app library unchanged.
 

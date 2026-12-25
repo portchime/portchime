@@ -11,6 +11,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 class FilePeerStoreTest {
     @get:Rule
@@ -44,16 +45,32 @@ class FilePeerStoreTest {
     }
 
     @Test
-    fun unreadableOrUnwritableHistoryCannotAuthorizeAnAttempt() {
-        val blocked = tempFolder.newFile()
-        val store = FilePeerStore(File(blocked, "peers.tsv"))
-        assertThrows(java.io.IOException::class.java) { store.countAttempt() }
+    fun damagedHistoryCountsAsThreeAttemptsForOneWindowEvenAfterRestart() {
         val history = File(tempFolder.root, "pairing-attempts")
-        history.writeText("broken")
-        assertThrows(NumberFormatException::class.java) {
-            FilePeerStore(File(tempFolder.root, "peers.tsv")).countAttempt()
+        val peers = File(tempFolder.root, "peers.tsv")
+        fun attempt(at: Long) = FilePeerStore(peers) { at }.countAttempt()
+        for (damage in listOf(
+            byteArrayOf(),
+            "broken".toByteArray(),
+            "900\n\n920".toByteArray(),
+            "1\n2\n3\n4".toByteArray(),
+            "9223372036854775808".toByteArray(),
+            byteArrayOf(0xff.toByte()),
+        )) {
+            history.writeBytes(damage)
+            assertEquals(15, attempt(1000))
+            assertEquals(5, attempt(1600))
+            assertEquals(1, attempt(1899))
+            assertEquals(0, attempt(1900))
         }
-        assertEquals("broken", history.readText())
+    }
+
+    @Test
+    fun aReadErrorDoesNotReplaceTheHistory() {
+        val history = tempFolder.newFolder("pairing-attempts")
+        val store = FilePeerStore(File(tempFolder.root, "peers.tsv"))
+        assertThrows(IOException::class.java) { store.countAttempt() }
+        assertTrue(history.isDirectory)
     }
 
     @Test

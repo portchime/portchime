@@ -14,14 +14,21 @@ crate-type = ["cdylib"]
 path = "smoke/probe.rs"
 required-features = ["smoke"]
 
+[[test]]
+name = "endings"
+required-features = ["client"]
+
 [features]
-android = ["dep:iroh", "dep:jni", "dep:ndk-context", "dep:portchime", "dep:tokio", "dep:zeroize"]
+client = ["dep:portchime"]
+android = ["dep:iroh", "dep:jni", "dep:ndk-context", "client", "dep:tokio", "dep:zeroize"]
 smoke = ["android"]
+
+[dependencies]
+portchime = { path = "../portchime", features = ["client"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"], optional = true }
 jni = { version = "0.21", optional = true }
 ndk-context = { version = "0.1", optional = true }
-portchime = { path = "../portchime", features = ["client"], optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"], optional = true }
 zeroize = { version = "1.9", optional = true }
