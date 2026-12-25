@@ -38,7 +38,18 @@ impl Network {
                 None => networks.push(network),
             }
         }
+        Self::prefer_assigned(&mut networks);
         Ok(networks)
+    }
+
+    /// Leaves out interfaces that never got an address if there is a better one.
+    /// An iPhone on a USB cable looks like that, and asking the operator to
+    /// choose between it and Wi-Fi would only be confusing.
+    pub(super) fn prefer_assigned(networks: &mut Vec<Self>) {
+        let assigned = |network: &Self| rank(network.address) < UNASSIGNED;
+        if networks.iter().any(assigned) {
+            networks.retain(assigned);
+        }
     }
 
     /// Uses the interface that has this address, including one that is not
@@ -89,6 +100,8 @@ fn local(flags: Flags) -> bool {
         && !flags.intersects(Flags::IFF_LOOPBACK | Flags::IFF_POINTOPOINT)
 }
 
+const UNASSIGNED: u8 = 2;
+
 /// Both devices have to choose the same kind of address. Most interfaces have
 /// several IPv6 addresses but only one for IPv4. A link-local IPv4 address
 /// usually means that the network did not assign one.
@@ -96,7 +109,7 @@ fn rank(address: IpAddr) -> u8 {
     match address {
         IpAddr::V4(ip) if !ip.is_link_local() => 0,
         IpAddr::V6(_) => 1,
-        IpAddr::V4(_) => 2,
+        IpAddr::V4(_) => UNASSIGNED,
     }
 }
 

@@ -110,8 +110,8 @@ impl Offer {
     }
 }
 
-/// The addresses that an answer may lead to. Without this, a stranger could
-/// send the joining device to any address on the Internet.
+/// The addresses that a listing on the network may lead to. Without this, a
+/// stranger could send the joining device to any address on the Internet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Scope {
     address: IpAddr,
@@ -119,10 +119,11 @@ struct Scope {
 }
 
 impl Scope {
-    fn only(address: IpAddr) -> Self {
+    /// Every address of the same kind.
+    fn any(address: IpAddr) -> Self {
         let mask = match address {
-            IpAddr::V4(_) => Ipv4Addr::from_bits(u32::MAX).into(),
-            IpAddr::V6(_) => Ipv6Addr::from_bits(u128::MAX).into(),
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         };
         Self { address, mask }
     }
@@ -299,15 +300,20 @@ pub(crate) async fn ask(bind: IpAddr, number: [u8; 3], address: SocketAddr) -> R
             Error::Network
         }
     })?;
-    search(Lookup {
+    let mut offer = search(Lookup {
         socket,
         question: question(number),
-        answers: Answers::new(number, Scope::only(address.ip())),
+        answers: Answers::new(number, Scope::any(address.ip())),
         again: tokio::time::interval(AGAIN),
         // Access is blocked only if no question can be sent.
         blocked: true,
     })
-    .await
+    .await?;
+    // The operator has already chosen the address, so only the port matters. The
+    // host can have a different address on its own network, as it does for the
+    // Android emulator.
+    offer.address.set_ip(address.ip());
+    Ok(offer)
 }
 
 /// Repeats a request to Bonjour whenever it ends. Any device can end a

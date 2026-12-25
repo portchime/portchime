@@ -141,9 +141,9 @@ fn only_a_different_usable_offer_is_a_conflict() {
     };
     assert!(scope.contains("fd00:1::2".parse().unwrap()));
     assert!(!scope.contains("fd00:2::2".parse().unwrap()));
-    let only = Scope::only(LOOPBACK);
-    assert!(only.contains(LOOPBACK));
-    assert!(!only.contains("127.0.0.2".parse().unwrap()));
+    let any = Scope::any(LOOPBACK);
+    assert!(any.contains("203.0.113.10".parse().unwrap()));
+    assert!(!any.contains("fd00:1::2".parse().unwrap()));
 }
 
 #[tokio::test]
@@ -213,10 +213,11 @@ async fn a_host_can_use_ipv6() {
 
 #[tokio::test]
 async fn a_typed_address_can_lose_questions_and_reveal_a_conflict() {
-    // Answers only the third question, as if the network had lost two.
+    // Answers only the third question, as if the network had lost two. This host
+    // also knows itself by a different address than the one that was typed.
     let slow = async {
         let host = socket().await;
-        let expected = offer(*b"074", "127.0.0.1:9");
+        let expected = offer(*b"074", "192.168.1.10:9");
         let answers = async {
             let mut packet = [0; Offer::MAX + 1];
             let mut asked = 0;
@@ -231,7 +232,8 @@ async fn a_typed_address_can_lose_questions_and_reveal_a_conflict() {
         };
         tokio::select! {
             found = ask(LOOPBACK, *b"074", host.local_addr().unwrap()) => {
-                assert_eq!(found, Ok(expected));
+                let address = "127.0.0.1:9".parse().unwrap();
+                assert_eq!(found, Ok(Offer { address, ..expected }));
             }
             () = answers => {}
         }
@@ -259,9 +261,9 @@ async fn a_typed_address_can_lose_questions_and_reveal_a_conflict() {
         let answers = async {
             let mut packet = [0; Offer::MAX + 1];
             let (_, from) = host.recv_from(&mut packet).await.unwrap();
-            let elsewhere = offer(*b"074", "192.168.1.10:9").encode();
+            let other = offer(*b"075", "127.0.0.1:9").encode();
             loop {
-                for junk in [&[][..], &packet, &elsewhere] {
+                for junk in [&[][..], &packet, &other] {
                     let _ = host.send_to(junk, from).await;
                 }
                 tokio::task::yield_now().await;
@@ -338,6 +340,30 @@ fn each_suitable_interface_is_listed_once() {
             Err(Error::Network)
         );
     }
+}
+
+#[test]
+fn an_unassigned_address_is_listed_only_without_a_better_one() {
+    let loopback = Network::with_address(LOOPBACK).unwrap();
+    let listed = |addresses: &[&str]| {
+        let mut networks: Vec<_> = addresses
+            .iter()
+            .map(|address| Network {
+                address: address.parse().unwrap(),
+                ..loopback.clone()
+            })
+            .collect();
+        Network::prefer_assigned(&mut networks);
+        networks
+            .iter()
+            .map(|network| network.address.to_string())
+            .collect::<Vec<_>>()
+    };
+    let (usb, wifi, v6) = ("169.254.7.7", "192.168.1.10", "fd00::1");
+    assert_eq!(listed(&[usb, wifi, v6]), [wifi, v6]);
+    assert_eq!(listed(&[usb, v6]), [v6]);
+    // Two Macs that share only a cable have no other choice.
+    assert_eq!(listed(&[usb]), [usb]);
 }
 
 /// The caller can move these to another thread of its runtime.
