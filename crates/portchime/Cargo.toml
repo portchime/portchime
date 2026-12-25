@@ -1,9 +1,9 @@
 [package]
 name = "portchime"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 edition = "2024"
 license = "Apache-2.0"
-description = "A command-line utility for creating and validating local TCP service definitions"
+description = "A command-line utility that lets one Mac open individual services on another over an encrypted connection"
 repository = "https://github.com/portchime/portchime"
 homepage = "https://portchime.com"
 readme = "../../README.md"
@@ -49,7 +49,7 @@ name = "transport"
 required-features = ["network"]
 
 [dependencies]
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 clap = { version = "4.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"], optional = true }
 iroh-relay = { version = "=1.7.0", default-features = false, optional = true }

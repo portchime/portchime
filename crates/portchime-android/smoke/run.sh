@@ -14,7 +14,7 @@ bin="$sdk/ndk/27.1.12297006/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 export CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang"
 export AR_aarch64_linux_android="$bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-rustup run 1.100.1 cargo build --locked --release --target aarch64-linux-android \
+cargo build --locked --release --target aarch64-linux-android \
     -p portchime-android --features smoke --example probe
 
 work=$(mktemp -d)
