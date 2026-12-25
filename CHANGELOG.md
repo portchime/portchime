@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6](https://github.com/portchime/portchime/compare/v0.1.0-alpha.5...v0.1.0-alpha.6) - 2026-12-24
+
+### Added
+
+- *(android)* open a Mac's services from a phone ([#45](https://github.com/portchime/portchime/pull/45))
+- *(desktop)* [**breaking**] open individual services on a paired Mac from any network ([#31](https://github.com/portchime/portchime/pull/31))
+- *(forward)* forward one named TCP service in the internal lab ([#16](https://github.com/portchime/portchime/pull/16))
+- *(pairing)* [**breaking**] pair devices without granting service access ([#11](https://github.com/portchime/portchime/pull/11))
+
+### Other
+
+- *(deps)* bump the routine group with 25 updates ([#44](https://github.com/portchime/portchime/pull/44))
+- limit dependency checks to changes that need review ([#42](https://github.com/portchime/portchime/pull/42))
+- group dependency updates and retry unassigned macOS jobs ([#34](https://github.com/portchime/portchime/pull/34))
+
 ### Breaking Changes
 
 The downloads through 0.1.0-alpha.5 did not create profiles, so the following changes only affect profiles from source builds with the `host` feature.

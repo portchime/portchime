@@ -115,7 +115,7 @@ val buildRustAndroidArm64 = tasks.register<Exec>("buildRustAndroidArm64") {
             .firstOrNull { it.isFile && it.canExecute() }
             ?: throw GradleException(
                 "rustup was not found on PATH or in ${cargoBin.absolutePath}. " +
-                    "Install rustup and toolchain 1.100.1 with target aarch64-linux-android " +
+                    "Install rustup and the aarch64-linux-android target " +
                     "(see crates/portchime-android/README.md).",
             )
 
@@ -135,10 +135,8 @@ val buildRustAndroidArm64 = tasks.register<Exec>("buildRustAndroidArm64") {
         environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", combinedRustflags)
 
         commandLine(
-            rustup.absolutePath,
-            "run",
-            "1.100.1",
-            "cargo",
+            // The cargo next to rustup uses the version in rust-toolchain.toml.
+            File(rustup.parentFile, "cargo").absolutePath,
             "build",
             "--locked",
             "--release",
