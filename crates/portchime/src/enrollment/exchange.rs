@@ -25,6 +25,7 @@ use super::{Listing, VERSION, code::Code};
 /// A complete frame, including its two-byte length.
 pub(crate) type Frame = Zeroizing<Vec<u8>>;
 pub(crate) type Approved = decision::Approved;
+pub(crate) type Saved = decision::Saved;
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +61,8 @@ type Sig = [u8; 64];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
-    J,
-    I,
+    J = 0,
+    I = 1,
 }
 
 impl Role {

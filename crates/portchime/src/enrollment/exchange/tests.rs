@@ -155,14 +155,23 @@ pub(super) fn compare() -> [Comparison; 2] {
     [j, i]
 }
 
-fn approve(mut devices: [Comparison; 2], order: &str, frames: &[Value]) -> [Approved; 2] {
-    for (offset, role) in order.bytes().enumerate() {
-        let r = usize::from(role == b'I');
-        let vote = devices[r].approve().unwrap();
-        check_frame(12 + offset, &vote, frames);
-        devices[1 - r].receive(&vote).unwrap();
+fn reorder<T>([a, b]: [T; 2], order: &str) -> [T; 2] {
+    match order {
+        "JI" => [a, b],
+        "IJ" => [b, a],
+        _ => panic!("unexpected schedule"),
     }
-    devices.map(|device| device.finish().unwrap())
+}
+
+fn approve(devices: [Comparison; 2], order: &str, frames: &[Value]) -> [Approved; 2] {
+    let [first, second] = reorder(devices, order);
+    let (first, a) = first.approve().unwrap();
+    check_frame(12, &a, frames);
+    let (second, b) = second.receive(&a).unwrap().approve().unwrap();
+    check_frame(13, &b, frames);
+    let first = first.receive(&b).unwrap().finish().unwrap();
+    let second = second.finish().unwrap();
+    reorder([first, second], order)
 }
 
 #[test]
@@ -175,15 +184,9 @@ fn every_frame_matches_for_both_vote_and_save_orders() {
         assert_eq!(frames.len(), 16);
         assert_eq!(&frames[..12], &baseline()[..12]);
         let approved = approve(reference(compare), votes, frames);
-        let [first, second] = if saves == "JI" {
-            approved
-        } else {
-            assert_eq!(saves, "IJ");
-            let [j, i] = approved;
-            [i, j]
-        };
-        let a = first.saved().unwrap();
-        let b = second.saved().unwrap();
+        let [first, second] = reorder(approved, saves);
+        let (first, a) = first.saved();
+        let (second, b) = second.saved();
         check_frame(14, &a, frames);
         check_frame(15, &b, frames);
         first.confirm(&b).unwrap();
@@ -209,24 +212,22 @@ fn both_devices_use_the_shipped_list_with_fresh_draws() {
         (i, frame) = reply(i, &frame).unwrap();
     }
     let (j, proof) = reply(j, &frame).unwrap();
-    let Step::Compare(mut i, Some(last)) = i.receive(&proof).unwrap() else {
+    let Step::Compare(i, Some(last)) = i.receive(&proof).unwrap() else {
         panic!()
     };
-    let Step::Compare(mut j, None) = j.receive(&last).unwrap() else {
+    let Step::Compare(j, None) = j.receive(&last).unwrap() else {
         panic!()
     };
     assert_eq!(j.words(), i.words());
     assert!(j.words().iter().all(|w| words.contains(w)));
-    let a = j.approve().unwrap();
-    let b = i.approve().unwrap();
-    i.receive(&a).unwrap();
-    j.receive(&b).unwrap();
-    let j = j.finish().unwrap();
-    let i = i.finish().unwrap();
+    let (j, a) = j.approve().unwrap();
+    let (i, b) = i.approve().unwrap();
+    let j = j.receive(&b).unwrap().finish().unwrap();
+    let i = i.receive(&a).unwrap().finish().unwrap();
     assert_eq!(j.peer(), fixed(&INPUTS["I"]["key"]));
     assert_eq!(i.peer(), fixed(&INPUTS["J"]["key"]));
-    let a = j.saved().unwrap();
-    let b = i.saved().unwrap();
+    let (j, a) = j.saved();
+    let (i, b) = i.saved();
     j.confirm(&b).unwrap();
     i.confirm(&a).unwrap();
 }
@@ -241,7 +242,7 @@ fn the_proof_votes_and_save_cover_the_expected_inputs() {
     assert!(statement.encoded.as_slice() == bytes(&EXPECTED["R"]));
     let [j, i] = approve(reference(compare), "JI", baseline());
     for (device, role) in [(j, Role::J), (i, Role::I)] {
-        let frame = device.saved().unwrap();
+        let (_, frame) = device.saved();
         let Message::Saved(id, evidence, binding, _) = wire::receive(&frame, role).unwrap() else {
             panic!()
         };

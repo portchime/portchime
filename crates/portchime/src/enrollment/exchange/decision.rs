@@ -1,8 +1,6 @@
 //! Approvals cover both permanent keys and the transcript. A save also covers
 //! both approvals and the connection on which they arrived.
 
-use std::cell::Cell;
-
 use ed25519_dalek::{Signer, SigningKey};
 use subtle::ConstantTimeEq;
 
@@ -19,21 +17,15 @@ struct Pair {
     connection: Digest,
 }
 
-struct Votes {
-    identity: Box<SigningKey>,
-    local: Option<Sig>,
-    peer: Option<Sig>,
-}
-
 /// Both permanent keys are proven. Only the operators can still tell whether
 /// they belong to the intended devices.
 pub(crate) struct Comparison {
     pair: Pair,
     words: [&'static str; 3],
     statement: Frame,
-    // Take the votes before checking a frame so that any error drops the
-    // signing key and prevents a subsequent call to finish from succeeding.
-    votes: Option<Box<Votes>>,
+    identity: Box<SigningKey>,
+    // Keep the two signatures in transcript order, regardless of who votes first.
+    votes: Box<[Option<Sig>; 2]>,
 }
 
 impl Comparison {
@@ -45,16 +37,12 @@ impl Comparison {
             id: statement.id,
             connection,
         };
-        let votes = Votes {
-            identity: attempt.identity,
-            local: None,
-            peer: None,
-        };
         Self {
             pair,
             words,
             statement: statement.encoded,
-            votes: Some(Box::new(votes)),
+            identity: attempt.identity,
+            votes: Box::new([None; 2]),
         }
     }
 
@@ -74,60 +62,49 @@ impl Comparison {
 
     /// Records the local operator's approval and returns the vote to send.
     /// Call this only after a deliberate answer to the words on screen.
-    pub fn approve(&mut self) -> Result<Frame> {
-        let mut votes = self.votes.take().ok_or(Error::Rejected)?;
-        if votes.local.is_some() {
+    pub fn approve(mut self) -> Result<(Self, Frame)> {
+        let role = self.pair.role;
+        if self.votes[role as usize].is_some() {
             return Err(Error::Rejected);
         }
-        let role = self.pair.role;
-        let sig = votes.identity.sign(&self.decision(role)).to_bytes();
-        votes.local = Some(sig);
-        self.votes = Some(votes);
-        Ok(send(b"approve", role, &[&sig]))
+        let sig = self.identity.sign(&self.decision(role)).to_bytes();
+        self.votes[role as usize] = Some(sig);
+        Ok((self, send(b"approve", role, &[&sig])))
     }
 
     /// Accepts the other operator's vote, which can arrive before the local one.
-    pub fn receive(&mut self, frame: &[u8]) -> Result<()> {
-        let mut votes = self.votes.take().ok_or(Error::Rejected)?;
-        if votes.peer.is_some() {
+    pub fn receive(mut self, frame: &[u8]) -> Result<Self> {
+        let sender = self.pair.role.other();
+        if self.votes[sender as usize].is_some() {
             return Err(Error::Rejected);
         }
-        let sender = self.pair.role.other();
         let Message::Approve(sig) = wire::receive(frame, sender)? else {
             return Err(Error::Rejected);
         };
         verify(&self.pair.peer, &self.decision(sender), sig)?;
-        votes.peer = Some(*sig);
-        self.votes = Some(votes);
-        Ok(())
+        self.votes[sender as usize] = Some(*sig);
+        Ok(self)
     }
 
     /// Succeeds only with both votes for this same comparison.
     pub fn finish(self) -> Result<Approved> {
-        let votes = self.votes.ok_or(Error::Rejected)?;
-        let [Some(j), Some(i)] = self.pair.role.ordered(votes.local, votes.peer) else {
+        let [Some(j), Some(i)] = *self.votes else {
             return Err(Error::Rejected);
         };
         let evidence = hash(&input(b"evidence", &[&self.statement, &j, &i]));
         Ok(Approved {
             pair: self.pair,
             evidence,
-            save: Cell::new(Save::Ready(votes.identity)),
+            identity: self.identity,
         })
     }
-}
-
-enum Save {
-    Ready(Box<SigningKey>),
-    Sent,
-    Failed,
 }
 
 /// Both operators approved. Save the other device before sending `saved`.
 pub(crate) struct Approved {
     pair: Pair,
     evidence: Digest,
-    save: Cell<Save>,
+    identity: Box<SigningKey>,
 }
 
 impl Approved {
@@ -135,6 +112,36 @@ impl Approved {
         self.pair.peer
     }
 
+    /// Send this frame after the local save and before checking the peer's reply.
+    pub fn saved(self) -> (Saved, Frame) {
+        let role = self.pair.role;
+        let saved = Saved {
+            pair: self.pair,
+            evidence: self.evidence,
+        };
+        let sig = self.identity.sign(&saved.receipt(role));
+        let frame = send(
+            b"saved",
+            role,
+            &[
+                &saved.pair.id,
+                &saved.evidence,
+                &saved.pair.connection,
+                &sig.to_bytes(),
+                b"",
+            ],
+        );
+        (saved, frame)
+    }
+}
+
+/// The local save is signed. Only the other device's confirmation remains.
+pub(crate) struct Saved {
+    pair: Pair,
+    evidence: Digest,
+}
+
+impl Saved {
     fn receipt(&self, role: Role) -> Frame {
         input(
             b"receipt-signature",
@@ -148,36 +155,14 @@ impl Approved {
         )
     }
 
-    /// Tells the other device that this one has saved the pairing.
-    pub fn saved(&self) -> Result<Frame> {
-        let Save::Ready(identity) = self.save.replace(Save::Failed) else {
-            return Err(Error::Rejected);
-        };
-        let role = self.pair.role;
-        let sig = identity.sign(&self.receipt(role));
-        self.save.set(Save::Sent);
-        Ok(send(
-            b"saved",
-            role,
-            &[
-                &self.pair.id,
-                &self.evidence,
-                &self.pair.connection,
-                &sig.to_bytes(),
-                b"",
-            ],
-        ))
-    }
-
-    /// Checks the same message from the other device. It is the last frame, so
+    /// Checks the other device's save. It is the last frame, so
     /// the caller also has to see the stream finish cleanly.
     pub fn confirm(self, frame: &[u8]) -> Result<()> {
         let sender = self.pair.role.other();
         let Message::Saved(id, evidence, connection, sig) = wire::receive(frame, sender)? else {
             return Err(Error::Rejected);
         };
-        if !matches!(self.save.replace(Save::Failed), Save::Sent)
-            || id != &self.pair.id
+        if id != &self.pair.id
             || !bool::from(evidence.ct_eq(&self.evidence))
             || !bool::from(connection.ct_eq(&self.pair.connection))
         {

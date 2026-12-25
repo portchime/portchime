@@ -59,29 +59,23 @@ fn changed_commitment(index: usize, change: &Value) {
 }
 
 fn changed_vote(index: usize, frame: &[u8]) {
-    let [mut j, mut i] = compare();
-    let first = j.approve().unwrap();
+    let [j, i] = compare();
+    let (j, first) = j.approve().unwrap();
     check_frame(12, &first, baseline());
-    let mut receiver = if index == 12 {
+    let receiver = if index == 12 {
         i
     } else {
-        i.receive(&first).unwrap();
-        check_frame(13, &i.approve().unwrap(), baseline());
+        let (_, second) = i.receive(&first).unwrap().approve().unwrap();
+        check_frame(13, &second, baseline());
         j
     };
-    assert_eq!(receiver.receive(frame), Err(Error::Rejected));
-    assert_eq!(
-        receiver.receive(&bytes(&baseline()[index])),
-        Err(Error::Rejected)
-    );
-    assert!(receiver.approve().is_err());
-    assert!(receiver.finish().is_err());
+    assert_eq!(receiver.receive(frame).err(), Some(Error::Rejected));
 }
 
 fn changed_save(index: usize, frame: &[u8]) {
     let [j, i] = approve(compare(), "JI", baseline());
-    let first = j.saved().unwrap();
-    let second = i.saved().unwrap();
+    let (j, first) = j.saved();
+    let (i, second) = i.saved();
     check_frame(14, &first, baseline());
     check_frame(15, &second, baseline());
     if index == 14 {
@@ -212,30 +206,26 @@ fn an_attempt_needs_two_distinct_temporary_keys_and_the_listed_host() {
 
 #[test]
 fn a_missing_or_repeated_vote_prevents_completion() {
-    let [mut j, mut i] = reference(compare);
-    let vote = j.approve().unwrap();
-    i.receive(&vote).unwrap();
+    let [j, i] = reference(compare);
+    let (j, vote) = j.approve().unwrap();
+    let i = i.receive(&vote).unwrap();
     assert!(i.finish().is_err());
     assert!(j.finish().is_err());
 
-    let [mut j, mut i] = reference(compare);
-    let a = j.approve().unwrap();
-    let b = i.approve().unwrap();
-    j.receive(&b).unwrap();
-    i.receive(&a).unwrap();
-    assert!(j.approve().is_err());
-    assert!(i.receive(&a).is_err());
-    assert!(j.finish().is_err());
-    assert!(i.finish().is_err());
+    let [j, i] = reference(compare);
+    let (j, a) = j.approve().unwrap();
+    let (i, b) = i.approve().unwrap();
+    let j = j.receive(&b).unwrap();
+    let i = i.receive(&a).unwrap();
+    assert_eq!(j.approve().err(), Some(Error::Rejected));
+    assert_eq!(i.receive(&a).err(), Some(Error::Rejected));
 }
 
 #[test]
-fn a_save_is_sent_once_and_has_no_route() {
+fn a_save_with_a_route_is_rejected() {
     let [j, i] = approve(reference(compare), "JI", baseline());
-    let first = j.saved().unwrap();
-    let mut second = i.saved().unwrap();
-    assert!(i.saved().is_err());
-    assert!(i.confirm(&first).is_err());
+    let (j, _) = j.saved();
+    let (_, mut second) = i.saved();
     // A syntactically valid IPv4 route is still outside this exchange.
     second.pop();
     second.extend_from_slice(&[7, 4, 192, 0, 2, 1, 1, 1]);
