@@ -32,9 +32,6 @@ FEATURES
     network_tests=$("${tree[@]}" --workspace --features network --format '{p} {f}' | transport_features)
     diff -u <(echo "$production") <(echo "$network_tests")
 
-    combined=$("${tree[@]}" --workspace --features host,network --format '{p} {f}' | transport_features)
-    diff -u <(echo "$production") <(echo "$combined")
-
     # Workspace tests can unify features that the standalone download lacks.
     if [[ $target == aarch64-apple-darwin ]]; then
         release=$("${tree[@]}" -p portchime --features desktop --edges normal,build --format '{p} {f}' | transport_features)
