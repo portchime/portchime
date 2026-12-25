@@ -337,7 +337,6 @@ async fn offer(host: &mut Invited) -> (String, SocketAddr) {
 
 fn join(device: &Device, name: &str, address: SocketAddr) -> Joined {
     let options = Join {
-        bind: Some(address.ip()),
         address: Some(address),
         ..Join::default()
     };
@@ -1131,8 +1130,7 @@ fn a_joining_device_that_loses_power_ends_the_attempt() {
         let ended = timeout(Duration::from_secs(17), seat.ends());
         let error = ended.await.unwrap().unwrap_err();
         // The host has not sent its approval, so it knows that nothing was saved.
-        let endings = [Ending::Lost, Ending::OtherCancelled].map(|e| e.text("phone"));
-        assert!(endings.contains(&error), "{error}");
+        assert_eq!(error, Ending::Lost.text("phone"));
     });
     lab.assert_unpaired();
 }
@@ -1147,7 +1145,13 @@ async fn a_host_that_is_not_found_only_costs_another_question() {
             .unwrap()
             .local_addr()
             .unwrap();
-        let mut guest = lab.join(unused);
+        // This keeps the last of the wrong addresses off the network.
+        let options = Join {
+            bind: Some(IP),
+            address: Some(unused),
+            ..Join::default()
+        };
+        let mut guest = join_as(&lab.client, "laptop", options);
         guest.sees(CODE).await;
         guest.types(&code);
         guest.sees("Looking for the other Mac...").await;
@@ -1162,7 +1166,7 @@ async fn a_host_that_is_not_found_only_costs_another_question() {
         assert_eq!(guest.ends().await, Err(Ending::Cancelled));
         host.ends().await.unwrap_err();
 
-        let mut guest = lab.join(unused);
+        let mut guest = join_as(&lab.client, "laptop", options);
         guest.sees(CODE).await;
         guest.types(&code);
         guest.sees(ADDRESS).await;
@@ -1170,6 +1174,37 @@ async fn a_host_that_is_not_found_only_costs_another_question() {
         assert_eq!(guest.ends().await, Err(Ending::Cancelled));
         lab.assert_unpaired();
         assert_eq!(lab.client.attempts(), (0, 1));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn two_hosts_with_the_same_digits_end_the_attempt_before_a_claim() {
+    timeout(LIMIT, async {
+        let lab = Lab::new();
+        let socket = tokio::net::UdpSocket::bind(LOCAL).await.unwrap();
+        let mut guest = lab.join(socket.local_addr().unwrap());
+        guest.sees(CODE).await;
+        guest.types("0745380261");
+        let answers = async {
+            for id in [1, 2].into_iter().cycle() {
+                let (_, from) = socket.recv_from(&mut [0; 100]).await.unwrap();
+                let listing = Listing {
+                    number: *b"074",
+                    id: [id; 16],
+                    expiry: 0,
+                    key: [7; 32],
+                };
+                let answer = [&listing.encode()[..], &[4, 127, 0, 0, 1, 0, 9]].concat();
+                socket.send_to(&answer, from).await.unwrap();
+            }
+        };
+        tokio::select! {
+            ended = guest.ends() => assert_eq!(ended, Err(Ending::Ambiguous)),
+            () = answers => {}
+        }
+        assert_eq!(lab.client.attempts(), (0, 0));
     })
     .await
     .unwrap();

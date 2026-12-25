@@ -179,8 +179,8 @@ impl Drop for Restore<'_> {
     }
 }
 
-/// Asks for one line. An answer that is too long or not valid text is returned
-/// anyway, because it cannot match anything that Portchime asks for.
+/// Asks for one line. Anything other than a complete line of text comes back as a
+/// character that is never a valid answer, so that the operator is asked again.
 pub(super) async fn prompt(
     mut tty: &File,
     question: &str,
@@ -221,8 +221,8 @@ pub(super) async fn prompt(
             Ok(length) => {
                 let line = input[..length].strip_suffix(b"\n");
                 restore.open = hidden || line.is_none();
-                let line = String::from_utf8_lossy(line.unwrap_or(&input[..length]));
-                return Ok(Zeroizing::new(line.into_owned()));
+                let line = line.and_then(|line| str::from_utf8(line).ok());
+                return Ok(Zeroizing::new(line.unwrap_or("\u{fffd}").to_owned()));
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -252,15 +252,16 @@ mod tests {
             }
         }
 
-        fn state(&self) -> (LocalFlags, i32) {
+        fn state(&self) -> (LocalFlags, bool) {
             let flags = fcntl(&self.tty, FcntlArg::F_GETFL).unwrap();
-            (tcgetattr(&self.tty).unwrap().local_flags, flags)
+            let nonblocking = OFlag::from_bits_retain(flags).contains(OFlag::O_NONBLOCK);
+            (tcgetattr(&self.tty).unwrap().local_flags, nonblocking)
         }
 
         fn output(&mut self) -> String {
             let mut output = [0; 1024];
             let size = self.screen.read(&mut output).unwrap();
-            String::from_utf8(output[..size].to_vec()).unwrap()
+            String::from_utf8_lossy(&output[..size]).into_owned()
         }
 
         /// Types this once the question is on the screen.
@@ -315,10 +316,14 @@ mod tests {
         // An interrupted question leaves the cursor on a new line.
         assert!(pty.output().ends_with("Words: \r\n"));
 
-        for typed in [&[b'7'; 600][..], b"\xff\n"] {
-            let typed = [typed, b"\n"].concat();
-            let answer = pty.answer("Words: ", false, &typed).await;
-            assert!(!answer.is_empty() && answer.as_str() != "match");
+        // The last one ends with Control-D instead of Enter.
+        for typed in [
+            &[&[b'7'; 600][..], b"\n"].concat()[..],
+            b"\xff\n",
+            b"match\x04",
+        ] {
+            let answer = pty.answer("Words: ", false, typed).await;
+            assert_eq!(answer.as_str(), "\u{fffd}");
             assert_eq!(pty.state(), original);
             pty.output();
         }
