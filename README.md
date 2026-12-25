@@ -125,7 +125,7 @@ Pairing tells each Mac which device to trust from then on. The host shows a ten-
    portchime pair join studio --create-profile
    ```
 
-   If macOS asks whether the terminal app can find devices on local networks, allow it (or enable it in **System Settings > Privacy & Security > Local Network** if it was previously declined). If the client has more than one suitable network (such as Wi-Fi and Ethernet), Portchime asks which one to use.
+   If macOS asks whether the terminal app can find devices on local networks, allow it (or enable it in **System Settings > Privacy & Security > Local Network** if it was previously declined). If the client has more than one suitable network (such as Wi-Fi and Ethernet), Portchime lists them and asks for the number of the network shared with the host.
 
    Type the ten-digit code shown on the host screen at the prompt (spaces are optional). The digits stay visible while typing so that typos are easy to spot. If a typo fails the check digit, Portchime asks for the digits again without using up an attempt.
 
@@ -158,7 +158,7 @@ Pairing tells each Mac which device to trust from then on. The host shows a ten-
 
 Both terminals finish with `Paired with laptop. Nothing is shared yet.` on the host and `Paired with studio. Nothing is shared yet.` on the client. The client cannot open anything yet, because pairing and access are separate decisions.
 
-**If one Mac says it saved the pairing and the other did not** (for example, one screen reports that the other device did not confirm, or that the connection was lost after approval), check the other Mac's screen. If it shows an error, run `portchime pair invite laptop` on the host and `portchime pair join studio` on the client again with the same names (leaving out `--create-profile` once the client profile exists). Pairing again with the same names finishes the missing side without changing an existing pairing or granting any services.
+**If one Mac says it saved the pairing and the other did not** (for example, one screen reports that the other device did not confirm, or that the connection was lost after approval), check the other Mac's screen. If it shows an error, run `portchime pair invite laptop` on the host and `portchime pair join studio` on the client again with the same names (leaving out `--create-profile` once the client profile exists). Pairing again with the same names finishes the missing side without changing an existing pairing or granting any services (the Mac that already saved prints `Paired with <name>. Existing access has not changed.`).
 
 ### 3. Grant and Open a Service
 

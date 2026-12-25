@@ -83,7 +83,7 @@ The first successful activation upgrades the profile database to schema version 
 
 1. Check both screens and keep both existing profiles intact. Do not delete the profile or replace the protected key.
 2. Run `pair invite <device>` on the host and `pair join <host>` on the client again with the same local names, omitting `--create-profile` so that the client reuses its original key.
-3. Compare all three words in order and type `match` on both screens. An exact retry preserves the original peer record and approval time on the side that already saved, completes the missing side, and grants no services.
+3. Compare all three words in order and type `match` on both screens. An exact retry preserves the original peer record and approval time on the side that already saved (printing `Paired with <name>. Existing access has not changed.`), completes the missing side, and grants no services.
 
 ### macOS Client Recovery
 

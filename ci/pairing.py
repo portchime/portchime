@@ -56,8 +56,9 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def success_line(name):
-    return f"Paired with {name}. Nothing is shared yet.".encode("ascii")
+def success_line(name, *, known=False):
+    access = "Existing access has not changed." if known else "Nothing is shared yet."
+    return f"Paired with {name}. {access}".encode("ascii")
 
 
 def check_digit(digits):
@@ -313,7 +314,9 @@ class Screen:
         require(self.child.returncode in expected, "Unexpected terminal exit status")
         return stdout, stderr
 
-    def finish(self, success, *, codes=(), words=None, addresses=(), expected_name=None):
+    def finish(
+        self, success, *, codes=(), words=None, addresses=(), expected_name=None, known=False
+    ):
         stdout, stderr = self.collect(success)
         require(
             not stdout
@@ -324,12 +327,14 @@ class Screen:
             require(not stderr, "Unexpected diagnostic on success")
             if expected_name is not None:
                 require(
-                    success_line(expected_name) in self.screen,
+                    success_line(expected_name, known=known) in self.screen,
                     "Terminal omitted pairing success",
                 )
         else:
             require(
-                b"Paired with " not in self.screen and b"Nothing is shared yet." not in self.screen,
+                b"Paired with " not in self.screen
+                and b"Nothing is shared yet." not in self.screen
+                and b"Existing access has not changed." not in self.screen,
                 "Failed pairing reported success",
             )
         return stderr
@@ -474,14 +479,15 @@ def ceremony(
                 guest.finish(False, **secrets)
                 owner_result = owner.finish(False, **secrets)
                 require(time.monotonic() - interrupted < 5, "Client signal left the host waiting")
-                require(DISCONNECTED_ERROR in owner_result, "Interrupted client misreported")
+                require(CANCELLED_REMOTE in owner_result, "Interrupted client misreported")
                 return
 
             guest.enter(b"match", hidden=False)
             guest.wait_for(WAITING_OTHER)
             owner.enter(b"match", hidden=False)
-            guest.finish(True, expected_name=client_name, **secrets)
-            owner.finish(True, expected_name=server_name, **secrets)
+            known = scenario == "retry"
+            guest.finish(True, expected_name=client_name, known=known, **secrets)
+            owner.finish(True, expected_name=server_name, known=known, **secrets)
 
 
 def check_limit(exe, server, client):
