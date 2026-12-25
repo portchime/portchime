@@ -2626,7 +2626,7 @@ dependencies = [
 name = "portchime"
 version = "0.1.0-alpha.6"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "core-foundation",
  "dbus-secret-service",
