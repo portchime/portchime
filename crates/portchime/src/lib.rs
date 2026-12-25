@@ -6,6 +6,8 @@ compile_error!("The host feature requires macOS or Linux.");
 #[cfg(any(feature = "desktop", feature = "client"))]
 pub mod client;
 mod config;
+#[cfg(feature = "pairing")]
+mod enrollment;
 #[cfg(feature = "desktop")]
 mod policy;
 #[cfg(feature = "network")]

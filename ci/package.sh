@@ -44,6 +44,10 @@ $name/src/client/mod.rs
 $name/src/client/portable.rs
 $name/src/config.rs
 $name/src/desktop_cli.rs
+$name/src/enrollment/code.rs
+$name/src/enrollment/discovery.rs
+$name/src/enrollment/exchange.rs
+$name/src/enrollment/mod.rs
 $name/src/forward/desktop.rs
 $name/src/forward/mod.rs
 $name/src/host/code.rs

@@ -9,13 +9,13 @@ homepage = "https://portchime.com"
 readme = "../../README.md"
 keywords = ["cli", "configuration", "tcp"]
 categories = ["command-line-utilities"]
-include = ["build.rs", "src/**/*.rs", "tests/**/*.rs", "LICENSE", "THIRD-PARTY.txt", "MUSL-COPYRIGHT"]
+include = ["build.rs", "src/**/*.rs", "src/enrollment/words.txt", "tests/**/*.rs", "LICENSE", "THIRD-PARTY.txt", "MUSL-COPYRIGHT"]
 
 [features]
 # Only ci/relay needs to trust an ephemeral loopback certificate.
 relay-tests = ["network"]
-client = ["network", "dep:base64", "dep:subtle", "dep:zeroize"]
-desktop = ["host", "network"]
+client = ["pairing", "dep:base64"]
+desktop = ["host", "pairing", "nix?/net"]
 host = [
     "dep:base64",
     "dep:core-foundation",
@@ -31,6 +31,23 @@ host = [
     "tokio?/signal",
 ]
 network = ["dep:iroh", "dep:iroh-relay", "dep:noq", "dep:rustls", "dep:socket2", "dep:tokio", "dep:tokio-rustls", "nix?/process", "nix?/term"]
+# The desktop and the phone use the same code, exchange, and address lookup.
+pairing = [
+    "network",
+    "dep:curve25519-dalek",
+    "dep:ed25519-dalek",
+    "dep:getrandom",
+    "dep:hmac",
+    "dep:p256",
+    "dep:pakery-core",
+    "dep:pakery-crypto",
+    "dep:pakery-spake2",
+    "dep:rand_core",
+    "dep:scrypt",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:zeroize",
+]
 
 [[test]]
 name = "grants"
@@ -51,12 +68,26 @@ required-features = ["network"]
 [dependencies]
 base64 = { version = "0.23", optional = true }
 clap = { version = "4.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
+curve25519-dalek = { version = "5.1", default-features = false, optional = true }
+ed25519-dalek = { version = "3", optional = true }
+getrandom = { version = "0.4", optional = true }
+# Pakery already uses hmac and sha2. Listing them here makes them clear their
+# state, which Pakery does not ask for.
+hmac = { version = "0.13", features = ["zeroize"], optional = true }
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"], optional = true }
 iroh-relay = { version = "=1.7.0", default-features = false, optional = true }
 noq = { version = "=1.7.0", default-features = false, features = ["rustls"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic"], optional = true }
+# The exchange depends on how this exact version draws its random scalar.
+pakery-core = { version = "=0.6.2", default-features = false, optional = true }
+pakery-crypto = { version = "=0.6.2", default-features = false, features = ["p256", "spake2"], optional = true }
+pakery-spake2 = { version = "=0.6.2", default-features = false, optional = true }
+rand_core = { version = "0.10", default-features = false, optional = true }
 rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "std"], optional = true }
+scrypt = { version = "0.12", default-features = false, optional = true }
 serde_core = { version = "1", default-features = false, features = ["std"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+sha2 = { version = "0.11", features = ["zeroize"], optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
 subtle = { version = "2.6", optional = true }
 tokio = { version = "1.50", features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
@@ -64,11 +95,12 @@ tokio-rustls = { version = "0.26", default-features = false, optional = true }
 zeroize = { version = "1.9", optional = true }
 
 [dev-dependencies]
+hex = "0.4"
+serde_json = "1"
 tempfile = "3"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 ed25519-compact = { version = "2.6.1", default-features = false, optional = true }
-getrandom = { version = "0.4", optional = true }
 nix = { version = "0.32", features = ["fs", "socket", "user"], optional = true }
 qrcode = { version = "0.15", default-features = false, optional = true }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"], optional = true }
