@@ -35,10 +35,11 @@ fn offer(number: [u8; 3], address: &str) -> Offer {
     }
 }
 
-async fn announce() -> Announcement {
-    let network = Network::with_address(LOOPBACK).unwrap();
+async fn announce(address: IpAddr) -> Announcement {
+    let network = Network::with_address(address).unwrap();
+    let route = SocketAddr::new(address, 9).to_string();
     loop {
-        match Announcement::start(&network, offer(number(), "127.0.0.1:9")).await {
+        match Announcement::start(&network, offer(number(), &route)).await {
             Err(Error::Taken) => {}
             started => return started.unwrap(),
         }
@@ -147,7 +148,7 @@ fn only_a_different_usable_offer_is_a_conflict() {
 
 #[tokio::test]
 async fn a_host_answers_every_valid_question_and_nothing_else() {
-    let mut host = announce().await;
+    let mut host = announce(LOOPBACK).await;
     let (address, expected) = (host.address(), host.offer);
     let number = expected.listing.number;
     let serving = tokio::spawn(async move { host.serve().await });
@@ -167,13 +168,13 @@ async fn a_host_answers_every_valid_question_and_nothing_else() {
         }
         tokio::task::yield_now().await;
     }
-    // The host would have answered the junk first.
     let mut packet = [0; 100];
+    let wait = Duration::from_millis(300);
+    let answered = tokio::time::timeout(wait, stranger.recv(&mut packet)).await;
+    assert!(answered.is_err());
     let length = loop {
         stranger.send_to(&valid, address).await.unwrap();
-        if let Ok(received) =
-            tokio::time::timeout(Duration::from_millis(200), stranger.recv(&mut packet)).await
-        {
+        if let Ok(received) = tokio::time::timeout(wait, stranger.recv(&mut packet)).await {
             break received.unwrap();
         }
     };
@@ -186,6 +187,28 @@ async fn a_host_answers_every_valid_question_and_nothing_else() {
     );
     assert_eq!(asked, (Ok(expected), Ok(expected), Ok(expected)));
     assert!(!serving.is_finished());
+}
+
+#[tokio::test]
+async fn a_host_can_use_ipv6() {
+    let loopback = IpAddr::from(Ipv6Addr::LOCALHOST);
+    let network = match Network::with_address(loopback) {
+        // Some containers have no IPv6 address.
+        Err(_) if cfg!(target_os = "linux") => return,
+        network => network.unwrap(),
+    };
+    let mut host = announce(loopback).await;
+    let (address, expected) = (host.address(), host.offer);
+    let number = expected.listing.number;
+    tokio::spawn(async move { host.serve().await });
+    let (typed, found) = tokio::join!(ask(loopback, number, address), find(&network, number));
+    assert_eq!(typed, Ok(expected));
+    let searched = if cfg!(target_os = "macos") {
+        Ok(expected)
+    } else {
+        Err(Error::Unsupported)
+    };
+    assert_eq!(found, searched);
 }
 
 #[tokio::test]
@@ -251,7 +274,7 @@ async fn a_typed_address_can_lose_questions_and_reveal_a_conflict() {
             }
             () = answers => {}
         }
-        assert!(started.elapsed() < PATIENCE + Duration::from_secs(2));
+        assert!(started.elapsed() < PATIENCE * 2);
     };
     let unused = async {
         let address = socket().await.local_addr().unwrap();
@@ -338,7 +361,7 @@ async fn only_macos_can_search() {
 #[tokio::test]
 async fn bonjour_finds_an_offer_until_it_is_withdrawn() {
     let network = Network::with_address(LOOPBACK).unwrap();
-    let host = announce().await;
+    let host = announce(LOOPBACK).await;
     let number = host.offer.listing.number;
     // The host does not have to do anything for this.
     assert_eq!(find(&network, number).await, Ok(host.offer));
@@ -355,7 +378,7 @@ async fn bonjour_finds_an_offer_until_it_is_withdrawn() {
 #[tokio::test]
 async fn a_lost_registration_does_not_end_an_announcement() {
     let network = Network::with_address(LOOPBACK).unwrap();
-    let mut host = announce().await;
+    let mut host = announce(LOOPBACK).await;
     let (address, expected) = (host.address(), host.offer);
     let number = expected.listing.number;
 

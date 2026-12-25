@@ -9,7 +9,6 @@
 //! attempt by publishing a second offer with the same digits, or waste a guess
 //! by publishing the only one. Everything else that arrives is ignored.
 
-use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -45,6 +44,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+// Only macOS has every one of these errors.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     /// No host answered for these digits in time.
@@ -73,6 +74,7 @@ impl Offer {
     /// The length with an IPv6 address.
     const MAX: usize = Listing::LEN + 1 + 16 + 2;
 
+    #[cfg(feature = "desktop")]
     fn encode(&self) -> Vec<u8> {
         let mut bytes = self.listing.encode().to_vec();
         match self.address.ip() {
@@ -212,7 +214,7 @@ fn question(number: [u8; 3]) -> [u8; Offer::MAX] {
 /// per device, because an answer costs the network no more than its question. A
 /// shared limit would let a stranger use it up and silence the host.
 #[cfg(feature = "desktop")]
-async fn answer(socket: &UdpSocket, offer: &Offer) -> Infallible {
+async fn answer(socket: &UdpSocket, offer: &Offer) -> std::convert::Infallible {
     let question = question(offer.listing.number);
     let answer = offer.encode();
     // One more byte shows that a packet is too long.
@@ -275,9 +277,9 @@ fn unreachable(error: &io::Error) -> bool {
 /// Asks the host at an address that the operator typed. The phone uses this too,
 /// so it must not depend on `Network`.
 ///
-/// `Blocked` is less certain here than in `find`. macOS also remembers for a
-/// few seconds that an address did not respond, so a wrong address that is
-/// entered twice in a row can have the same result.
+/// Only trust `Blocked` if no earlier search in this attempt returned
+/// `NotFound`. After an address fails to respond, macOS returns the same error
+/// for it for 20 seconds, so entering a wrong address twice also ends here.
 pub(crate) async fn ask(bind: IpAddr, number: [u8; 3], address: SocketAddr) -> Result<Offer> {
     if address.port() == 0
         || !valid_ip(address)
