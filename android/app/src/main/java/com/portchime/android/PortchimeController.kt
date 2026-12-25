@@ -294,7 +294,11 @@ class PortchimeController(
         }
         val name = label.trim()
         if (!ClientValidation.isValidPairingLabel(name)) {
-            return pairError(Failure.InvalidInput, "Enter a Mac name using 1 to 32 letters, digits, hyphens, underscores, or periods. Keep the code in the code field.")
+            return pairError(
+                Failure.InvalidInput,
+                "Enter a name for the Mac (1 to 32 letters, digits, hyphens, underscores, or periods). " +
+                    "Enter the ten digits only in the code field.",
+            )
         }
         val digits = ClientValidation.pairingDigits(code) ?: return pairError(Failure.InvalidCode)
         val destination = address.trim()
@@ -317,7 +321,10 @@ class PortchimeController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PortchimeException) {
-                if (generation == pairGeneration) pairError(e.failure, e.message)
+                if (generation != pairGeneration) return@launch
+                // Only the local store supplies details (a name conflict or the remaining wait).
+                val detail = e.message.takeIf { e.failure == Failure.Conflict || e.failure == Failure.Limit }
+                pairError(e.failure, detail)
             } catch (_: Exception) {
                 if (generation == pairGeneration) pairError(Failure.PairingFailed)
             }
@@ -331,21 +338,29 @@ class PortchimeController(
         _uiState.update { it.copy(pairState = PairUiState.Confirming(current.words, matches)) }
         pairJob = scope.launch {
             if (matches && !ensureIdentityReadyForOperation()) return@launch
-            try {
+            val failure = try {
                 withContext(ioDispatcher) { client.confirm(matches) }
-                if (generation != pairGeneration) return@launch
-                if (!matches) return@launch pairError(Failure.Cancelled)
-                reloadPairedHosts()
-                if (generation == pairGeneration) {
-                    _uiState.update { it.copy(pairState = PairUiState.Paired(current.label)) }
-                }
+                if (matches) null else Failure.Cancelled
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PortchimeException) {
-                if (e.failure == Failure.Unconfirmed) reloadPairedHosts()
-                if (generation == pairGeneration) pairError(e.failure, e.message)
+                e.failure
             } catch (_: Exception) {
-                if (generation == pairGeneration) pairError(Failure.PairingFailed)
+                Failure.PairingFailed
+            }
+            if (generation != pairGeneration) return@launch
+            if (failure == null || failure == Failure.Unconfirmed) {
+                // An absent receipt does not undo a successful local save.
+                val reloaded = reloadPairedHosts()
+                if (generation != pairGeneration) return@launch
+                if (!reloaded && failure == null) {
+                    return@launch pairError(Failure.Storage, "The Mac was paired. Reopen the app to reload saved hosts.")
+                }
+            }
+            if (failure == null) {
+                _uiState.update { it.copy(pairState = PairUiState.Paired(current.label)) }
+            } else {
+                pairError(failure)
             }
         }
     }
@@ -354,10 +369,13 @@ class PortchimeController(
         _uiState.update { it.copy(pairState = PairUiState.Error(failure, userMessage(failure, message))) }
     }
 
-    private suspend fun reloadPairedHosts() {
-        val peers = withContext(ioDispatcher) { peerStore.load() }
+    private suspend fun reloadPairedHosts(): Boolean {
+        val peers = withContext(ioDispatcher) {
+            runCatching { peerStore.load() }.getOrNull()
+        } ?: return false
         val routes = loadRoutesForPeers(peers)
         _uiState.update { it.copy(peers = peers, savedRoutes = routes) }
+        return true
     }
 
     fun cancelPairing() {
@@ -365,7 +383,9 @@ class PortchimeController(
             is PairUiState.Comparing -> confirmPairing(false)
             is PairUiState.Confirming -> if (current.approved && pairCancelJob?.isActive != true) {
                 // Let confirm report whether the Mac or the phone could already have saved.
-                pairCancelJob = scope.launch { withContext(ioDispatcher) { client.stop() } }
+                pairCancelJob = scope.launch {
+                    withContext(ioDispatcher) { runCatching { client.stop() } }
+                }
             }
             PairUiState.Claiming -> {
                 resetPairState()
@@ -405,13 +425,7 @@ class PortchimeController(
                     }
                 }
                 if (wasConfirming) {
-                    val reloaded = withContext(NonCancellable + ioDispatcher) {
-                        runCatching { peerStore.load() }.getOrNull()
-                    }
-                    if (reloaded != null) {
-                        val routes = loadRoutesForPeers(reloaded)
-                        _uiState.update { it.copy(peers = reloaded, savedRoutes = routes) }
-                    }
+                    withContext(NonCancellable) { reloadPairedHosts() }
                 }
             }
         }

@@ -3,6 +3,7 @@ package com.portchime.android.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -665,8 +666,12 @@ private fun PairScreen(
     val pending = comparing || pairState is PairUiState.Confirming || pairState == PairUiState.Claiming
     val back = if (pending) onCancel else onBack
     BackHandler(onBack = back)
-    DisposableEffect(Unit) {
-        onDispose { onDisposeScreen() }
+    val activity = LocalActivity.current
+    DisposableEffect(activity) {
+        onDispose {
+            // The application still owns the comparison across a rotation.
+            if (activity?.isChangingConfigurations != true) onDisposeScreen()
+        }
     }
 
     val scroll = rememberScrollState()
@@ -759,7 +764,7 @@ private fun PairScreen(
                 is PairUiState.Error -> {
                     if (pairState is PairUiState.Error) {
                         ErrorCard(
-                            title = "Pairing did not complete",
+                            title = if (pairState.failure == Failure.Storage) "Phone storage" else "Pairing did not complete",
                             message = pairState.message,
                             tag = "pair_error_card",
                         )

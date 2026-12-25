@@ -198,6 +198,24 @@ class FakePortchimeAndControllerTest {
     }
 
     @Test
+    fun cancelWhileWaitingForTheMacWarnsThatItMayHaveSavedThePhone() = runTest {
+        val (controller, _, _) = createController(this, stepDelayMs = 100)
+        controller.initialize()
+        advanceUntilIdle()
+        controller.startScannedPairing("0745380261/192.168.1.42:52811", "laptop")
+        advanceUntilIdle()
+        controller.confirmPairing(true)
+        runCurrent()
+        controller.cancelPairing()
+        advanceUntilIdle()
+        val error = controller.uiState.value.pairState as PairUiState.Error
+        assertEquals(Failure.CancelledLate, error.failure)
+        assertTrue(error.message.contains("the Mac may have saved this phone"))
+        assertTrue(controller.uiState.value.peers.isEmpty())
+        controller.close()
+    }
+
+    @Test
     fun resetPairStateCancelsPendingComparisonOnClient() = runTest {
         val (controller, fake, _) = createController(this)
         controller.initialize()

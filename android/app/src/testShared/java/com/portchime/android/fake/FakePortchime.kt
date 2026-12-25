@@ -119,10 +119,16 @@ class FakePortchime(
     }
 
     override suspend fun confirm(matches: Boolean) {
+        val pending = mutex.withLock {
+            ensureStartedLocked()
+            pendingPair ?: throw PortchimeException(Failure.PairingFailed)
+        }
         if (stepDelayMs > 0) delay(stepDelayMs)
         mutex.withLock {
-            ensureStartedLocked()
-            val pending = pendingPair ?: throw PortchimeException(Failure.PairingFailed)
+            if (pendingPair !== pending) {
+                val reason = if (pending.interrupted.isCompleted) pending.interrupted.await() else Failure.CancelledLate
+                throw PortchimeException(reason)
+            }
             pendingPair = null
             if (!matches) throw PortchimeException(Failure.Cancelled)
             if (pending.scenario == FakePairScenario.OtherCancelled) {
