@@ -13,7 +13,17 @@ import time
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
-from pairing import LIMIT, ceremony, command_terminal, free_port, host, private_store, require
+from pairing import (
+    LIMIT,
+    ceremony,
+    command_terminal,
+    free_port,
+    host,
+    leaked,
+    mac_store as _mac_store,
+    private_store,
+    require,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab" / "forward"))
 from fixture import UPGRADE, WS_HEADERS, _mask, _upgrade
@@ -37,7 +47,7 @@ def available(kind=socket.SOCK_STREAM):
 
 
 def redacted(output):
-    require(not KEY.search(output) and b"127.0.0.1" not in output, "Private CLI output")
+    require(not KEY.search(output) and not leaked(output), "Private CLI output")
 
 
 def run(exe, profile, *args, denied=None):
@@ -317,67 +327,15 @@ def exercise(exe, code, web):
             require(b"phone (" not in run(exe, "server", "status"), "Unpair left a live peer")
         no_accepts(code, web)
     with closing(sqlite3.connect("file:server/host.sqlite?mode=ro", uri=True)) as db:
+        require(db.execute("PRAGMA user_version").fetchone()[0] == 5, "Unexpected desktop schema")
         require(not db.execute("SELECT 1 FROM peers").fetchone(), "Unpair retained a peer")
         require(not db.execute("SELECT 1 FROM grants").fetchone(), "Unpair retained a grant")
 
 
 @contextmanager
 def mac_store():
-    # Pass the disposable password in memory. Select the new file explicitly
-    # for every child process, and delete only the Keychain created here.
-    import ctypes
-
-    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
-    security.SecKeychainCreate.argtypes = [
-        ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_bool,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-    ]
-    security.SecKeychainDelete.argtypes = [ctypes.c_void_p]
-    security.SecKeychainSetUserInteractionAllowed.argtypes = [ctypes.c_bool]
-    # The store's password is random, so nobody could answer a system dialog.
-    require(
-        security.SecKeychainSetUserInteractionAllowed(False) == 0,
-        "Could not turn off Keychain dialogs",
-    )
-
-    class Settings(ctypes.Structure):
-        # SecKeychainSettings from Security/SecKeychain.h, version 1.
-        _fields_ = [
-            ("version", ctypes.c_uint32), ("lock_on_sleep", ctypes.c_ubyte),
-            ("use_interval", ctypes.c_ubyte), ("seconds", ctypes.c_uint32),
-        ]
-
-    for operation in (security.SecKeychainSetSettings, security.SecKeychainCopySettings):
-        operation.argtypes = [ctypes.c_void_p, ctypes.POINTER(Settings)]
-    password = os.urandom(32).hex().encode()
-    ref = ctypes.c_void_p()
-    path = str(Path.cwd() / "desktop.keychain")
-    status = security.SecKeychainCreate(
-        path.encode(), len(password), password, False, None, ctypes.byref(ref)
-    )
-    require(status == 0, "Could not create disposable Keychain")
-    try:
-        # Starting a host or a client command reads its key. Locking on sleep or
-        # while an operator is away would make a later step fail for no reason.
-        # The store holds only test keys and is deleted at the end of the run.
-        settings = Settings(1, False, False, 0x7FFFFFFF)
-        require(
-            security.SecKeychainSetSettings(ref, ctypes.byref(settings)) == 0,
-            "Could not configure disposable Keychain",
-        )
-        actual = Settings(1)
-        require(
-            security.SecKeychainCopySettings(ref, ctypes.byref(actual)) == 0
-            and not actual.lock_on_sleep and actual.seconds == settings.seconds,
-            "Could not verify disposable Keychain settings",
-        )
-        files = [Path(path + "-db"), Path(path)]
-        selected = [file for file in files if file.is_file() and not file.is_symlink()]
-        require(len(selected) == 1, "Could not select disposable Keychain")
-        os.environ["PORTCHIME_KEYCHAIN"] = str(selected[0])
+    with _mac_store("desktop.keychain"):
         yield
-    finally:
-        require(security.SecKeychainDelete(ref) == 0, "Could not remove disposable Keychain")
 
 
 if __name__ == "__main__":
