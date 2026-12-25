@@ -56,9 +56,14 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def success_line(name, *, known=False):
+def host_line(name, *, known=False):
     access = "Existing access has not changed." if known else "Nothing is shared yet."
     return f"Paired with {name}. {access}".encode("ascii")
+
+
+def client_line(name):
+    # Only the host knows whether it already shares something.
+    return f"Paired with {name}. Pairing shares nothing by itself.".encode("ascii")
 
 
 def check_digit(digits):
@@ -314,9 +319,7 @@ class Screen:
         require(self.child.returncode in expected, "Unexpected terminal exit status")
         return stdout, stderr
 
-    def finish(
-        self, success, *, codes=(), words=None, addresses=(), expected_name=None, known=False
-    ):
+    def finish(self, success, *, codes=(), words=None, addresses=(), line=None):
         stdout, stderr = self.collect(success)
         require(
             not stdout
@@ -325,18 +328,10 @@ class Screen:
         )
         if success:
             require(not stderr, "Unexpected diagnostic on success")
-            if expected_name is not None:
-                require(
-                    success_line(expected_name, known=known) in self.screen,
-                    "Terminal omitted pairing success",
-                )
+            if line is not None:
+                require(line in self.screen, "Terminal omitted pairing success")
         else:
-            require(
-                b"Paired with " not in self.screen
-                and b"Nothing is shared yet." not in self.screen
-                and b"Existing access has not changed." not in self.screen,
-                "Failed pairing reported success",
-            )
+            require(b"Paired with " not in self.screen, "Failed pairing reported success")
         return stderr
 
 
@@ -396,15 +391,15 @@ def host(exe, *options, profile="server"):
 
 
 def failed_setup(exe, profile="limit-server"):
-    # A wildcard address and an all-digit device name must fail without showing
+    # A wildcard address and a code in place of the name must fail without showing
     # a code or consuming one of the three pairing attempts.
     with terminal(exe, profile, "invite", "phone", "--bind", "0.0.0.0") as command:
         command.finish(False)
         require(not CODE_LINE.search(command.screen), "Failed invite displayed a code")
     with terminal(exe, profile, "invite", "0745380261", "--bind", LOCAL) as command:
         stdout, stderr = command.collect(False, allowed_codes=(1, 2))
-        require(not stdout and not leaked(stderr), "Digit-only name leaked private output")
-        require(not CODE_LINE.search(command.screen), "Digit-only name displayed a code")
+        require(not stdout and not leaked(stderr), "Misplaced code leaked to redirected output")
+        require(not CODE_LINE.search(command.screen), "Misplaced code displayed another one")
 
 
 def ceremony(
@@ -414,15 +409,11 @@ def ceremony(
     server="server",
     client="client",
     use_address=True,
-    create_client=None,
     server_name="phone",
     client_name="laptop",
 ):
-    if create_client is None:
-        create_client = not Path(client).exists()
-    join_options = [client_name, "--bind", LOCAL]
-    if create_client:
-        join_options.append("--create-profile")
+    # Repeating the first command has to work, so this always passes the option.
+    join_options = [client_name, "--create-profile", "--bind", LOCAL]
 
     with terminal(exe, server, "invite", server_name, "--bind", LOCAL) as owner:
         code, address = owner.offer()
@@ -485,9 +476,9 @@ def ceremony(
             guest.enter(b"match", hidden=False)
             guest.wait_for(WAITING_OTHER)
             owner.enter(b"match", hidden=False)
-            known = scenario == "retry"
-            guest.finish(True, expected_name=client_name, known=known, **secrets)
-            owner.finish(True, expected_name=server_name, known=known, **secrets)
+            guest.finish(True, line=client_line(client_name), **secrets)
+            line = host_line(server_name, known=scenario == "retry")
+            owner.finish(True, line=line, **secrets)
 
 
 def check_limit(exe, server, client):

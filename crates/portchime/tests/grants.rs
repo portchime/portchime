@@ -140,7 +140,10 @@ async fn protected_profiles_recheck_consent_on_apply_revoke_restart_and_unpair()
     )
     .unwrap();
     assert_eq!(host, "Paired with phone. Nothing is shared yet.");
-    assert_eq!(client, "Paired with laptop. Nothing is shared yet.");
+    assert_eq!(
+        client,
+        "Paired with laptop. Pairing shares nothing by itself."
+    );
     let list = || client::list(&device, "laptop", ip.into(), route);
     assert!(list().await.unwrap().is_empty());
     let preview = || desktop::preview(&server, "phone", "code").unwrap().0;

@@ -85,7 +85,7 @@ pub(super) fn now() -> i64 {
     since.map_or(0, |time| time.as_secs() as i64)
 }
 
-/// The last line of a successful attempt.
+/// The last line on the host, which knows what it shares.
 pub(super) fn paired(name: &str, known: bool) -> String {
     let access = if known {
         "Existing access has not changed."
@@ -274,8 +274,8 @@ pub async fn invite(
 /// How to join, apart from what the operator is asked.
 #[derive(Clone, Copy, Default)]
 pub struct Join {
-    /// Only for the first use, because a lost or locked key must never be
-    /// replaced without the operator knowing.
+    /// Creates a profile if there is none yet. This has to be explicit, because
+    /// a new profile has a new key.
     pub create_profile: bool,
     /// Lets macOS ask for access to the existing key.
     #[cfg(target_os = "macos")]
@@ -303,7 +303,11 @@ pub async fn join(
     #[cfg(not(target_os = "macos"))]
     let profile = ClientProfile::open(directory, options.create_profile)?;
     match run(profile, name, options, terminal).await {
-        Ok(known) => Ok(paired(name, known)),
+        // The host can have granted something after an earlier attempt that only
+        // it saved, so this device cannot say that nothing is shared.
+        Ok(_) => Ok(format!(
+            "Paired with {name}. Pairing shares nothing by itself."
+        )),
         Err(ending) => Err(ending.text(name)),
     }
 }
@@ -522,8 +526,19 @@ mod tests {
 
     #[test]
     fn names_that_look_like_a_code_are_refused_without_repeating_them() {
-        for name in ["laptop", "mac-2", "J.S_mac", "7a", &"a".repeat(32)] {
-            assert_eq!(validate(name), Ok(()));
+        for name in [
+            "laptop",
+            "mac-2",
+            "J.S_mac",
+            "a0745380261",
+            &"a".repeat(32),
+            // An older profile can contain these.
+            "2",
+            "01.02",
+            "555-123-4567",
+            "20261225",
+        ] {
+            assert_eq!(validate(name), Ok(()), "{name}");
         }
         for name in [
             "",

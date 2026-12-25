@@ -146,8 +146,8 @@ def pair(exe):
                 "words": guest_words,
                 "addresses": (offer_address,),
             }
-            guest.finish(True, expected_name="laptop", **secrets)
-            owner.finish(True, expected_name="phone", **secrets)
+            guest.finish(True, line=pairing.client_line("laptop"), **secrets)
+            owner.finish(True, line=pairing.host_line("phone"), **secrets)
 
 
 def grant(exe, name, destination):

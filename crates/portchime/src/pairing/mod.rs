@@ -201,10 +201,14 @@ fn validate(name: &str) -> Checked<()> {
             "use 1 to 32 letters, digits, hyphens, underscores, or periods for the device name",
         );
     }
-    // Do not repeat it, because it is most likely a code in the wrong place.
-    if !name.bytes().any(|b| b.is_ascii_alphabetic()) {
+    // A code in the wrong place. Do not repeat it.
+    let mut digits = name.bytes().filter(u8::is_ascii_digit);
+    if digits.next() == Some(b'0')
+        && digits.count() == 9
+        && !name.bytes().any(|b| b.is_ascii_alphabetic())
+    {
         return Err(
-            "use a device name with at least one letter. Enter a code only when Portchime asks for it",
+            "that looks like a pairing code and not like a device name. Enter a code only when Portchime asks for it",
         );
     }
     Ok(())

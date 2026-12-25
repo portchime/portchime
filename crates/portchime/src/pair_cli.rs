@@ -35,12 +35,12 @@ pub(super) enum PairCommand {
     },
     /// Enter the code that another device shows and pair with that device
     ///
-    /// Use --create-profile on first use, and the same profile after that. This
-    /// needs no service configuration or running host on this device.
+    /// Use --create-profile on first use. It keeps a profile that already exists.
+    /// This needs no service configuration or running host on this device.
     Join {
         /// Name to save the host under
         host: String,
-        /// Create a protected client profile on first use
+        /// Create a protected client profile if there is none yet
         #[arg(long)]
         create_profile: bool,
         #[cfg(target_os = "macos")]
@@ -258,10 +258,22 @@ mod tests {
             (tcgetattr(&self.tty).unwrap().local_flags, nonblocking)
         }
 
+        /// Everything on the screen. Linux passes it on in pieces and only after
+        /// a moment.
         fn output(&mut self) -> String {
-            let mut output = [0; 1024];
-            let size = self.screen.read(&mut output).unwrap();
-            String::from_utf8_lossy(&output[..size]).into_owned()
+            let mut output = Vec::new();
+            let mut quiet = 0;
+            while quiet < 5 {
+                let mut piece = [0; 1024];
+                if let Ok(size) = self.screen.read(&mut piece) {
+                    output.extend(&piece[..size]);
+                    quiet = 0;
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    quiet += 1;
+                }
+            }
+            String::from_utf8_lossy(&output).into_owned()
         }
 
         /// Types this once the question is on the screen.

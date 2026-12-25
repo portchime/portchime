@@ -130,9 +130,6 @@ impl ClientProfile {
             paths::MISSING => {
                 "client profile missing. Check --profile or use pair join --create-profile for first use"
             }
-            paths::EXISTS => {
-                "profile already exists. Retry with the same client profile without --create-profile or choose a separate --profile directory"
-            }
             crate::state::WRONG_BINDING => {
                 "expected a client profile. Use a separate --profile directory for pairing"
             }
@@ -144,15 +141,20 @@ impl ClientProfile {
         }
     }
 
+    /// `create` makes a profile only if there is none yet. As such, the first
+    /// command still works after a failed attempt, and a lost or locked key is
+    /// never replaced.
     pub fn open(directory: &Path, create: bool) -> Result<Self> {
         if create {
-            initialize(
+            let created = initialize(
                 directory,
                 Path::new(""),
                 identity::Identity::store,
                 identity::load,
-            )
-            .map_err(Self::client_error)?;
+            );
+            if created != Err(paths::EXISTS) {
+                created.map_err(Self::client_error)?;
+            }
         }
         Self::load(directory, identity::load)
     }
