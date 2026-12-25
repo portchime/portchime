@@ -1,0 +1,230 @@
+//! The reference draws are public test inputs. Only these tests read them.
+//! The crate includes the real list and leaves the reference data out.
+
+use super::*;
+use serde_json::Value;
+use std::{cell::RefCell, collections::VecDeque, path::Path, sync::LazyLock};
+
+fn data(name: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/enrollment/exchange/vectors");
+    std::fs::read_to_string(dir.join(name)).unwrap()
+}
+
+static INPUTS: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(&data("inputs.json")).unwrap());
+static EXPECTED: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(&data("exchange.json")).unwrap());
+static REJECTIONS: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(&data("rejections.json")).unwrap());
+static SYNTHETIC: LazyLock<String> = LazyLock::new(|| data("synthetic.txt"));
+
+fn bytes(value: &Value) -> Vec<u8> {
+    hex::decode(value.as_str().unwrap()).unwrap()
+}
+
+fn fixed<const N: usize>(value: &Value) -> [u8; N] {
+    let mut raw = [0; N];
+    hex::decode_to_slice(value.as_str().unwrap(), &mut raw).unwrap();
+    raw
+}
+
+thread_local! {
+    static DRAWS: RefCell<Option<VecDeque<&'static Value>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn draw<const N: usize>() -> Option<Zeroizing<[u8; N]>> {
+    DRAWS.with_borrow_mut(|queue| {
+        let value = queue.as_mut()?.pop_front().expect("unexpected draw");
+        Some(Zeroizing::new(fixed(value)))
+    })
+}
+
+pub(super) fn list() -> &'static str {
+    if DRAWS.with_borrow(Option::is_some) {
+        &SYNTHETIC
+    } else {
+        WORDS
+    }
+}
+
+fn reference<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DRAWS.set(None);
+        }
+    }
+    let _reset = Reset;
+    DRAWS.set(Some(VecDeque::from([
+        &INPUTS["enrollment"],
+        &INPUTS["I"]["nonce"],
+        &INPUTS["J"]["nonce"],
+        &INPUTS["J"]["draw"],
+        &INPUTS["I"]["draw"],
+    ])));
+    run()
+}
+
+fn listing() -> Listing {
+    Listing {
+        number: *b"074",
+        id: fixed(&INPUTS["id"]),
+        expiry: INPUTS["expiry"].as_u64().unwrap(),
+        key: fixed(&INPUTS["I"]["temporary"]),
+    }
+}
+
+fn channel(role: Role) -> Channel {
+    let [local, remote] = role.ordered(
+        fixed(&INPUTS["J"]["temporary"]),
+        fixed(&INPUTS["I"]["temporary"]),
+    );
+    Channel {
+        local,
+        remote,
+        binding: fixed(&INPUTS["binding"]),
+    }
+}
+
+fn code(name: &str) -> Code {
+    Code::parse(INPUTS[name].as_str().unwrap()).unwrap()
+}
+
+fn seed(role: &str) -> Zeroizing<Key> {
+    Zeroizing::new(fixed(&INPUTS[role]["seed"]))
+}
+
+fn baseline() -> &'static [Value] {
+    EXPECTED["frames"]["JI/JI"].as_array().unwrap()
+}
+
+fn check_frame(index: usize, frame: &[u8], frames: &[Value]) {
+    assert!(frame == bytes(&frames[index]), "frame {index}");
+}
+
+fn start(joining: Code) -> (Exchange, Exchange, Frame) {
+    let listing = listing();
+    let (joiner, claim) = Exchange::join(joining, &listing, channel(Role::J), seed("J")).unwrap();
+    assert!(claims(&listing, &claim));
+    check_frame(0, &claim, baseline());
+    let (host, reserved) =
+        Exchange::host(code("code"), &listing, channel(Role::I), seed("I")).unwrap();
+    if DRAWS.with_borrow(Option::is_some) {
+        check_frame(1, &reserved, baseline());
+    }
+    (joiner, host, reserved)
+}
+
+fn reply(receiver: Exchange, frame: &[u8]) -> Result<(Exchange, Frame)> {
+    let Step::Reply(next, sent) = receiver.receive(frame)? else {
+        panic!("premature comparison")
+    };
+    Ok((next, sent))
+}
+
+// At each step the sender becomes the next receiver. Check every frame up
+// to and including the one a rejection case will replace.
+fn through(index: usize) -> (Exchange, Exchange, Frame) {
+    let (mut receiver, mut sender, mut frame) = start(code("code"));
+    for n in 2..=index {
+        let (next, sent) = reply(receiver, &frame).unwrap();
+        check_frame(n, &sent, baseline());
+        (receiver, sender, frame) = (sender, next, sent);
+    }
+    (receiver, sender, frame)
+}
+
+fn compare() -> [Comparison; 2] {
+    let (host, joiner, proof) = through(10);
+    let Step::Compare(i, Some(last)) = host.receive(&proof).unwrap() else {
+        panic!("missing host proof")
+    };
+    check_frame(11, &last, baseline());
+    let Step::Compare(j, None) = joiner.receive(&last).unwrap() else {
+        panic!("expected the joiner's comparison")
+    };
+    assert_eq!(j.peer(), fixed(&INPUTS["I"]["key"]));
+    assert_eq!(i.peer(), fixed(&INPUTS["J"]["key"]));
+    assert_eq!(j.words(), i.words());
+    assert_eq!(
+        j.words(),
+        serde_json::from_value::<[String; 3]>(EXPECTED["words"].clone()).unwrap()
+    );
+    [j, i]
+}
+
+fn approve(mut devices: [Comparison; 2], order: &str, frames: &[Value]) -> [Approved; 2] {
+    for (offset, role) in order.bytes().enumerate() {
+        let r = usize::from(role == b'I');
+        let vote = devices[r].approve().unwrap();
+        check_frame(12 + offset, &vote, frames);
+        devices[1 - r].receive(&vote).unwrap();
+    }
+    devices.map(|device| device.finish().unwrap())
+}
+
+#[test]
+fn every_frame_matches_for_both_vote_and_save_orders() {
+    let schedules = EXPECTED["frames"].as_object().unwrap();
+    assert_eq!(schedules.len(), 4);
+    for (schedule, values) in schedules {
+        let (votes, saves) = schedule.split_once('/').unwrap();
+        let frames = values.as_array().unwrap();
+        assert_eq!(frames.len(), 16);
+        assert_eq!(&frames[..12], &baseline()[..12]);
+        let approved = approve(reference(compare), votes, frames);
+        let [first, second] = if saves == "JI" {
+            approved
+        } else {
+            assert_eq!(saves, "IJ");
+            let [j, i] = approved;
+            [i, j]
+        };
+        let a = first.saved().unwrap();
+        let b = second.saved().unwrap();
+        check_frame(14, &a, frames);
+        check_frame(15, &b, frames);
+        first.confirm(&b).unwrap();
+        second.confirm(&a).unwrap();
+    }
+}
+
+#[test]
+fn the_shipped_words_are_distinct_and_the_digest_includes_the_last_newline() {
+    let words: std::collections::HashSet<_> = WORDS.lines().collect();
+    assert_eq!(words.len(), 2048);
+    assert_eq!(WORDS.lines().count(), 2048);
+    assert!(WORDS.ends_with('\n') && !WORDS.contains('\r'));
+    assert!(
+        words
+            .iter()
+            .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))
+    );
+
+    let (mut j, mut i, mut frame) = start(code("code"));
+    for _ in 0..4 {
+        (j, frame) = reply(j, &frame).unwrap();
+        (i, frame) = reply(i, &frame).unwrap();
+    }
+    let (j, proof) = reply(j, &frame).unwrap();
+    let Step::Compare(mut i, Some(last)) = i.receive(&proof).unwrap() else {
+        panic!()
+    };
+    let Step::Compare(mut j, None) = j.receive(&last).unwrap() else {
+        panic!()
+    };
+    assert_eq!(j.words(), i.words());
+    assert!(j.words().iter().all(|w| words.contains(w)));
+    let a = j.approve().unwrap();
+    let b = i.approve().unwrap();
+    i.receive(&a).unwrap();
+    j.receive(&b).unwrap();
+    let j = j.finish().unwrap();
+    let i = i.finish().unwrap();
+    assert_eq!(j.peer(), fixed(&INPUTS["I"]["key"]));
+    assert_eq!(i.peer(), fixed(&INPUTS["J"]["key"]));
+    let a = j.saved().unwrap();
+    let b = i.saved().unwrap();
+    j.confirm(&b).unwrap();
+    i.confirm(&a).unwrap();
+}

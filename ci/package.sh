@@ -47,6 +47,13 @@ $name/src/desktop_cli.rs
 $name/src/enrollment/code.rs
 $name/src/enrollment/discovery.rs
 $name/src/enrollment/exchange.rs
+$name/src/enrollment/exchange/decision.rs
+$name/src/enrollment/exchange/pake.rs
+$name/src/enrollment/exchange/pake/observe.rs
+$name/src/enrollment/exchange/pake/sampler.rs
+$name/src/enrollment/exchange/tests.rs
+$name/src/enrollment/exchange/transcript.rs
+$name/src/enrollment/exchange/wire.rs
 $name/src/enrollment/mod.rs
 $name/src/enrollment/words.txt
 $name/src/forward/desktop.rs
