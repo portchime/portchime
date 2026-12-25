@@ -1,9 +1,5 @@
 //! A foreground host with one local owner and one writer per profile.
 
-mod code;
-pub use code::InvitationCode;
-#[cfg(feature = "network")]
-pub(crate) use code::PrivateCode;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 mod identity;
@@ -120,14 +116,14 @@ fn verify(
     Ok(identity)
 }
 
-#[cfg(feature = "network")]
+#[cfg(feature = "desktop")]
 pub(crate) struct ClientProfile {
     pub key: iroh::SecretKey,
     pub state: State,
     _lock: File,
 }
 
-#[cfg(feature = "network")]
+#[cfg(feature = "desktop")]
 impl ClientProfile {
     fn client_error(error: &'static str) -> &'static str {
         match error {
@@ -196,13 +192,13 @@ pub struct Host {
     config: Option<PathBuf>,
     services: Catalog,
     // Close SQLite before releasing the directory lock.
-    #[cfg(feature = "network")]
+    #[cfg(feature = "desktop")]
     pairing: crate::pairing::Server,
     #[cfg(feature = "desktop")]
     sessions: Option<desktop::Listener>,
     #[cfg(feature = "desktop")]
     removed_on_start: usize,
-    #[cfg(not(feature = "network"))]
+    #[cfg(not(feature = "desktop"))]
     _state: State,
     _lock: File,
 }
@@ -254,7 +250,7 @@ impl Host {
         let mut state = State::open(&database)?;
         let profile = state.profile(&directory, binding)?;
         let _identity = verify(&profile, load)?;
-        #[cfg(feature = "network")]
+        #[cfg(feature = "desktop")]
         let key = _identity.transport_key()?;
         let _removed = if config.is_some() {
             state.activate(&services)?
@@ -274,13 +270,13 @@ impl Host {
             socket,
             config,
             services,
-            #[cfg(feature = "network")]
+            #[cfg(feature = "desktop")]
             pairing: crate::pairing::Server::new(key, state),
             #[cfg(feature = "desktop")]
             sessions: None,
             #[cfg(feature = "desktop")]
             removed_on_start: _removed,
-            #[cfg(not(feature = "network"))]
+            #[cfg(not(feature = "desktop"))]
             _state: state,
             _lock: lock,
         })
@@ -303,9 +299,9 @@ impl Host {
 
     /// Serves a single bounded request per authenticated connection.
     pub fn serve(self) -> Result<()> {
-        #[cfg(feature = "network")]
+        #[cfg(feature = "desktop")]
         let mut host = self;
-        #[cfg(not(feature = "network"))]
+        #[cfg(not(feature = "desktop"))]
         let host = self;
         loop {
             let (mut stream, _) = match host.listener.accept() {
@@ -342,9 +338,11 @@ impl Host {
                 }
                 #[cfg(feature = "desktop")]
                 op @ desktop::PREVIEW..=desktop::ALLOW => host.manage(op, stream)?,
-                #[cfg(feature = "network")]
-                op => host.pairing.handle(op, stream),
-                #[cfg(not(feature = "network"))]
+                #[cfg(feature = "desktop")]
+                desktop::INVITE => {
+                    let session = host.sessions.as_ref().map(|s| s.address.ip());
+                    host.pairing.invite(stream, session);
+                }
                 _ => (),
             }
         }
@@ -607,7 +605,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "network"))]
+#[cfg(all(test, feature = "desktop"))]
 mod pairing_tests;
 
 #[cfg(feature = "desktop")]
@@ -618,9 +616,10 @@ pub(crate) fn client_keys(
     // A foreground forward holds an immutable pin. Release the exclusive
     // profile lock before network I/O so another service can run concurrently.
     let client = ClientProfile::open(directory, false)?;
-    let peer = client.state.confirmed_peer(label)?.ok_or(
-        "host not confirmed for desktop. Repeat pairing directly from the trusted host display",
-    )?;
+    let peer = client
+        .state
+        .confirmed_peer(label)?
+        .ok_or("host not paired under this name. Pair it, or pair it again with the same names")?;
     let host = iroh::EndpointId::from_bytes(&peer).map_err(|_| "invalid paired host key")?;
     Ok((client.key, host))
 }

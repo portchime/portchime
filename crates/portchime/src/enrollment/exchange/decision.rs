@@ -86,11 +86,6 @@ impl Comparison {
         Ok(self)
     }
 
-    /// Whether both votes are in, so that `finish` succeeds.
-    pub fn is_complete(&self) -> bool {
-        self.votes.iter().all(Option::is_some)
-    }
-
     /// Succeeds only with both votes for this same comparison.
     pub fn finish(self) -> Result<Approved> {
         let [Some(j), Some(i)] = *self.votes else {

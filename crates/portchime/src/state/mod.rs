@@ -7,18 +7,23 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 
 #[cfg(feature = "desktop")]
+mod attempts;
+#[cfg(feature = "desktop")]
 mod grants;
+#[cfg(feature = "desktop")]
+pub(crate) use attempts::Attempt;
 #[cfg(feature = "desktop")]
 pub(crate) use grants::{Preview, STALE, UNCONFIRMED};
 
+pub(crate) use crate::Result;
 pub(crate) type Catalog = BTreeMap<String, SocketAddr>;
-mod shared;
-pub(crate) use shared::*;
-const SCHEMA_VERSION: u32 = if cfg!(feature = "desktop") { 4 } else { 3 };
+const SCHEMA_VERSION: u32 = if cfg!(feature = "desktop") { 5 } else { 3 };
+#[cfg(feature = "desktop")]
+pub(crate) const PEER_CONFLICT: &str = "a different key or name is already paired";
 pub(crate) const STORAGE: &str = "could not read or commit profile state. Check storage and retry";
 const SCHEMA: &str = "unsupported or incomplete profile schema. Keep the directory intact. For a new identity, choose a new --profile directory";
 pub(crate) const WRONG_BINDING: &str = "profile or configuration path does not match setup";
-// A host path is canonical (absolute) and the v1 client binding is empty.
+// A host path is canonical (absolute) and a client binding is empty.
 // This relative marker is compared as bytes and never opened as a file.
 #[cfg(feature = "desktop")]
 pub(crate) const UNCONFIGURED: &str = "unconfigured";
@@ -109,7 +114,7 @@ impl State {
         Ok(profile)
     }
 
-    #[cfg(feature = "network")]
+    #[cfg(feature = "desktop")]
     pub fn check_peer(&self, key: &[u8; 32], label: &str) -> Result<()> {
         let conflict = self
             .0
@@ -126,20 +131,22 @@ impl State {
         Ok(())
     }
 
-    #[cfg(feature = "network")]
-    pub fn save_peer(&mut self, key: &[u8; 32], label: &str) -> Result<()> {
+    /// Returns whether the device was already saved.
+    #[cfg(feature = "desktop")]
+    pub fn save_peer(&mut self, key: &[u8; 32], label: &str) -> Result<bool> {
         self.check_peer(key, label)?;
-        // The profile holds an exclusive writer lock. Retrying a lost reply with
-        // the same key and label leaves the original approval time unchanged.
+        // The profile holds an exclusive writer lock. Pairing again with the
+        // same key and label leaves the original approval time unchanged.
         let tx = self.0.transaction().map_err(|_| STORAGE)?;
-        tx.execute(
-            "INSERT INTO peers VALUES (?1, ?2, unixepoch()) ON CONFLICT(public_key) DO NOTHING",
-            params![key, label],
-        )
-        .map_err(|_| STORAGE)?;
-        #[cfg(feature = "desktop")]
+        let added = tx
+            .execute(
+                "INSERT INTO peers VALUES (?1, ?2, unixepoch()) ON CONFLICT(public_key) DO NOTHING",
+                params![key, label],
+            )
+            .map_err(|_| STORAGE)?;
         grants::confirm(&tx, key)?;
-        tx.commit().map_err(|_| STORAGE)
+        tx.commit().map_err(|_| STORAGE)?;
+        Ok(added == 0)
     }
 
     #[cfg(feature = "desktop")]
@@ -239,8 +246,13 @@ fn migrate(tx: &Transaction<'_>) -> Result<()> {
         .map_err(|_| MIGRATION)?;
     }
     #[cfg(feature = "desktop")]
-    if version(tx)? == 3 {
-        grants::migrate(tx)?;
+    {
+        if version(tx)? == 3 {
+            grants::migrate(tx)?;
+        }
+        if version(tx)? == 4 {
+            attempts::migrate(tx)?;
+        }
     }
     Ok(())
 }
@@ -408,7 +420,8 @@ mod tests {
         state
             .0
             .execute_batch(
-                "DROP VIEW IF EXISTS current_grants;
+                "DROP TABLE IF EXISTS pairing_attempts;
+                 DROP VIEW IF EXISTS current_grants;
                  DROP TABLE IF EXISTS grants;
                  DROP TABLE IF EXISTS confirmed_peers;
                  DROP TABLE peers;

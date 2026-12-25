@@ -5,9 +5,6 @@
 //! else. Whatever it returns stays untrusted until the exchange succeeds.
 //! `crate::pairing` runs one attempt and owns its limits, prompts, and result.
 
-// Nothing calls these modules until `crate::pairing` moves to them.
-#![allow(dead_code)]
-
 pub(crate) mod code;
 pub(crate) mod discovery;
 pub(crate) mod exchange;

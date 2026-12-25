@@ -1,6 +1,6 @@
-//! Restricted transport for pinned sessions and one-use invitations.
+//! Restricted transport for pinned sessions and single pairing attempts.
 
-#[cfg(any(feature = "host", feature = "client"))]
+#[cfg(feature = "pairing")]
 pub(crate) mod pairing;
 #[cfg(feature = "relay-tests")]
 #[doc(hidden)]
@@ -97,9 +97,9 @@ pub struct Endpoint {
 
 enum Purpose {
     Session(CaTlsConfig),
-    #[cfg(feature = "host")]
+    #[cfg(feature = "desktop")]
     PairingHost,
-    #[cfg(any(feature = "host", feature = "client"))]
+    #[cfg(feature = "pairing")]
     PairingClient,
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn valid_relay(relay: &iroh::RelayUrl) -> bool {
         && relay.fragment().is_none()
 }
 
-// A burst can delay new handshakes but cannot terminate an invitation or
+// A burst can delay new handshakes but cannot use up a pairing code or
 // cancel a claim. Keep polling work already admitted during the refill wait.
 struct HandshakeBudget {
     remaining: usize,
@@ -178,7 +178,7 @@ impl Restricted {
         // A caller can drop the runtime before a queued refusal reaches the
         // network. Bound that silent interval without timing out a comparison
         // while both devices are alive and waiting for operator input.
-        #[cfg(any(feature = "host", feature = "client"))]
+        #[cfg(feature = "pairing")]
         let transport = match purpose {
             Purpose::Session(_) => transport,
             _ => transport
@@ -188,9 +188,9 @@ impl Restricted {
         };
         let (alpns, roots) = match purpose {
             Purpose::Session(roots) => (vec![SESSION.to_vec()], roots),
-            #[cfg(feature = "host")]
+            #[cfg(feature = "desktop")]
             Purpose::PairingHost => (vec![pairing::ALPN.to_vec()], CaTlsConfig::default()),
-            #[cfg(any(feature = "host", feature = "client"))]
+            #[cfg(feature = "pairing")]
             Purpose::PairingClient => (vec![], CaTlsConfig::default()),
         };
         let transport = transport.build();
@@ -444,8 +444,8 @@ impl Sessions {
     }
 }
 
-// A synthetic pin exercises bidirectional use without treating a v1
-// confirmation as evidence for a new kind of client session.
+// A synthetic pin exercises bidirectional use without treating a saved
+// pairing as evidence for a new kind of client session.
 #[cfg(all(test, feature = "desktop"))]
 #[derive(Clone)]
 pub(crate) struct SessionClient(std::sync::Weak<Restricted>);
@@ -669,7 +669,7 @@ mod tests {
             verify(peer, SecretKey::generate().public(), hybrid, SESSION),
             Err(Error::WrongPeer)
         );
-        for protocol in [b"".as_slice(), b"portchime/session/2", b"portchime/pair/1"] {
+        for protocol in [b"".as_slice(), b"portchime/session/2", b"portchime/pair/2"] {
             assert_eq!(
                 verify(peer, peer, hybrid, protocol),
                 Err(Error::WrongProtocol)

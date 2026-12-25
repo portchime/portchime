@@ -36,7 +36,7 @@ impl Identity {
         Ok(Self { seed, public_key })
     }
 
-    #[cfg(feature = "network")]
+    #[cfg(feature = "desktop")]
     pub fn transport_key(&self) -> Result<iroh::SecretKey> {
         let key = iroh::SecretKey::from_bytes(&self.seed);
         if key.public().as_bytes() != &self.public_key {

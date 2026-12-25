@@ -14,23 +14,28 @@ include = ["build.rs", "src/**/*.rs", "src/enrollment/words.txt", "tests/**/*.rs
 [features]
 # Only ci/relay needs to trust an ephemeral loopback certificate.
 relay-tests = ["network"]
-client = ["pairing", "dep:base64"]
-desktop = ["host", "pairing", "nix?/net"]
+client = ["pairing"]
+desktop = [
+    "host",
+    "pairing",
+    "dep:qrcode",
+    "nix?/net",
+    "nix?/process",
+    "nix?/term",
+    "nix?/time",
+    "tokio/signal",
+]
 host = [
-    "dep:base64",
     "dep:core-foundation",
     "dep:dbus-secret-service",
     "dep:ed25519-compact",
     "dep:getrandom",
     "dep:nix",
-    "dep:qrcode",
     "dep:rusqlite",
-    "dep:subtle",
     "dep:security-framework",
     "dep:zeroize",
-    "tokio?/signal",
 ]
-network = ["dep:iroh", "dep:iroh-relay", "dep:noq", "dep:rustls", "dep:socket2", "dep:tokio", "dep:tokio-rustls", "nix?/process", "nix?/term"]
+network = ["dep:iroh", "dep:iroh-relay", "dep:noq", "dep:rustls", "dep:socket2", "dep:tokio", "dep:tokio-rustls"]
 # The desktop and the phone use the same code, exchange, and address lookup.
 pairing = [
     "network",
@@ -59,14 +64,13 @@ required-features = ["network"]
 
 [[test]]
 name = "pairing"
-required-features = ["host", "network"]
+required-features = ["desktop"]
 
 [[test]]
 name = "transport"
 required-features = ["network"]
 
 [dependencies]
-base64 = { version = "0.23", optional = true }
 clap = { version = "4.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 curve25519-dalek = { version = "5.1", default-features = false, optional = true }
 ed25519-dalek = { version = "3", optional = true }

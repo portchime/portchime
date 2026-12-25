@@ -1,8 +1,6 @@
 //! The ten digits that one operator reads from the host and types on the other
 //! device.
 
-use zeroize::Zeroizing;
-
 use super::Secret;
 
 /// Three public digits that find the host, six secret ones, and a check digit.
@@ -10,6 +8,8 @@ pub(crate) struct Code(Secret<10>);
 
 impl Code {
     /// `None` means that the system could not supply random digits.
+    // Only a computer shows a code.
+    #[cfg(any(feature = "desktop", test))]
     pub fn generate() -> Option<Self> {
         let mut digits = Secret::new([b'0'; 10].into());
         // Local discovery uses 000 to 099. Discard the last six byte values
@@ -57,8 +57,9 @@ impl Code {
     }
 
     /// Grouped for reading aloud, for example `074 538 0261`.
-    pub fn text(&self) -> Zeroizing<String> {
-        let mut text = Zeroizing::new(String::with_capacity(12));
+    #[cfg(any(feature = "desktop", test))]
+    pub fn text(&self) -> zeroize::Zeroizing<String> {
+        let mut text = zeroize::Zeroizing::new(String::with_capacity(12));
         for (i, &digit) in self.0.iter().enumerate() {
             if matches!(i, 3 | 6) {
                 text.push(' ');

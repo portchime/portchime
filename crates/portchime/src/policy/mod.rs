@@ -31,7 +31,7 @@ pub(crate) struct Policy {
 }
 
 pub(crate) struct Owner {
-    state: State,
+    pub state: State,
     stopped: bool,
     pending: Option<([u8; 16], Preview)>,
     sessions: HashMap<u64, Connection>,
@@ -55,15 +55,13 @@ impl Work {
 }
 
 impl Owner {
-    pub fn save_peer(&mut self, peer: &Key, label: &str) -> Result<()> {
-        match self.state.save_peer(peer, label) {
-            Ok(()) => Ok(()),
-            Err(PEER_CONFLICT) => Err(PEER_CONFLICT),
-            Err(_) => {
-                self.stop();
-                Err(STOPPED)
-            }
+    pub fn save_peer(&mut self, peer: &Key, label: &str) -> Result<bool> {
+        let saved = self.state.save_peer(peer, label);
+        if !matches!(saved, Ok(_) | Err(PEER_CONFLICT)) {
+            self.stop();
+            return Err(STOPPED);
         }
+        saved
     }
 
     fn stop(&mut self) {

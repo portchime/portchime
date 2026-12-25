@@ -234,10 +234,7 @@ fn both_devices_use_the_shipped_list_with_fresh_draws() {
     assert!(j.words().iter().all(|w| words.contains(w)));
     let (j, a) = j.approve().unwrap();
     let (i, b) = i.approve().unwrap();
-    assert!(!j.is_complete());
-    let j = j.receive(&b).unwrap();
-    assert!(j.is_complete());
-    let j = j.finish().unwrap();
+    let j = j.receive(&b).unwrap().finish().unwrap();
     let i = i.receive(&a).unwrap().finish().unwrap();
     assert_eq!(j.peer(), fixed(&INPUTS["I"]["key"]));
     assert_eq!(i.peer(), fixed(&INPUTS["J"]["key"]));

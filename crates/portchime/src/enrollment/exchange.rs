@@ -25,7 +25,6 @@ use super::{Listing, Secret, VERSION, code::Code};
 /// A complete frame, including its two-byte length.
 pub(crate) type Frame = Zeroizing<Vec<u8>>;
 pub(crate) type Approved = decision::Approved;
-pub(crate) type Saved = decision::Saved;
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,8 +197,11 @@ pub(crate) enum Step {
 
 /// A claim for one listing. The host's side only starts with one of these, so
 /// that a claim for something else never uses up the code.
+// Only a computer hosts.
+#[cfg(any(feature = "desktop", test))]
 pub(crate) struct Claim(Listing);
 
+#[cfg(any(feature = "desktop", test))]
 impl Claim {
     pub fn read(listing: &Listing, frame: &[u8]) -> Option<Self> {
         (frame == wire::claim(listing).as_slice()).then_some(Self(*listing))
@@ -222,6 +224,7 @@ impl Exchange {
 
     /// Starts on the host and returns the reservation to send. The code is used
     /// up from here on.
+    #[cfg(any(feature = "desktop", test))]
     pub fn host(
         code: Code,
         Claim(listing): Claim,

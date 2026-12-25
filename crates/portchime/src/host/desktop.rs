@@ -10,14 +10,16 @@ use std::net::SocketAddr;
 use std::thread;
 use tokio::sync::oneshot;
 
+// Never reuse 3, 4, 5, or 7. An older CLI sends the first three to pair with an
+// invitation, and the last one with a client key that it expects the host to
+// compare before approving the grant.
 pub(super) const PREVIEW: u8 = 6;
-// Never reuse 7. An older CLI sends it with a client key and expects the host
-// to compare that key before approving the grant.
 const REVOKE: u8 = 8;
 const UNPAIR: u8 = 9;
 const APPLY: u8 = 10;
 pub(super) const REPORT: u8 = 11;
 pub(super) const ALLOW: u8 = 12;
+pub(crate) const INVITE: u8 = 13;
 const LIMIT: usize = 16 * 1024 * 1024;
 const INTERRUPTED: &str = "local request interrupted. Check host status before retrying";
 const INVALID: &str = "invalid local device or service name";
@@ -29,6 +31,7 @@ pub(super) struct Listener {
     endpoint: crate::transport::SessionClient,
     #[cfg(test)]
     pub(super) runtime: tokio::runtime::Handle,
+    pub(super) address: SocketAddr,
     relay: Option<RelayStatus>,
     forwards: HashMap<SocketAddr, Forward>,
     cancel: Option<oneshot::Sender<()>>,
@@ -132,8 +135,8 @@ impl Host {
         Ok(removed)
     }
 
-    /// Session and invitation endpoints share the verified identity. The
-    /// invitation can exhaust its own budget and close without stopping TCP.
+    /// Sessions have their own endpoint. Pairing uses a temporary one, which can
+    /// exhaust its budget and close without stopping TCP.
     pub fn enable_sessions(&mut self, address: SocketAddr) -> Result<()> {
         self.enable_sessions_inner(address, None, StopLimits::PRODUCTION)
     }
@@ -205,6 +208,7 @@ impl Host {
             endpoint: _client.0,
             #[cfg(test)]
             runtime: _client.1,
+            address,
             relay,
             forwards: HashMap::new(),
             cancel: Some(cancel),
@@ -341,7 +345,7 @@ impl Host {
             _ => {
                 let label = field(stream)?;
                 if op == UNPAIR {
-                    // An earlier pairing vote must not recreate a removed key.
+                    // An approval in progress must not recreate a removed key.
                     self.pairing.stop();
                     return Ok(vec![u8::from(policy.unpair(&label)?)]);
                 }

@@ -14,15 +14,9 @@ mod policy;
 mod protocol;
 pub use config::read_services;
 
-#[cfg(all(feature = "client", not(feature = "host")))]
-#[path = "host/code.rs"]
-mod code;
 #[cfg(all(feature = "host", any(target_os = "linux", target_os = "macos")))]
 pub mod host;
 #[cfg(all(feature = "host", any(target_os = "linux", target_os = "macos")))]
-mod state;
-#[cfg(all(feature = "client", not(feature = "host")))]
-#[path = "state/shared.rs"]
 mod state;
 
 use std::collections::BTreeMap;
@@ -34,10 +28,14 @@ use serde_saphyr::{MergeKeyPolicy, Tagged, budget, options};
 #[cfg(feature = "network")]
 #[doc(hidden)]
 pub mod forward;
-#[cfg(all(any(feature = "host", feature = "client"), feature = "network"))]
+#[cfg(any(feature = "desktop", feature = "client"))]
 pub mod pairing;
 #[cfg(feature = "network")]
 pub mod transport;
+
+// These errors are fixed text, so they cannot contain a key, an address, or a path.
+#[cfg(any(feature = "host", feature = "client"))]
+type Result<T, E = &'static str> = std::result::Result<T, E>;
 
 /// Maximum size of a service configuration, in bytes.
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;

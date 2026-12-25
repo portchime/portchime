@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 
 #[cfg(feature = "desktop")]
 mod desktop_cli;
-#[cfg(all(feature = "host", feature = "network"))]
+#[cfg(feature = "desktop")]
 mod pair_cli;
 
 const STARTER: &str = r#"# Use a numeric loopback address so that Portchime can validate each service offline.
@@ -55,7 +55,7 @@ enum Command {
     #[cfg(feature = "host")]
     /// Check the running local host and report unapplied changes
     Status,
-    #[cfg(all(feature = "host", feature = "network"))]
+    #[cfg(feature = "desktop")]
     /// Pair two devices without granting access to any service
     #[command(subcommand)]
     Pair(pair_cli::PairCommand),
@@ -140,7 +140,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err(format!("could not write licenses: {err}"));
             }
         }
-        #[cfg(all(feature = "host", feature = "network"))]
+        #[cfg(feature = "desktop")]
         Command::Pair(command) => pair_cli::run(command, &profile(cli.profile)?)?,
         #[cfg(feature = "desktop")]
         Command::Desktop(command) => desktop_cli::run(command, &profile(cli.profile)?)?,
@@ -252,20 +252,21 @@ fn run(cli: Cli) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
-        // Clap can include an invitation pasted in the wrong place in its diagnostic.
-        #[cfg(all(feature = "host", feature = "network"))]
+        // Clap repeats what it does not understand, which can be a code or an address.
+        #[cfg(feature = "desktop")]
         if error.use_stderr() && std::env::args_os().skip(1).any(|arg| arg == "pair") {
             eprintln!(
-                "error: invalid pairing arguments. See 'portchime pair --help'. Enter invitations only at the private prompt."
+                "error: invalid pairing arguments. See 'portchime pair --help'. Enter a code only when Portchime asks for it."
             );
             std::process::exit(2);
         }
         #[cfg(feature = "desktop")]
         if error.use_stderr() && std::env::args_os().skip(1).any(|arg| {
+            let name = arg.to_str().and_then(|s| s.split('=').next());
             matches!(
-                arg.to_str().and_then(|s| s.split('=').next()),
+                name,
                 Some("grant" | "identity" | "open" | "list" | "--route" | "--session" | "--relay" | "--listen")
-            )
+            ) || name.is_some_and(|name| name.starts_with(|c: char| c.is_ascii_digit()))
         }) {
             eprintln!("error: invalid desktop arguments. See 'portchime --help'.");
             std::process::exit(2);
