@@ -40,7 +40,7 @@ import pairing
 import throughput
 
 LOCAL = "127.0.0.1"
-V1_LIFETIME = 600
+PAIR_LIFETIME = 300
 IO = 25
 # A peer may list, check denials, and bind forwards before reaching the next target.
 PEER_IO = 180
@@ -316,15 +316,13 @@ def preflight(args):
     return build
 
 
-def wait_for_input(argv, tty, report, limit, *, pairing_command, approving):
-    # Only the CLI reads invitations, comparisons, and approvals. Sample terminal
-    # mode to estimate prompt time without intercepting input or private output.
+def wait_for_input(argv, tty, report, limit, *, pairing_command):
+    # Only the CLI reads codes, comparisons, and approvals. Sample terminal
+    # mode to estimate hidden-prompt time without intercepting input or private output.
     fd = tty.fileno()
     require(termios.tcgetattr(fd)[3] & termios.ECHO, "terminal_echo_required")
     budget = limit
-    issued = previous = time.monotonic()
-    reminders = iter((60, 30, 10))
-    reminder = next(reminders)
+    previous = time.monotonic()
     with subprocess.Popen(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as child:
@@ -348,15 +346,9 @@ def wait_for_input(argv, tty, report, limit, *, pairing_command, approving):
                         budget -= elapsed
                 if budget <= 0:
                     raise CheckFailed("pairing_timeout" if pairing_command else "command_timeout")
-                if approving and reminder and now - issued >= V1_LIFETIME - reminder:
-                    print(
-                        f"About {reminder}s left on the host invitation. Check both screens.",
-                        flush=True,
-                    )
-                    reminder = next(reminders, None)
         except KeyboardInterrupt:
-            # The 50 ms samples are shorter than the CLI's 500 ms close
-            # allowance. Let it cancel the attempt and restore its terminal.
+            # The 50 ms samples are shorter than the CLI's close allowance.
+            # Let it cancel the attempt and restore its terminal.
             if child.poll() is None:
                 with suppress(ProcessLookupError, subprocess.TimeoutExpired):
                     child.send_signal(signal.SIGINT)
@@ -387,15 +379,14 @@ def cli(args, *command, denied=None, limit=IO):
             tty = stack.enter_context(open("/dev/tty", "rb", buffering=0))
             stack.callback(restore_terminal, tty, termios.tcgetattr(tty))
         argv = [args.exe, "--profile", profile, *command]
-        pair_input = command[:2] in (("pair", "join"), ("pair", "approve"))
+        pair_input = command[:2] in (("pair", "invite"), ("pair", "join"))
         if pair_input or command[0] == "grant":
             result = wait_for_input(
                 argv,
                 tty,
                 args.evidence,
-                V1_LIFETIME + IO if pair_input else limit,
+                2 * PAIR_LIFETIME + IO if pair_input else limit,
                 pairing_command=pair_input,
-                approving=command[:2] == ("pair", "approve"),
             )
         else:
             network = command[0] in ("list", "open")
@@ -414,21 +405,16 @@ def cli(args, *command, denied=None, limit=IO):
         if result.returncode or result.stderr:
             for phrase, reason in (
                 (b"protected key store", "store_unavailable"),
-                (b"declined", "pairing_declined"),
+                (b"three codes were used", "rate_limited"),
+                (b"the code did not match", "wrong_code"),
+                (b"did not confirm", "pairing_unconfirmed"),
+                (b"connection was lost after you approved", "pairing_unconfirmed"),
                 (b"cancelled", "cancelled"),
-                (b"host save is unconfirmed", "pairing_unconfirmed"),
-                (b"host save status unknown", "pairing_unconfirmed"),
-                (b"host saved", "pairing_unconfirmed"),
-                (b"host already saved", "pairing_unconfirmed"),
-                (b"expired", "invitation_expired"),
+                (b"the code expired", "code_expired"),
+                (b"expired", "code_expired"),
                 (b"timed out", "network_timeout"),
-                (b"invitation not accepted", "invitation_rejected"),
-                (b"invalid invitation", "check_invitation_and_address"),
-                (b"incomplete or oversized input", "check_invitation_and_address"),
-                (b"invalid pairing input", "check_invitation_and_address"),
                 (b"connection lost", "session_interrupted"),
                 (b"could not connect", "connection_failed"),
-                (b"could not issue", "invitation_failed"),
                 (b"interrupted", "session_interrupted"),
                 (b"device name did not match", "check_device_name"),
                 (b"no longer recognizes this device", "device_removed"),
@@ -731,8 +717,8 @@ def confirm(report, *lines, question):
 def ready(report):
     confirm(
         report,
-        b"Prepare the client invitation prompt first. The invitation timer has not started.",
-        question=b"to issue a private v1 invitation or press Enter to cancel",
+        b"Prepare the client terminal first. The code timer has not started.",
+        question=b"to show a pairing code or press Enter to cancel",
     )
 
 
@@ -856,7 +842,7 @@ def local_save(role):
         if role == "client" and not path.parent.exists():
             return "not_created"
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)) as db:
-            if db.execute("PRAGMA user_version").fetchone() != (4,):
+            if db.execute("PRAGMA user_version").fetchone() != (5,):
                 return "unknown"
             if db.execute("SELECT 1 FROM confirmed_peers").fetchone():
                 return "saved"
@@ -877,36 +863,21 @@ def pair_devices(args, report):
         start = time.monotonic()
         try:
             if args.role == "host":
-                cli(args, "pair", "invite", "--bind", args.bind)
-                cli(args, "pair", "approve", "--label", "phone")
+                cli(args, "pair", "invite", "phone", "--bind", args.bind)
             else:
                 create = [] if Path("client").exists() else ["--create-profile"]
                 cli(
                     args,
                     "pair",
                     "join",
-                    *create,
-                    "--label",
                     "laptop",
-                    "--host",
-                    args.host,
+                    *create,
                     "--bind",
                     args.bind,
                 )
         except CheckFailed as error:
             attempt["outcome"] = str(error)
-            if args.role == "client" and str(error) == "check_invitation_and_address":
-                report.data["local_save"] = local_save("client")
-                require(
-                    report.data["local_save"] in ("not_saved", "not_created"), "pairing_unconfirmed"
-                )
-                print(
-                    "Check the full invitation and the independently verified host address. "
-                    "Enter the invitation again only if the address matches. Ctrl-C stops the run.",
-                    flush=True,
-                )
-                continue
-            if str(error) != "invitation_expired":
+            if str(error) not in ("code_expired", "wrong_code"):
                 raise
             if args.role == "host":
                 require(b"phone (" not in cli(args, "status"), "pairing_unconfirmed")
@@ -916,10 +887,10 @@ def pair_devices(args, report):
                 require(saved in ("not_saved", "not_created"), "pairing_unconfirmed")
             report.data["local_save"] = saved
             print(
-                "Invitation expired. Check both screens and clocks. If both are still waiting, "
-                "use a fresh host invitation on the same profiles. If either command stopped, "
-                "stop the other with Ctrl-C, compare both reports, and restart both commands "
-                "with new report names.",
+                "Pairing attempt ended without saving. Check both screens. If both commands "
+                "are still waiting, try again with a fresh code on the same profiles. If "
+                "either command stopped, stop the other with Ctrl-C, compare both reports, "
+                "and restart both commands with new report names.",
                 flush=True,
             )
         except KeyboardInterrupt:

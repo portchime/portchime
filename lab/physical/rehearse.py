@@ -28,10 +28,19 @@ from run import PAUSES
 
 sys.path.insert(0, str(HERE.parents[1] / "ci"))
 from desktop import PROMPT
-from pairing import CODE, TOKEN, Screen, free_port, require
+from pairing import (
+    CODE_LINE,
+    CODE_PROMPT,
+    COMPARE_HEADER,
+    COMPARE_PROMPT,
+    NOT_FOUND_PROMPT,
+    Screen,
+    free_port,
+    leaked,
+    require,
+)
 
 LOCAL = "127.0.0.1"
-COMPARISON = re.compile(rb"Comparison code  (" + CODE.pattern + rb")")
 
 
 class Console(Screen):
@@ -64,12 +73,17 @@ class Console(Screen):
         # Each grant must actually present a fresh hidden prompt.
         self.cursor = self.screen.index(marker, self.cursor) + len(marker)
 
-    def capture(self, pattern):
+    def wait_for_either(self, first, second):
         deadline = time.monotonic() + 45
-        while not (match := pattern.search(self.screen)):
-            require(not self.child.stdout.closed, "Missing private display")
+        while True:
+            window = self.screen[self.cursor :]
+            if first in window:
+                self.cursor = self.screen.index(first, self.cursor) + len(first)
+                return first
+            if second in window:
+                return second
+            require(not self.child.stdout.closed, "Role stopped before prompt")
             self.pump(deadline)
-        return match[1]
 
     def finish_role(self, deadline, benchmark):
         while not self.child.stdout.closed:
@@ -162,22 +176,24 @@ def exercise(args, root):
             for name in ("host.json", "client.json"):
                 require(not os.path.lexists(args.reports / name), "Existing report")
             root = args.reports
-        stage = "host invitation"
+        stage = "host code"
         with ExitStack() as stack:
             host_options = options + (["--client", LOCAL] if args.benchmark else [])
             host = stack.enter_context(role("host", root, host_options))
-            host.wait_for(b"Type ready to issue")
-            stage = "client invitation"
+            host.wait_for(b"Type ready to show a pairing code")
+            stage = "client code"
             client = stack.enter_context(role("client", root, [*options, "--host", LOCAL]))
-            client.wait_for(b"Enter the invitation (input hidden) ")
+            client.wait_for(CODE_PROMPT)
             host.enter(b"ready")
-            token = host.capture(TOKEN)
-            client.enter(token)
+            code, address = host.offer()
+            client.enter(code, hidden=False)
             stage = "pairing comparison"
+            if client.wait_for_either(NOT_FOUND_PROMPT, COMPARE_PROMPT) == NOT_FOUND_PROMPT:
+                client.enter(address, hidden=False)
             first, second = host.comparison(), client.comparison()
             require(first == second, "Comparison mismatch")
-            host.enter(second)
-            client.enter(first)
+            host.enter(b"match", hidden=False)
+            client.enter(b"match", hidden=False)
             if args.relay:
                 stage = "client move"
                 client.wait_for(b"Move this computer")
@@ -228,18 +244,15 @@ def exercise(args, root):
             )
             require(re.fullmatch("[0-9a-f]{16}", server["run_id"]), "Invalid run ID")
             require(server["run_id"] == guest["run_id"], "Mismatched reports")
+            require(len(CODE_LINE.findall(host.screen)) == 1, "Expected one pairing code")
             for display in (host, client):
+                require(COMPARE_HEADER in display.screen, "Missing comparison prompt")
+                combined = a + b + display.redirected
                 require(
-                    len(COMPARISON.findall(display.screen)) == 1,
-                    "Unexpected comparison",
+                    not leaked(combined, codes=(code,), words=first, addresses=(address,))
+                    and b"https://" not in combined,
+                    "Private output escaped",
                 )
-                require(display.screen.count(first) == 1, "Comparison input echoed")
-                for value in (token, first, b"127.0.0.1", b"https://"):
-                    require(
-                        value not in a + b + display.redirected,
-                        "Private output escaped",
-                    )
-            require(token not in client.screen, "Input echoed")
             return "below_threshold" in (server["status"], guest["status"])
     except (Exception, KeyboardInterrupt, SystemExit):  # noqa: BLE001
         # Exceptions and child command lines can include private values.

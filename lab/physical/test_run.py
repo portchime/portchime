@@ -525,7 +525,7 @@ class OperatorTests(unittest.TestCase):
             patch.object(run.termios, "tcgetattr", side_effect=[echo, [0] * 4, echo]),
             patch.object(run.time, "monotonic", side_effect=[0, 240, 241]),
         ):
-            run.wait_for_input([], Mock(), report, run.IO, pairing_command=False, approving=False)
+            run.wait_for_input([], Mock(), report, run.IO, pairing_command=False)
         self.assertEqual(report.data["timing_s"]["preflight"], {"operator": 240, "local": 1})
 
     def report(self, role):
@@ -550,8 +550,8 @@ class OperatorTests(unittest.TestCase):
             actions.append(cmd[1:3])
             if cmd[1] == "status":
                 return b"No paired devices."
-            if cmd[2] == "approve" and actions.count(("pair", "approve")) == 1:
-                raise run.CheckFailed("invitation_expired")
+            if cmd[2] == "invite" and actions.count(("pair", "invite")) == 1:
+                raise run.CheckFailed("code_expired")
 
         def prepare(record):
             record.record("operator", 300)
@@ -559,11 +559,11 @@ class OperatorTests(unittest.TestCase):
 
         with patch.object(run, "ready", prepare), patch.object(run, "cli", issue):
             run.pair_devices(args, report)
-        attempt = ["ready", ("pair", "invite"), ("pair", "approve")]
+        attempt = ["ready", ("pair", "invite")]
         self.assertEqual(actions, [*attempt, ("status",), *attempt])
         self.assertEqual(
             [a["outcome"] for a in report.data["pairing_attempts"]],
-            ["invitation_expired", "paired"],
+            ["code_expired", "paired"],
         )
         self.assertEqual(report.data["timing_s"]["pairing"]["operator"], 600)
 
@@ -576,7 +576,7 @@ class OperatorTests(unittest.TestCase):
                 run,
                 "cli",
                 side_effect=[
-                    run.CheckFailed("invitation_expired"),
+                    run.CheckFailed("code_expired"),
                     run.CheckFailed("pairing_unconfirmed"),
                 ],
             ) as join,
@@ -733,7 +733,8 @@ class OperatorTests(unittest.TestCase):
             [],
             1,
             b"",
-            b"invitation expired while waiting for completion. The host save is unconfirmed. private-marker",
+            b"error: the connection was lost after you approved. Nothing was saved here, "
+            b"but the other device may have saved this one. private-marker",
         )
         with (
             patch("builtins.open", return_value=io.BytesIO()),
@@ -753,7 +754,7 @@ class OperatorTests(unittest.TestCase):
             Path("client").mkdir()
             with closing(run.sqlite3.connect("client/host.sqlite")) as db:
                 db.executescript("""
-                    PRAGMA user_version = 4;
+                    PRAGMA user_version = 5;
                     CREATE TABLE peers (label TEXT);
                     CREATE TABLE confirmed_peers (label TEXT);
                 """)
@@ -764,7 +765,7 @@ class OperatorTests(unittest.TestCase):
                 db.execute("INSERT INTO confirmed_peers VALUES ('private-marker')")
                 db.commit()
                 self.assertEqual(run.local_save("client"), "saved")
-                db.execute("PRAGMA user_version = 3")
+                db.execute("PRAGMA user_version = 4")
                 self.assertEqual(run.local_save("client"), "unknown")
 
     def test_terminal_hangup_preserves_final_status_on_both_roles(self):
@@ -923,7 +924,7 @@ else:
                 patch.object(run.termios, "tcgetattr", return_value=[0, 0, 0, run.termios.ECHO]),
                 self.assertRaises(KeyboardInterrupt),
             ):
-                run.wait_for_input([], Mock(), report, run.IO, pairing_command=True, approving=True)
+                run.wait_for_input([], Mock(), report, run.IO, pairing_command=True)
             child.send_signal.assert_called_once_with(run.signal.SIGINT)
             child.communicate.assert_called_with(timeout=1)
             self.assertEqual(child.kill.called, stuck)
@@ -946,20 +947,19 @@ else:
             run.retained_denial(child, None)
         self.assertEqual(run.failure_code(error, "unpair"), "command_timeout")
 
-    def test_invitation_typo_requires_fresh_hidden_input(self):
+    def test_wrong_code_reissues_without_passing_code_or_host_flag(self):
         args, report = self.report("client")
         with (
-            patch.object(run, "local_save", return_value="not_created"),
-            patch.object(
-                run, "cli", side_effect=[run.CheckFailed("check_invitation_and_address"), b""]
-            ) as command,
+            patch.object(run, "local_save", return_value="not_saved"),
+            patch.object(run, "cli", side_effect=[run.CheckFailed("wrong_code"), b""]) as command,
         ):
             run.pair_devices(args, report)
         self.assertEqual(command.call_count, 2)
         for invocation in command.call_args_list:
-            self.assertEqual(invocation.args[1:3], ("pair", "join"))
-            self.assertIn("--host", invocation.args)
-        self.assertEqual(report.data["pairing_attempts"][0]["local_save"], "not_created")
+            self.assertEqual(invocation.args[1:4], ("pair", "join", "laptop"))
+            self.assertNotIn("--host", invocation.args)
+            self.assertNotIn("--address", invocation.args)
+        self.assertEqual(report.data["pairing_attempts"][0]["local_save"], "not_saved")
         self.assertEqual(report.data["grant_poll_failures"], {})
 
     def test_rehearsal_keeps_only_redacted_failure_and_never_overwrites(self):
