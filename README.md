@@ -82,11 +82,18 @@ Pairing needs both Macs on the same network, because the two Macs connect direct
    portchime host setup
    ```
 
-4. Start the host and leave it running in this terminal. `en0` is usually Wi-Fi or the primary Ethernet port (use `en1` if the Mac uses another adapter). Note the `Host IP` line, because the client needs that address in Step 3. If macOS asks whether Portchime can accept incoming connections, allow it so that the client can reach the host.
+4. Find the host's IP address on the local network. `en0` is usually Wi-Fi.
 
    ```sh
    HOST_IP=$(ipconfig getifaddr en0)
    echo "Host IP: $HOST_IP"
+   ```
+
+   If `Host IP:` is empty (for example, on a Mac using Ethernet or a USB adapter), open **System Settings > Network**, select the active connection, click **Details...**, and set `HOST_IP` to the **IP address** shown there (such as `HOST_IP=192.168.1.10`). Note the address, because the client needs it in Step 3.
+
+5. Start the host and leave it running in this terminal. If macOS asks whether Portchime can accept incoming connections, allow it so that the client can reach the host.
+
+   ```sh
    portchime host run --session "$HOST_IP:43773"
    ```
 
@@ -118,7 +125,7 @@ Pairing tells each Mac which device to trust from then on. The host shows a ten-
    portchime pair join studio --create-profile
    ```
 
-   If macOS asks whether the terminal app can find devices on local networks, allow it. If the client has more than one suitable network (such as Wi-Fi and a VPN), Portchime asks which one to use.
+   If macOS asks whether the terminal app can find devices on local networks, allow it. If the client has more than one suitable network (such as Wi-Fi and Ethernet), Portchime asks which one to use.
 
    Type the ten-digit code shown on the host screen at the prompt (spaces are optional). The digits stay visible while typing so that typos are easy to spot. If a typo fails the check digit, Portchime asks for the digits again without using up an attempt.
 
@@ -161,7 +168,7 @@ Both terminals finish with `Paired with laptop. Nothing is shared yet.` on the h
    portchime grant laptop code
    ```
 
-2. **On the client**, set `HOST_IP` to the address printed in Step 1 on the host (replace `192.168.1.10` with that IP), list the services the host has granted, and open one on a local port. The first word on each line of the list is the service name.
+2. **On the client**, set `HOST_IP` to the address noted in Step 1 on the host (replace `192.168.1.10` with that IP), list the services the host has granted, and open one on a local port. If `ipconfig getifaddr en0` prints nothing for `CLIENT_IP`, look up the client's IP address in **System Settings > Network** and set `CLIENT_IP` manually (such as `CLIENT_IP=192.168.1.11`). The first word on each line of the list is the service name.
 
    ```sh
    HOST_IP=192.168.1.10
@@ -185,7 +192,7 @@ A relay is a server that both Macs connect to when neither can reach the other d
 
    ```sh
    portchime host stop
-   HOST_IP=$(ipconfig getifaddr en0)
+   HOST_IP=${HOST_IP:-$(ipconfig getifaddr en0)}
    portchime host run --session "$HOST_IP:43773" --relay https://use1-1.relay.n0.iroh.link./
    ```
 

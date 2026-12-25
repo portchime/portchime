@@ -32,14 +32,15 @@ COMPARE_HEADER = b"Compare all three words, in this order, with the other screen
 COMPARE_PROMPT = (
     b'Type "match" only if they are the same on both screens. Press Enter to cancel: '
 )
+RETRY_MATCH_PROMPT = b'Type "match", or press Enter to cancel: '
 WAITING_OTHER = b"Approved here. Waiting for the other device..."
 
 WRONG_CODE_ERROR = (
-    b"the code did not match. Nothing was saved. Run pair invite again for a new code"
+    b"the code did not match. Nothing was saved. Start again with a new code"
 )
 CANCELLED_LOCAL = b"cancelled. Nothing was saved"
 CANCELLED_REMOTE = b"the other device cancelled. Nothing was saved"
-EXPIRED_ERROR = b"the code expired. Nothing was saved. Run pair invite again for a new code"
+EXPIRED_ERROR = b"the code expired. Nothing was saved. Start again with a new code"
 LIMIT_ERROR = re.compile(
     rb"three codes were used in the last 15 minutes\. Try again at \d{2}:\d{2}"
 )
@@ -456,11 +457,13 @@ def ceremony(
 
             if scenario == "mismatch":
                 guest.enter(b"different", hidden=False)
+                guest.wait_for(RETRY_MATCH_PROMPT)
+                guest.enter(b"", hidden=False)
                 guest_result = guest.finish(False, **secrets)
                 owner_result = owner.finish(False, **secrets)
                 require(
                     CANCELLED_LOCAL in guest_result and CANCELLED_REMOTE in owner_result,
-                    "Non-match cancellation misreported",
+                    "Non-match re-prompt or cancellation misreported",
                 )
                 return
 
