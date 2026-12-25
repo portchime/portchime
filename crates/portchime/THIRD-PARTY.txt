@@ -240,6 +240,13 @@ Additional notices and the Apache license follow.
 [macOS] zerotrie - Unicode-3.0
 [macOS] zerovec - Unicode-3.0
 
+Pairing Words
+
+Portchime uses a filtered and reordered selection of 2,048 words from
+the Electronic Frontier Foundation's long word list (CC BY 4.0).
+https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+https://creativecommons.org/licenses/by/4.0/
+
 atomic-waker - LICENSE-THIRD-PARTY
 futures-lite - LICENSE-THIRD-PARTY
 

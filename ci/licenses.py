@@ -118,6 +118,13 @@ def notices(versions):
             text = file.read_text(encoding="utf-8").rstrip()
             label = file.relative_to(root) if root in file.parents else file.name
             sections.setdefault(text, []).append(f"{crate} - {label}")
+    lines.extend([
+        "", "Pairing Words", "",
+        "Portchime uses a filtered and reordered selection of 2,048 words from",
+        "the Electronic Frontier Foundation's long word list (CC BY 4.0).",
+        "https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt",
+        "https://creativecommons.org/licenses/by/4.0/",
+    ])
     for text, sources in sections.items():
         lines.extend(["", *sources, "", text])
     return "\n".join(lines) + "\n"
