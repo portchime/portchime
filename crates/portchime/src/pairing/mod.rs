@@ -594,76 +594,84 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn only_silence_is_worth_another_try() {
-        let key = SecretKey::generate();
-        let offer = |address| Offer {
-            listing: Listing {
-                number: *b"074",
-                id: [1; 16],
-                expiry: 0,
-                key: *key.public().as_bytes(),
-            },
-            address,
+    fn offer(host: EndpointId, address: SocketAddr) -> Offer {
+        let listing = Listing {
+            number: *b"074",
+            id: [1; 16],
+            expiry: 0,
+            key: *host.as_bytes(),
         };
-        let patience = Duration::from_secs;
+        Offer { listing, address }
+    }
 
-        let answers_late = async {
-            let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
-            let socket = UdpSocket::bind(LOCAL).await.unwrap();
-            let offer = offer(socket.local_addr().unwrap());
-            let mut person = Person::new(300);
-            let relay = relay(socket, host.address(), person.allow.subscribe());
-            let reached = reach(LOCAL.ip(), &offer, patience(60), &mut person);
-            let both = async { tokio::join!(reached, host.accept()) };
-            tokio::select! {
-                (reached, accepted) = both => {
-                    let (local, client, _connection) = reached.ok().unwrap();
-                    assert!(accepted.unwrap().remote_id() == local);
-                    client.close().await;
-                }
-                () = relay => {}
+    /// Joins a host that never answers. Returns how that ended, how often the
+    /// operator heard about it, and the number of tries.
+    async fn ignored(patience: u64, mut person: Person) -> (Option<Ending>, usize, usize) {
+        let socket = UdpSocket::bind(LOCAL).await.unwrap();
+        let offer = offer(SecretKey::generate().public(), socket.local_addr().unwrap());
+        // Every try uses a new port.
+        let mut ports = HashSet::new();
+        let receives = async {
+            loop {
+                ports.insert(socket.recv_from(&mut [0; 2048]).await.unwrap().1);
             }
-            assert_eq!(person.told, 1);
         };
-        let never_answers = async |limit, ending, told| {
-            let socket = UdpSocket::bind(LOCAL).await.unwrap();
-            let offer = offer(socket.local_addr().unwrap());
-            let mut person = Person::new(300);
-            // Every try uses a new port.
-            let mut ports = HashSet::new();
-            let receives = async {
-                loop {
-                    ports.insert(socket.recv_from(&mut [0; 2048]).await.unwrap().1);
-                }
-            };
-            tokio::select! {
-                reached = reach(LOCAL.ip(), &offer, patience(limit), &mut person) => {
-                    assert_eq!(reached.err(), Some(ending));
-                }
-                () = receives => {}
-            }
-            assert_eq!(person.told, told);
-            ports.len()
+        let patience = Duration::from_secs(patience);
+        let ending = tokio::select! {
+            reached = reach(LOCAL.ip(), &offer, patience, &mut person) => reached.err(),
+            () = receives => unreachable!(),
         };
+        (ending, person.told, ports.len())
+    }
+
+    #[tokio::test]
+    async fn a_silent_host_is_tried_again_until_it_answers() {
+        let key = SecretKey::generate();
+        let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+        let socket = UdpSocket::bind(LOCAL).await.unwrap();
+        let offer = offer(key.public(), socket.local_addr().unwrap());
+        let mut person = Person::new(300);
+        tokio::spawn(relay(socket, host.address(), person.allow.subscribe()));
+        let accepts = tokio::spawn(async move { host.accept().await.map(|c| (c, host)) });
+        let patience = Duration::from_secs(60);
+        let reached = reach(LOCAL.ip(), &offer, patience, &mut person).await;
+        let (local, client, _connection) = reached.ok().unwrap();
+        let (accepted, _host) = accepts.await.unwrap().ok().unwrap();
+        assert!(accepted.remote_id() == local);
+        assert_eq!(person.told, 1);
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_answers_ends_the_attempt_once_the_time_is_up() {
         // A try takes about ten seconds, so there are three in this time. A slow
         // computer can lose one of them.
-        let patient = async { assert!(never_answers(25, Ending::NoAnswer, 1).await > 1) };
-        let single = async { assert_eq!(never_answers(0, Ending::Lost, 0).await, 1) };
-        let gives_up = async {
-            let socket = UdpSocket::bind(LOCAL).await.unwrap();
-            let offer = offer(socket.local_addr().unwrap());
-            let reached = reach(LOCAL.ip(), &offer, patience(60), &mut Person::new(1)).await;
-            assert_eq!(reached.err(), Some(Ending::Cancelled));
-        };
-        let refuses = async {
-            let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
-            host.stop_accepting().await;
-            let (offer, mut person) = (offer(host.address()), Person::new(300));
-            let reached = reach(LOCAL.ip(), &offer, patience(60), &mut person).await;
-            assert_eq!((reached.err(), person.told), (Some(Ending::Lost), 0));
-        };
-        tokio::join!(answers_late, patient, single, gives_up, refuses);
+        let (ending, told, tries) = ignored(25, Person::new(300)).await;
+        assert_eq!((ending, told), (Some(Ending::NoAnswer), 1));
+        assert!(tries > 1);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_has_just_answered_gets_a_single_try() {
+        let ended = ignored(0, Person::new(300)).await;
+        assert_eq!(ended, (Some(Ending::Lost), 0, 1));
+    }
+
+    #[tokio::test]
+    async fn the_operator_can_give_up_on_a_silent_host() {
+        let ended = ignored(60, Person::new(1)).await;
+        assert_eq!(ended, (Some(Ending::Cancelled), 0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_refuses_is_not_tried_again() {
+        let key = SecretKey::generate();
+        let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+        host.stop_accepting().await;
+        let offer = offer(key.public(), host.address());
+        let mut person = Person::new(300);
+        let reached = reach(LOCAL.ip(), &offer, Duration::from_secs(60), &mut person).await;
+        assert_eq!((reached.err(), person.told), (Some(Ending::Lost), 0));
     }
 }
 

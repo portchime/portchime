@@ -218,7 +218,7 @@ mod tests {
         let Phase::Open(mut both, shares, confirmed) = *host.phase else {
             panic!()
         };
-        let nonce = [1; 32];
+        let nonce = **random().unwrap();
         // The commitment always matches, so only the key itself can be wrong.
         let mut check = |key: Key| {
             both.peer = commitment(&both.local.context, Role::J, &key, &nonce);
