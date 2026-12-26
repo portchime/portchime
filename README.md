@@ -164,7 +164,7 @@ The host finishes with `Paired with laptop. Nothing is shared yet.` and the clie
 
 **If only one Mac saved the other one** (for example, because the connection was lost at the last moment), one of the screens says so. Run both commands again with the same names. This adds the missing side and leaves everything that is already shared as it is.
 
-Note that macOS does not ask for permission to use the local network when Portchime runs in Terminal. For other terminal apps, it may ask on either Mac, or Portchime reports that macOS does not allow it. In that case, turn on the app that runs `portchime host run` or `portchime pair join` under **System Settings > Privacy & Security > Local Network**, and run the command again.
+Note that macOS does not ask for permission to use the local network when Portchime runs in Terminal. Other terminal apps need it once on each Mac, so macOS can ask on either one while they are pairing. Allow it, and pairing usually continues by itself within a few seconds. If the client has already given up, run `portchime pair join` again. The same code works for as long as the host is still waiting. If the app was refused earlier, macOS does not ask again. In that case, turn on the app that runs `portchime host run` or `portchime pair join` under **System Settings > Privacy & Security > Local Network**.
 
 ### 3. Grant and Open a Service
 

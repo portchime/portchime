@@ -18,6 +18,7 @@ fn pairing_endings_reach_the_corresponding_kotlin_failures() {
         (Ending::Expired, "Expired"),
         (Ending::Limit(1), "Limit"),
         (Ending::Lost, "Lost"),
+        (Ending::NoAnswer, "Lost"),
         (Ending::LostLate, "LostLate"),
         (Ending::Conflict, "Conflict"),
         (Ending::NotSaved, "NotSaved"),

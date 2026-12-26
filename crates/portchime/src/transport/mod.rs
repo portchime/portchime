@@ -11,7 +11,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::endpoint::{
+    ConnectError, ConnectingError, Connection, ConnectionError, QuicTransportConfig, presets,
+};
 use iroh::{EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr, Watcher};
 use iroh_relay::{RelayConfig, tls::CaTlsConfig};
 use noq::crypto::rustls::HandshakeData;
@@ -151,6 +153,22 @@ impl HandshakeBudget {
     }
 }
 
+// Whether nothing arrived until the connection gave up, which a pairing
+// connection does before the handshake limit. iroh drops packets that the system
+// refuses to send, so a block on this device looks like a silent peer.
+fn silent(error: &ConnectError) -> bool {
+    matches!(
+        error,
+        ConnectError::Connecting {
+            source: ConnectingError::ConnectionError {
+                source: ConnectionError::TimedOut,
+                ..
+            },
+            ..
+        }
+    )
+}
+
 // Call this on the runtime that ran the handshake, because iroh drives the
 // connection there.
 fn track(tracked: &std::sync::Mutex<JoinSet<()>>, connection: &Connection) {
@@ -282,7 +300,13 @@ impl Restricted {
         let mut handshake = JoinSet::new();
         let connect = async move {
             let connection = inner.connect(remote, &protocol).await;
-            let connection = connection.map_err(|_| Error::Handshake)?;
+            let connection = connection.map_err(|error| {
+                if silent(&error) {
+                    Error::TimedOut
+                } else {
+                    Error::Handshake
+                }
+            })?;
             track(&tracked, &connection);
             Ok(connection)
         };

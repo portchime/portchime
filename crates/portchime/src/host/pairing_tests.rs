@@ -30,6 +30,8 @@ const ADDRESS: &str =
 const MATCH: &str =
     "Type \"match\" only if they are the same on both screens. Press Enter to cancel: ";
 const APPROVED: &str = "Approved here. Waiting for the other device...";
+#[cfg(target_os = "macos")]
+const SILENT: &str = "The other Mac does not answer yet. If macOS asks for network access on either Mac, allow it. Press Control-C to cancel.";
 
 type StoredPeer = ([u8; 32], String);
 
@@ -1379,6 +1381,62 @@ async fn a_search_finds_the_host_without_an_address_on_macos() {
         host.approves().await;
         host.ends().await.unwrap();
         guest.ends().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The search can succeed while macOS still asks about the local network. After
+/// an answer from a typed address, there is nothing left to allow.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn only_a_host_from_the_search_gets_more_time_to_answer() {
+    timeout(LIMIT * 2, async {
+        let lab = Lab::new();
+        let other = Device::new(lab.root.path(), "other", Path::new(""));
+        let network = Network::with_address(IP).unwrap();
+        let socket = std::net::UdpSocket::bind(LOCAL).unwrap();
+        let (code, mut silent) = loop {
+            let code = Code::generate().unwrap();
+            let listing = Listing {
+                number: code.number(),
+                id: [9; 16],
+                expiry: 0,
+                key: *SecretKey::generate().public().as_bytes(),
+            };
+            let address = socket.local_addr().unwrap();
+            if code.number()[1] >= b'5'
+                && let Ok(started) = Announcement::start(&network, Offer { listing, address }).await
+            {
+                break (code, started);
+            }
+        };
+        let options = Join {
+            bind: Some(IP),
+            ..Join::default()
+        };
+        let mut found = join_as(&lab.client, "laptop", options);
+        let mut typed = join(&other, "laptop", silent.address());
+        let attempts = async {
+            for seat in [&mut found, &mut typed] {
+                seat.sees(CODE).await;
+                seat.types(&code.text());
+            }
+            assert_eq!((&mut typed.task).await.unwrap(), Err(Ending::Lost));
+            while let Some(shown) = typed.shown.recv().await {
+                assert_ne!(shown, SILENT);
+            }
+            found.sees(SILENT).await;
+            found.interrupts();
+            assert_eq!(found.ends().await, Err(Ending::Cancelled));
+        };
+        tokio::select! {
+            () = attempts => {}
+            _ = silent.serve() => unreachable!(),
+        }
+        for device in [&lab.client, &other] {
+            assert_eq!(device.attempts(), (0, 0));
+        }
     })
     .await
     .unwrap();

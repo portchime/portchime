@@ -10,7 +10,7 @@ pub(crate) fn pairing_failure(ending: Ending) -> &'static str {
         Ending::OtherCancelled => "OtherCancelled",
         Ending::Expired => "Expired",
         Ending::Limit(_) => "Limit",
-        Ending::Lost => "Lost",
+        Ending::Lost | Ending::NoAnswer => "Lost",
         Ending::LostLate => "LostLate",
         Ending::Conflict => "Conflict",
         Ending::NotSaved => "NotSaved",

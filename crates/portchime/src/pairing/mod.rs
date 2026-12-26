@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use iroh::{EndpointId, SecretKey};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use zeroize::Zeroizing;
 
 use crate::Result as Checked;
@@ -35,7 +35,7 @@ use crate::enrollment::discovery::{self, Offer};
 use crate::enrollment::exchange::{
     self, Approved, Channel, Comparison, EXPORTER, Exchange, Frame, MAX_PAYLOAD, Step,
 };
-use crate::transport::pairing::Client;
+use crate::transport::{self, pairing::Client};
 
 /// How long a code is valid, and how long the operators can compare the words
 /// after that.
@@ -54,6 +54,8 @@ type Result<T> = std::result::Result<T, Ending>;
 pub enum Ending {
     /// No host answered for this code.
     NotFound,
+    /// The search found a host, but that host never answered.
+    NoAnswer,
     /// More than one host answered for this code.
     Ambiguous,
     /// macOS does not allow this program to use the local network.
@@ -87,6 +89,7 @@ impl Ending {
     pub fn text(self, name: &str) -> String {
         match self {
             Self::NotFound => "could not find the other device. Nothing was saved".into(),
+            Self::NoAnswer => "could not connect to the other device. Nothing was saved. Check its screen. If it is still waiting, allow the terminal app on each Mac in System Settings, Privacy & Security, Local Network, and enter the same code again".into(),
             Self::Ambiguous => "more than one device uses this code. Nothing was saved. Start again with a new code".into(),
             Self::Blocked => "macOS does not let this terminal app use the local network. Allow it in System Settings, Privacy & Security, Local Network, and try again".into(),
             Self::WrongCode => "the code did not match. Nothing was saved. Start again with a new code".into(),
@@ -179,6 +182,10 @@ pub trait Operator: Send {
 
     /// Returns once the operator gives up. This can be dropped and called again.
     fn cancelled(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// Says that the host was found but does not answer yet. An attempt calls
+    /// this at most once.
+    fn unanswered(&mut self) {}
 }
 
 /// What this device remembers. Every change has to survive a restart by the time
@@ -402,23 +409,51 @@ async fn unless_cancelled<T>(
     }
 }
 
+/// Connects to the host that was found. If it is silent, this tries again until
+/// `patience` runs out, which is safe because only a claim uses up the code.
+///
+/// When a terminal app other than Terminal first uses the local network, macOS
+/// asks the operator and refuses packets from that app until it has an answer
+/// (Apple's technical note TN3179). This can happen on either device, and the
+/// joining one only sees a host that does not answer.
+async fn reach(
+    bind: IpAddr,
+    offer: &Offer,
+    patience: Duration,
+    operator: &mut impl Operator,
+) -> Result<(EndpointId, Client, Connection)> {
+    let host = EndpointId::from_bytes(&offer.listing.key).map_err(|_| Ending::Lost)?;
+    let started = Instant::now();
+    let mut told = false;
+    loop {
+        let key = SecretKey::generate();
+        let local = key.public();
+        let connect = Client::connect(key, (bind, 0).into(), host, offer.address);
+        match unless_cancelled(operator, async { Ok(connect.await) }).await? {
+            Ok((client, connection)) => return Ok((local, client, connection)),
+            Err(transport::Error::TimedOut) if started.elapsed() < patience => {}
+            Err(transport::Error::TimedOut) if told => return Err(Ending::NoAnswer),
+            // The host refused, or it fell silent right after it had answered.
+            Err(_) => return Err(Ending::Lost),
+        }
+        if !told {
+            operator.unanswered();
+            told = true;
+        }
+    }
+}
+
 /// Uses a code with the host that was found for it. Returns whether that host
 /// was already saved.
 async fn claim(
     identity: &SecretKey,
     bind: IpAddr,
-    code: Code,
-    offer: Offer,
-    window: Duration,
+    (code, offer): (Code, Offer),
+    (window, patience): (Duration, Duration),
     store: &mut impl Store,
     operator: &mut impl Operator,
 ) -> Result<bool> {
-    let key = SecretKey::generate();
-    let local = key.public();
-    let host = EndpointId::from_bytes(&offer.listing.key).map_err(|_| Ending::Lost)?;
-    let connect = Client::connect(key, (bind, 0).into(), host, offer.address);
-    let connect = async { connect.await.map_err(|_| Ending::Lost) };
-    let (client, connection) = unless_cancelled(operator, connect).await?;
+    let (local, client, connection) = reach(bind, &offer, patience, operator).await?;
     let open = async {
         let opened = timeout(STEP, connection.open_bi()).await;
         opened
@@ -491,7 +526,145 @@ pub async fn join_with_identity(
     let ask = async { Ok(discovery::ask(bind, code.number(), address).await?) };
     let offer = unless_cancelled(&mut operator, ask).await?;
     let (store, operator) = (&mut store, &mut operator);
-    claim(&identity, bind, code, offer, WINDOW, store, operator).await
+    // The host has just answered, so there is nothing to wait for.
+    let limits = (WINDOW, Duration::ZERO);
+    claim(&identity, bind, (code, offer), limits, store, operator).await
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod tests {
+    use std::collections::HashSet;
+
+    use tokio::net::UdpSocket;
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::enrollment::Listing;
+    use crate::transport::pairing::Listener;
+
+    const LOCAL: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+    /// Allows the local network once the command says that the host is silent.
+    struct Person {
+        told: usize,
+        allow: watch::Sender<bool>,
+        gives_up: Duration,
+    }
+
+    impl Person {
+        fn new(gives_up: u64) -> Self {
+            Self {
+                told: 0,
+                allow: watch::Sender::new(false),
+                gives_up: Duration::from_secs(gives_up),
+            }
+        }
+    }
+
+    impl Operator for Person {
+        async fn compare(&mut self, _: [&str; 3]) -> bool {
+            unreachable!()
+        }
+
+        async fn cancelled(&mut self) {
+            sleep(self.gives_up).await;
+        }
+
+        fn unanswered(&mut self) {
+            self.told += 1;
+            self.allow.send_replace(true);
+        }
+    }
+
+    /// Passes packets on between two devices, but loses all of them until they are
+    /// allowed.
+    async fn relay(socket: UdpSocket, host: SocketAddr, allowed: watch::Receiver<bool>) {
+        let (mut packet, mut guest) = (vec![0; 65536], None);
+        loop {
+            let (size, from) = socket.recv_from(&mut packet).await.unwrap();
+            let to = if from == host {
+                guest
+            } else {
+                guest = Some(from);
+                Some(host)
+            };
+            if let Some(to) = to.filter(|_| *allowed.borrow()) {
+                socket.send_to(&packet[..size], to).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_silence_is_worth_another_try() {
+        let key = SecretKey::generate();
+        let offer = |address| Offer {
+            listing: Listing {
+                number: *b"074",
+                id: [1; 16],
+                expiry: 0,
+                key: *key.public().as_bytes(),
+            },
+            address,
+        };
+        let patience = Duration::from_secs;
+
+        let answers_late = async {
+            let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+            let socket = UdpSocket::bind(LOCAL).await.unwrap();
+            let offer = offer(socket.local_addr().unwrap());
+            let mut person = Person::new(300);
+            let relay = relay(socket, host.address(), person.allow.subscribe());
+            let reached = reach(LOCAL.ip(), &offer, patience(60), &mut person);
+            let both = async { tokio::join!(reached, host.accept()) };
+            tokio::select! {
+                (reached, accepted) = both => {
+                    let (local, client, _connection) = reached.ok().unwrap();
+                    assert!(accepted.unwrap().remote_id() == local);
+                    client.close().await;
+                }
+                () = relay => {}
+            }
+            assert_eq!(person.told, 1);
+        };
+        let never_answers = async |limit, ending, told| {
+            let socket = UdpSocket::bind(LOCAL).await.unwrap();
+            let offer = offer(socket.local_addr().unwrap());
+            let mut person = Person::new(300);
+            // Every try uses a new port.
+            let mut ports = HashSet::new();
+            let receives = async {
+                loop {
+                    ports.insert(socket.recv_from(&mut [0; 2048]).await.unwrap().1);
+                }
+            };
+            tokio::select! {
+                reached = reach(LOCAL.ip(), &offer, patience(limit), &mut person) => {
+                    assert_eq!(reached.err(), Some(ending));
+                }
+                () = receives => {}
+            }
+            assert_eq!(person.told, told);
+            ports.len()
+        };
+        // A try takes about ten seconds, so there are three in this time. A slow
+        // computer can lose one of them.
+        let patient = async { assert!(never_answers(25, Ending::NoAnswer, 1).await > 1) };
+        let single = async { assert_eq!(never_answers(0, Ending::Lost, 0).await, 1) };
+        let gives_up = async {
+            let socket = UdpSocket::bind(LOCAL).await.unwrap();
+            let offer = offer(socket.local_addr().unwrap());
+            let reached = reach(LOCAL.ip(), &offer, patience(60), &mut Person::new(1)).await;
+            assert_eq!(reached.err(), Some(Ending::Cancelled));
+        };
+        let refuses = async {
+            let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+            host.stop_accepting().await;
+            let (offer, mut person) = (offer(host.address()), Person::new(300));
+            let reached = reach(LOCAL.ip(), &offer, patience(60), &mut person).await;
+            assert_eq!((reached.err(), person.told), (Some(Ending::Lost), 0));
+        };
+        tokio::join!(answers_late, patient, single, gives_up, refuses);
+    }
 }
 
 #[cfg(all(test, feature = "desktop", feature = "client"))]

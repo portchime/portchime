@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::time::Instant;
 
 use super::server::conflict;
 use super::*;
@@ -37,6 +36,9 @@ const CLOSING: Duration = Duration::from_secs(3);
 /// macOS asks about the local network only if the program that used it is still
 /// running (Apple's technical note TN3179).
 const LINGER: Duration = Duration::from_secs(6);
+/// How long to keep trying to reach a host that the search found. The operator
+/// may have to answer a question from macOS first, possibly on the other Mac.
+const REACH: Duration = Duration::from_secs(60);
 
 /// The terminal of a pairing command.
 pub trait Terminal: Send {
@@ -76,6 +78,10 @@ impl<T: Terminal> Operator for T {
 
     async fn cancelled(&mut self) {
         self.interrupted().await;
+    }
+
+    fn unanswered(&mut self) {
+        self.say("The other Mac does not answer yet. If macOS asks for network access on either Mac, allow it. Press Control-C to cancel.");
     }
 }
 
@@ -349,13 +355,15 @@ pub(crate) async fn run(
         }
         question = "That is not a valid code. Check the ten digits and enter them again: ";
     };
-    let (bind, offer) = locate(code.number(), network.as_ref(), options, terminal).await?;
-    let store = &mut store;
-    claim(&identity, bind, code, offer, window, store, terminal).await
+    let (bind, offer, patience) =
+        locate(code.number(), network.as_ref(), options, terminal).await?;
+    let (code, limits) = ((code, offer), (window, patience));
+    claim(&identity, bind, code, limits, &mut store, terminal).await
 }
 
 /// Finds the host that shows these digits, and asks for its address if the
 /// search does not. The code stays the same, because none of this uses it up.
+/// Also returns how long to keep trying to connect.
 async fn locate(
     number: [u8; 3],
     network: Option<&Network>,
@@ -363,7 +371,7 @@ async fn locate(
         bind, mut address, ..
     }: Join,
     terminal: &mut impl Terminal,
-) -> Result<(IpAddr, Offer)> {
+) -> Result<(IpAddr, Offer, Duration)> {
     terminal.say("Looking for the other Mac...");
     let started = Instant::now();
     let mut missed = false;
@@ -373,10 +381,13 @@ async fn locate(
                 (Some(address), _) => {
                     let bind = bind.or_else(|| crate::client::source(address));
                     let bind = bind.ok_or(discovery::Error::Network)?;
-                    Ok((bind, discovery::ask(bind, number, address).await?))
+                    let offer = discovery::ask(bind, number, address).await?;
+                    // The answer shows that macOS blocks neither device.
+                    Ok((bind, offer, Duration::ZERO))
                 }
                 (None, Some(network)) => {
-                    Ok((network.address, discovery::find(network, number).await?))
+                    let offer = discovery::find(network, number).await?;
+                    Ok((network.address, offer, REACH))
                 }
                 (None, None) => Err(discovery::Error::Unsupported),
             }
