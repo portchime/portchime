@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.7](https://github.com/portchime/portchime/compare/v0.1.0-alpha.6...v0.1.0-alpha.7) - 2026-12-26
+
+### Added
+
+- *(pairing)* [**breaking**] pair with a ten-digit code and three words ([#49](https://github.com/portchime/portchime/pull/49))
+
+### Other
+
+- *(relay)* keep a host's port free until it starts again ([#53](https://github.com/portchime/portchime/pull/53))
+- *(deps)* bump base64 from 0.22.1 to 0.23.1 ([#40](https://github.com/portchime/portchime/pull/40))
+- take the Rust version from the toolchain file ([#48](https://github.com/portchime/portchime/pull/48))
+
 ### Breaking Changes
 
 - **Pairing now uses a ten-digit code and three words instead of an invitation.** Run `portchime pair invite <device>` on the host and `portchime pair join <host>` on the client, and approve on both screens. The commands `pair approve` and `pair cancel` and the `--host` and `--label` options are gone. Both devices need this version to pair with each other, including the Android app.
