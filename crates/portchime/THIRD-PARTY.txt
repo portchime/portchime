@@ -40,6 +40,7 @@ Additional notices and the Apache license follow.
 [Linux] core_detect - MIT/Apache-2.0
 [macOS] cpubits - MIT OR Apache-2.0
 [macOS] cpufeatures - MIT OR Apache-2.0
+[macOS] crypto-bigint - Apache-2.0 OR MIT
 [macOS] crypto-common - MIT OR Apache-2.0
 [macOS] ctr - MIT OR Apache-2.0
 [macOS] ctutils - Apache-2.0 OR MIT
@@ -55,6 +56,7 @@ Additional notices and the Apache license follow.
 [macOS] ed25519 - Apache-2.0 OR MIT
 [macOS] ed25519-compact - MIT
 [macOS] ed25519-dalek - BSD-3-Clause
+[macOS] elliptic-curve - Apache-2.0 OR MIT
 [Linux, macOS] encoding_rs - (Apache-2.0 OR MIT) AND BSD-3-Clause
 [Linux, macOS] encoding_rs_io - MIT OR Apache-2.0
 [macOS] equivalent - Apache-2.0 OR MIT
@@ -62,6 +64,7 @@ Additional notices and the Apache license follow.
 [macOS] fallible-iterator - MIT/Apache-2.0
 [macOS] fallible-streaming-iterator - MIT/Apache-2.0
 [macOS] fastrand - Apache-2.0 OR MIT
+[macOS] ff - MIT/Apache-2.0
 [macOS] fixedbitset - MIT OR Apache-2.0
 [macOS] fnv - Apache-2.0 / MIT
 [macOS] foldhash - Zlib
@@ -77,8 +80,12 @@ Additional notices and the Apache license follow.
 [macOS] getrandom v0.4 - MIT OR Apache-2.0
 [macOS] ghash - Apache-2.0 OR MIT
 [Linux, macOS] granit-parser - MIT OR Apache-2.0
+[macOS] group - MIT/Apache-2.0
 [macOS] h2 - MIT
+[macOS] hash2curve - Apache-2.0 OR MIT
 [macOS] hashbrown v0.17 - MIT OR Apache-2.0
+[macOS] hkdf - MIT OR Apache-2.0
+[macOS] hmac - MIT OR Apache-2.0
 [macOS] http - MIT OR Apache-2.0
 [macOS] http-body - MIT
 [macOS] http-body-util - MIT
@@ -136,8 +143,13 @@ Additional notices and the Apache license follow.
 [macOS] objc2-encode - MIT
 [macOS] objc2-system-configuration - Zlib OR Apache-2.0 OR MIT
 [macOS] once_cell - MIT OR Apache-2.0
+[macOS] p256 - Apache-2.0 OR MIT
+[macOS] pakery-core - MIT OR Apache-2.0
+[macOS] pakery-crypto - MIT OR Apache-2.0
+[macOS] pakery-spake2 - MIT OR Apache-2.0
 [macOS] papaya - MIT
 [macOS] parking - Apache-2.0 OR MIT
+[macOS] pbkdf2 - MIT OR Apache-2.0
 [macOS] pem-rfc7468 - Apache-2.0 OR MIT
 [macOS] percent-encoding - MIT OR Apache-2.0
 [macOS] pin-project - Apache-2.0 OR MIT
@@ -149,6 +161,8 @@ Additional notices and the Apache license follow.
 [macOS] postcard - MIT OR Apache-2.0
 [macOS] potential_utf - Unicode-3.0
 [macOS] powerfmt - MIT OR Apache-2.0
+[macOS] primefield - Apache-2.0 OR MIT
+[macOS] primeorder - Apache-2.0 OR MIT
 [macOS] qrcode - MIT OR Apache-2.0
 [macOS] quick-xml - MIT
 [macOS] rand - MIT OR Apache-2.0
@@ -162,7 +176,10 @@ Additional notices and the Apache license follow.
 [macOS] rustls-platform-verifier - MIT OR Apache-2.0
 [macOS] rustls-webpki - ISC
 [macOS] ryu - Apache-2.0 OR BSL-1.0
+[macOS] salsa20 - MIT OR Apache-2.0
 [Linux, macOS] scopeguard - MIT OR Apache-2.0
+[macOS] scrypt - MIT OR Apache-2.0
+[macOS] sec1 - Apache-2.0 OR MIT
 [macOS] security-framework - MIT OR Apache-2.0
 [macOS] security-framework-sys - MIT OR Apache-2.0
 [macOS] seize - MIT
@@ -215,12 +232,20 @@ Additional notices and the Apache license follow.
 [macOS] utf_types - Apache-2.0 OR MIT
 [macOS] want - MIT
 [macOS] webpki-roots - CDLA-Permissive-2.0
+[macOS] wnaf - Apache-2.0 OR MIT
 [macOS] writeable - Unicode-3.0
 [macOS] yoke - Unicode-3.0
 [macOS] zerofrom - Unicode-3.0
 [macOS] zeroize - Apache-2.0 OR MIT
 [macOS] zerotrie - Unicode-3.0
 [macOS] zerovec - Unicode-3.0
+
+Pairing Words
+
+Portchime uses a filtered and reordered selection of 2,048 words from
+the Electronic Frontier Foundation's long word list (CC BY 4.0).
+https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+https://creativecommons.org/licenses/by/4.0/
 
 atomic-waker - LICENSE-THIRD-PARTY
 futures-lite - LICENSE-THIRD-PARTY
@@ -1196,6 +1221,23 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+group - COPYRIGHT
+
+Copyrights in the "group" library are retained by their contributors. No
+copyright assignment is required to contribute to the "group" library.
+
+The "group" library is licensed under either of
+
+ * Apache License, Version 2.0, (see ./LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0)
+ * MIT license (see ./LICENSE-MIT or http://opensource.org/licenses/MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
 
 h2 - LICENSE
 

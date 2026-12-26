@@ -1,6 +1,6 @@
-//! Restricted transport for pinned sessions and one-use invitations.
+//! Restricted transport for pinned sessions and single pairing attempts.
 
-#[cfg(any(feature = "host", feature = "client"))]
+#[cfg(feature = "pairing")]
 pub(crate) mod pairing;
 #[cfg(feature = "relay-tests")]
 #[doc(hidden)]
@@ -11,7 +11,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, QuicTransportConfig, presets};
+use iroh::endpoint::{
+    ConnectError, ConnectingError, Connection, ConnectionError, QuicTransportConfig, presets,
+};
 use iroh::{EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr, Watcher};
 use iroh_relay::{RelayConfig, tls::CaTlsConfig};
 use noq::crypto::rustls::HandshakeData;
@@ -97,9 +99,9 @@ pub struct Endpoint {
 
 enum Purpose {
     Session(CaTlsConfig),
-    #[cfg(feature = "host")]
+    #[cfg(feature = "desktop")]
     PairingHost,
-    #[cfg(any(feature = "host", feature = "client"))]
+    #[cfg(feature = "pairing")]
     PairingClient,
 }
 
@@ -134,7 +136,7 @@ pub(crate) fn valid_relay(relay: &iroh::RelayUrl) -> bool {
         && relay.fragment().is_none()
 }
 
-// A burst can delay new handshakes but cannot terminate an invitation or
+// A burst can delay new handshakes but cannot use up a pairing code or
 // cancel a claim. Keep polling work already admitted during the refill wait.
 struct HandshakeBudget {
     remaining: usize,
@@ -149,6 +151,22 @@ impl HandshakeBudget {
             self.refill = tokio::time::Instant::now() + Duration::from_secs(1);
         }
     }
+}
+
+// Whether nothing arrived until the connection gave up, which a pairing
+// connection does before the handshake limit. iroh drops packets that the system
+// refuses to send, so a block on this device looks like a silent peer.
+fn silent(error: &ConnectError) -> bool {
+    matches!(
+        error,
+        ConnectError::Connecting {
+            source: ConnectingError::ConnectionError {
+                source: ConnectionError::TimedOut,
+                ..
+            },
+            ..
+        }
+    )
 }
 
 // Call this on the runtime that ran the handshake, because iroh drives the
@@ -178,7 +196,7 @@ impl Restricted {
         // A caller can drop the runtime before a queued refusal reaches the
         // network. Bound that silent interval without timing out a comparison
         // while both devices are alive and waiting for operator input.
-        #[cfg(any(feature = "host", feature = "client"))]
+        #[cfg(feature = "pairing")]
         let transport = match purpose {
             Purpose::Session(_) => transport,
             _ => transport
@@ -188,9 +206,9 @@ impl Restricted {
         };
         let (alpns, roots) = match purpose {
             Purpose::Session(roots) => (vec![SESSION.to_vec()], roots),
-            #[cfg(feature = "host")]
+            #[cfg(feature = "desktop")]
             Purpose::PairingHost => (vec![pairing::ALPN.to_vec()], CaTlsConfig::default()),
-            #[cfg(any(feature = "host", feature = "client"))]
+            #[cfg(feature = "pairing")]
             Purpose::PairingClient => (vec![], CaTlsConfig::default()),
         };
         let transport = transport.build();
@@ -282,7 +300,13 @@ impl Restricted {
         let mut handshake = JoinSet::new();
         let connect = async move {
             let connection = inner.connect(remote, &protocol).await;
-            let connection = connection.map_err(|_| Error::Handshake)?;
+            let connection = connection.map_err(|error| {
+                if silent(&error) {
+                    Error::TimedOut
+                } else {
+                    Error::Handshake
+                }
+            })?;
             track(&tracked, &connection);
             Ok(connection)
         };
@@ -444,8 +468,8 @@ impl Sessions {
     }
 }
 
-// A synthetic pin exercises bidirectional use without treating a v1
-// confirmation as evidence for a new kind of client session.
+// A synthetic pin exercises bidirectional use without treating a saved
+// pairing as evidence for a new kind of client session.
 #[cfg(all(test, feature = "desktop"))]
 #[derive(Clone)]
 pub(crate) struct SessionClient(std::sync::Weak<Restricted>);
@@ -669,7 +693,7 @@ mod tests {
             verify(peer, SecretKey::generate().public(), hybrid, SESSION),
             Err(Error::WrongPeer)
         );
-        for protocol in [b"".as_slice(), b"portchime/session/2", b"portchime/pair/1"] {
+        for protocol in [b"".as_slice(), b"portchime/session/2", b"portchime/pair/2"] {
             assert_eq!(
                 verify(peer, peer, hybrid, protocol),
                 Err(Error::WrongProtocol)

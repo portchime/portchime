@@ -1,545 +1,827 @@
-//! Pair two protected profiles without sharing either service catalog.
+//! Runs one attempt to pair two devices. Pairing saves a key and a name on both
+//! of them and shares nothing.
+//!
+//! Both devices use the code in this file from the claim to the saved result.
+//! `server` adds what only the host does, and `profile` the commands and
+//! questions of a computer. The phone calls `join_with_identity`.
+//!
+//! The host sends its approval only after both operators have approved and it
+//! has saved the other device. The joining device needs that approval before it
+//! can save, so until then an attempt that ends has saved nothing anywhere.
 
-#[cfg(feature = "host")]
+#[cfg(feature = "desktop")]
 mod profile;
-#[cfg(all(feature = "host", target_os = "macos"))]
-pub use profile::join_with_keychain_prompt;
-#[cfg(feature = "host")]
-use profile::*;
-#[cfg(feature = "host")]
-pub use profile::{approve, cancel, invite, join};
-#[cfg(feature = "host")]
+#[cfg(feature = "desktop")]
 mod server;
-#[cfg(feature = "host")]
+#[cfg(all(test, feature = "desktop"))]
+pub(crate) use profile::run as join_with;
+#[cfg(feature = "desktop")]
+pub use profile::{Join, Terminal, invite, join};
+#[cfg(feature = "desktop")]
 pub(crate) use server::Server;
 
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
-#[cfg(feature = "host")]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(feature = "host")]
-use tokio::net::UnixStream as Admin;
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use iroh::{EndpointId, SecretKey};
+use tokio::time::{Instant, sleep, timeout};
+use zeroize::Zeroizing;
 
-use crate::protocol::pairing::*;
-use crate::state::{PEER_CONFLICT, Result};
-use crate::transport::pairing::Client;
+use crate::Result as Checked;
+use crate::enrollment::code::Code;
+use crate::enrollment::discovery::{self, Offer};
+use crate::enrollment::exchange::{
+    self, Approved, Channel, Comparison, EXPORTER, Exchange, Frame, MAX_PAYLOAD, Step,
+};
+use crate::transport::{self, pairing::Client};
 
-const CLIENT_STORAGE: &str = "pairing incomplete. The host saved this device, but the client could not save the host. Check client storage and retry with the same profiles and labels";
-const INCOMPLETE: &str = "pairing incomplete. The host save is unconfirmed. Check the host and retry with a fresh invitation and the same profiles and labels";
-const UNREACHABLE: &str = "invitation not accepted. Could not verify or reach the host. Check the address and whether the invitation is still pending";
-const CLAIM_REJECTED: &str = "invitation not accepted. Check the invitation with the host";
-const CLIENT_EXPIRED: &str = "invitation expired while waiting for completion. The host save is unconfirmed. Check the host before retrying with the same profiles and labels";
-const CLAIM_WAIT: Duration = Duration::from_secs(5);
+/// How long a code is valid, and how long the operators can compare the words
+/// after that.
+const WINDOW: Duration = Duration::from_secs(300);
+/// How long the other device may take for a step that needs no operator.
+const STEP: Duration = Duration::from_secs(5);
+/// How long to wait for the other device to say that it saved this one.
+const CONFIRM: Duration = Duration::from_secs(3);
+/// What remains of that once the operator has given up or the host is stopping.
+const GRACE: Duration = Duration::from_millis(250);
 
-fn validate(label: &str) -> Result<()> {
-    if !(1..=32).contains(&label.len())
-        || !label
+type Result<T> = std::result::Result<T, Ending>;
+
+/// Why an attempt did not pair both devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// No host answered for this code.
+    NotFound,
+    /// The search found a host, but that host never answered.
+    NoAnswer,
+    /// More than one host answered for this code.
+    Ambiguous,
+    /// macOS does not allow this program to use the local network.
+    Blocked,
+    WrongCode,
+    Cancelled,
+    /// The operator cancelled after approving, so the host may have saved this
+    /// device.
+    CancelledLate,
+    OtherCancelled,
+    Expired,
+    /// Too many recent attempts, with the minutes until the next one.
+    Limit(i64),
+    Lost,
+    /// The connection was lost after approving, so the host may have saved this
+    /// device.
+    LostLate,
+    /// The other device's key or name conflicts with a saved one.
+    Conflict,
+    /// Saving failed on this device, but the host may have saved it.
+    NotSaved,
+    /// The other device could not continue, and it did not save this one.
+    OtherFailed,
+    /// Only this device is known to have saved the other one.
+    Unconfirmed,
+    Failed(&'static str),
+}
+
+impl Ending {
+    /// The message for the operator. `name` is what this device calls the other.
+    pub fn text(self, name: &str) -> String {
+        match self {
+            Self::NotFound => "could not find the other device. Nothing was saved".into(),
+            Self::NoAnswer => "could not connect to the other device. Nothing was saved. Check its screen. If it is still waiting, allow the terminal app on each Mac in System Settings, Privacy & Security, Local Network, and enter the same code again".into(),
+            Self::Ambiguous => "more than one device uses this code. Nothing was saved. Start again with a new code".into(),
+            Self::Blocked => "macOS does not let this terminal app use the local network. Allow it in System Settings, Privacy & Security, Local Network, and try again".into(),
+            Self::WrongCode => "the code did not match. Nothing was saved. Start again with a new code".into(),
+            Self::Cancelled => "cancelled. Nothing was saved".into(),
+            Self::CancelledLate => "cancelled after you approved. Nothing was saved here, but the other device may have saved this one. Check its screen".into(),
+            Self::OtherCancelled => "the other device cancelled. Nothing was saved".into(),
+            Self::Expired => "the code expired. Nothing was saved. Start again with a new code".into(),
+            Self::Limit(minutes) => {
+                let s = if minutes == 1 { "" } else { "s" };
+                format!("three codes were used in the last 15 minutes. Try again in {minutes} minute{s}")
+            }
+            Self::Lost => "the connection was lost. Nothing was saved. Start again with a new code".into(),
+            Self::LostLate => "the connection was lost after you approved. Nothing was saved here, but the other device may have saved this one. Run both commands again with the same names".into(),
+            Self::Conflict => format!("the name {name} belongs to another saved device, or the other device is already saved here under a different name. Nothing was saved. Use the saved name or a new one, and start again with a new code"),
+            Self::NotSaved => format!("could not save {name}, but the other device may have saved this one. Check the storage here, then run both commands again with the same names"),
+            Self::OtherFailed => "the other device could not continue. Nothing was saved. Check its screen".into(),
+            Self::Unconfirmed => format!("this device saved {name}, but the other one did not confirm. Check its screen. If it shows an error, run both commands again with the same names"),
+            Self::Failed(reason) => reason.into(),
+        }
+    }
+
+    /// What this device learns once the connection is gone.
+    fn from_closed(connection: &Connection) -> Self {
+        let Some(ConnectionError::ApplicationClosed(close)) = connection.close_reason() else {
+            return Self::Lost;
+        };
+        match u32::try_from(u64::from(close.error_code)) {
+            Ok(CANCELLED) => Self::OtherCancelled,
+            Ok(EXPIRED) => Self::Expired,
+            Ok(WRONG_CODE) => Self::WrongCode,
+            Ok(FAILED) => Self::OtherFailed,
+            _ => Self::Lost,
+        }
+    }
+}
+
+// Close codes. A device sends any but the first only if it has not saved the
+// other one.
+const DONE: u32 = 0;
+const CANCELLED: u32 = 0x20;
+const EXPIRED: u32 = 0x21;
+const WRONG_CODE: u32 = 0x22;
+const FAILED: u32 = 0x23;
+
+/// Ends the connection, and tells the other device why if that helps it.
+fn close(connection: &Connection, result: Result<bool>) {
+    let code = match result {
+        Err(Ending::Cancelled | Ending::CancelledLate) => CANCELLED,
+        Err(Ending::Expired) => EXPIRED,
+        Err(Ending::WrongCode) => WRONG_CODE,
+        Err(Ending::Conflict | Ending::NotSaved | Ending::Failed(_)) => FAILED,
+        _ => DONE,
+    };
+    connection.close(code.into(), b"");
+}
+
+impl From<&'static str> for Ending {
+    fn from(reason: &'static str) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl From<discovery::Error> for Ending {
+    fn from(error: discovery::Error) -> Self {
+        match error {
+            discovery::Error::NotFound | discovery::Error::Unsupported => Self::NotFound,
+            discovery::Error::Conflict => Self::Ambiguous,
+            discovery::Error::Blocked => Self::Blocked,
+            discovery::Error::Taken | discovery::Error::Network => Self::Failed(
+                "could not use this network. Check the connection and any address given with --bind or host run --session",
+            ),
+        }
+    }
+}
+
+impl From<exchange::Error> for Ending {
+    fn from(error: exchange::Error) -> Self {
+        match error {
+            exchange::Error::WrongCode => Self::WrongCode,
+            exchange::Error::Rejected | exchange::Error::Random => Self::Lost,
+        }
+    }
+}
+
+/// The person at this device.
+pub trait Operator: Send {
+    /// Shows the words and returns whether the operator says that they are the
+    /// same on both devices. Nothing that was typed earlier may answer this.
+    fn compare(&mut self, words: [&str; 3]) -> impl Future<Output = bool> + Send;
+
+    /// Returns once the operator gives up. This can be dropped and called again.
+    fn cancelled(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// Says that the host was found but does not answer yet. An attempt calls
+    /// this at most once.
+    fn unanswered(&mut self) {}
+}
+
+/// What this device remembers. Every change has to survive a restart by the time
+/// a call returns.
+pub trait Store: Send {
+    /// Uses up one of the attempts that this device allows.
+    fn count(&mut self) -> Result<()>;
+
+    /// Fails if the key or its name conflicts with a saved device.
+    fn check(&mut self, key: &[u8; 32]) -> Result<()>;
+
+    /// Saves the device and returns whether it was already there.
+    fn save(&mut self, key: &[u8; 32]) -> Result<bool>;
+}
+
+fn validate(name: &str) -> Checked<()> {
+    if !(1..=32).contains(&name.len())
+        || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     {
         return Err(
-            "use 1 to 32 letters, digits, hyphens, underscores, or periods for the local name",
+            "use 1 to 32 letters, digits, hyphens, underscores, or periods for the device name",
+        );
+    }
+    // A code in the wrong place. Do not repeat it.
+    let mut digits = name.bytes().filter(u8::is_ascii_digit);
+    if digits.next() == Some(b'0')
+        && digits.count() == 9
+        && !name.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return Err(
+            "that looks like a pairing code and not like a device name. Enter a code only when Portchime asks for it",
         );
     }
     Ok(())
 }
 
-fn close_reason(connection: &Connection) -> Option<Reason> {
-    match connection.close_reason()? {
-        ConnectionError::ApplicationClosed(close) => Reason::from_code(close.error_code.into()),
-        _ => None,
+/// The single stream of an attempt.
+pub(crate) struct Link {
+    pub connection: Connection,
+    pub send: SendStream,
+    pub recv: RecvStream,
+}
+
+/// Reads one complete frame. Dropping this can lose a part of it.
+pub(crate) async fn read(connection: &Connection, recv: &mut RecvStream) -> Result<Frame> {
+    let mut length = [0; 2];
+    let lost = |_| Ending::from_closed(connection);
+    recv.read_exact(&mut length).await.map_err(lost)?;
+    let size = usize::from(u16::from_be_bytes(length));
+    if size > MAX_PAYLOAD {
+        return Err(Ending::Lost);
     }
+    let mut frame = Zeroizing::new(vec![0; 2 + size]);
+    frame[..2].copy_from_slice(&length);
+    recv.read_exact(&mut frame[2..]).await.map_err(lost)?;
+    Ok(frame)
 }
 
-fn claim_failure(connection: &Connection) -> &'static str {
-    match connection.close_reason() {
-        Some(ConnectionError::ApplicationClosed(close))
-            if close.error_code == CLAIM_DENIED.into() =>
-        {
-            CLAIM_REJECTED
-        }
-        _ => close_reason(connection)
-            .unwrap_or(Reason::Disconnected)
-            .message(),
-    }
-}
-
-#[cfg(feature = "host")]
-pub(crate) async fn start(
-    profile: ClientProfile,
-    bind: SocketAddr,
-    label: &str,
-    invitation: Invitation,
-) -> Result<Confirmation> {
-    profile
-        .state
-        .check_peer(invitation.host.as_bytes(), label)?;
-    claim(
-        profile.key.clone(),
-        bind,
-        invitation,
-        Store::Profile(Box::new(profile), label.to_owned()),
-    )
-    .await
-}
-
-enum Store {
-    #[cfg(feature = "host")]
-    Profile(Box<ClientProfile>, String),
-    #[cfg(feature = "client")]
-    Caller(Box<dyn Fn() -> bool + Send>),
-}
-
-/// Join from a caller-owned identity. The callback must durably save the checked
-/// label and pin before returning true, because the host receives that result.
-#[cfg(feature = "client")]
-pub async fn join_with_identity(
-    key: iroh::SecretKey,
-    host: IpAddr,
-    label: &str,
-    text: &str,
-    check: impl FnOnce(iroh::EndpointId) -> bool,
-    save: impl Fn(iroh::EndpointId) -> bool + Send + 'static,
-) -> Result<Confirmation> {
-    validate(label).map_err(|_| INVALID)?;
-    let invitation = Invitation::parse(text, host)?;
-    let pin = invitation.host;
-    if !check(pin) {
-        return Err(PEER_CONFLICT);
-    }
-    let bind = crate::client::source(invitation.address).ok_or(UNREACHABLE)?;
-    claim(
-        key,
-        (bind, 0).into(),
-        invitation,
-        Store::Caller(Box::new(move || save(pin))),
-    )
-    .await
-}
-
-#[cfg(feature = "client")]
-#[derive(Debug, PartialEq, Eq)]
-pub enum Failure {
-    InvalidInput,
-    Expired,
-    Unavailable,
-    Storage,
-    PairingFailed,
-}
-
-#[cfg(feature = "client")]
-pub fn failure(error: &str) -> Failure {
-    match error {
-        INVALID | PEER_CONFLICT => Failure::InvalidInput,
-        UNREACHABLE => Failure::Unavailable,
-        CLIENT_STORAGE => Failure::Storage,
-        EXPIRED | CLIENT_EXPIRED => Failure::Expired,
-        _ if error == Reason::Expired.message() => Failure::Expired,
-        _ => Failure::PairingFailed,
-    }
-}
-
-async fn claim(
-    key: iroh::SecretKey,
-    bind: SocketAddr,
-    invitation: Invitation,
-    store: Store,
-) -> Result<Confirmation> {
-    let deadline = invitation.deadline;
-    if !invitation.live() {
-        return Err(EXPIRED);
-    }
-    timeout_at(deadline, async {
-        let (client, connection) =
-            Client::connect(key.clone(), bind, invitation.host, invitation.address)
-                .await
-                .map_err(|_| UNREACHABLE)?;
-        let (send, recv) = timeout(CLAIM_WAIT, async {
-            let (mut send, mut recv) = connection
-                .open_bi()
-                .await
-                .map_err(|_| claim_failure(&connection))?;
-            send.write_all(&invitation.claim[..])
-                .await
-                .map_err(|_| claim_failure(&connection))?;
-            let mut message = [0];
-            recv.read_exact(&mut message)
-                .await
-                .map_err(|_| claim_failure(&connection))?;
-            if message != [READY] {
-                return Err(INTERRUPTED);
-            }
-            Ok((send, recv))
-        })
+/// Sends one frame. Without the limit, a device that stops reading could hold up
+/// this one for as long as it keeps the connection alive.
+async fn write(connection: &Connection, send: &mut SendStream, frame: &[u8]) -> Result<()> {
+    timeout(STEP, send.write_all(frame))
         .await
-        .map_err(|_| INTERRUPTED)??;
-        let code = invitation.comparison(&connection, key.public())?;
-        Ok(Confirmation {
-            code: display(code),
-            deadline,
-            side: Side::Guest(Box::new(Guest {
-                client: Some(client),
-                runtime: tokio::runtime::Handle::current(),
-                connection,
-                send,
-                recv,
-                store,
-            })),
+        .map_err(|_| Ending::Lost)?
+        .map_err(|_| Ending::from_closed(connection))
+}
+
+impl Link {
+    pub fn channel(&self, local: EndpointId) -> Result<Channel> {
+        let mut binding = [0; 32];
+        self.connection
+            .export_keying_material(&mut binding, EXPORTER, b"")
+            .map_err(|_| Ending::Lost)?;
+        Ok(Channel {
+            local: *local.as_bytes(),
+            remote: *self.connection.remote_id().as_bytes(),
+            binding,
         })
-    })
-    .await
-    .map_err(|_| EXPIRED)?
-}
+    }
 
-struct Guest {
-    client: Option<Client>,
-    runtime: tokio::runtime::Handle,
-    connection: Connection,
-    send: SendStream,
-    recv: RecvStream,
-    store: Store,
-}
-
-impl Drop for Guest {
-    fn drop(&mut self) {
-        // Dropping a stream alone can leave QUIC waiting for the idle timeout.
-        // Queue the close synchronously and let the endpoint drain without
-        // retaining the profile lock or blocking the caller's runtime.
-        if let Some(client) = self.client.take() {
-            Reason::Cancelled.close(&self.connection);
-            self.runtime.spawn(async move { client.close().await });
+    /// Sends a frame and continues until both devices can show the words.
+    pub async fn exchange(
+        &mut self,
+        mut exchange: Exchange,
+        mut frame: Frame,
+    ) -> Result<Comparison> {
+        loop {
+            write(&self.connection, &mut self.send, &frame).await?;
+            let reply = timeout(STEP, read(&self.connection, &mut self.recv))
+                .await
+                .map_err(|_| Ending::Lost)??;
+            // One step takes about 40 ms, which must not hold up the connection.
+            let step = tokio::task::spawn_blocking(move || exchange.receive(&reply))
+                .await
+                .map_err(|_| Ending::Lost)??;
+            match step {
+                Step::Reply(next, reply) => (exchange, frame) = (next, reply),
+                Step::Compare(comparison, last) => {
+                    if let Some(last) = last {
+                        write(&self.connection, &mut self.send, &last).await?;
+                    }
+                    return Ok(comparison);
+                }
+            }
         }
     }
-}
 
-enum Side {
-    #[cfg(feature = "host")]
-    Owner(Admin),
-    Guest(Box<Guest>),
-}
-
-/// A comparison is valid only on this connection. Dropping it closes the
-/// owner socket or queues a client cancellation on the original runtime.
-/// Await `cancel` before shutting down that runtime to drain the close packet.
-pub struct Confirmation {
-    code: String,
-    deadline: Instant,
-    side: Side,
-}
-
-impl Confirmation {
-    pub fn code(&self) -> &str {
-        &self.code
+    /// Collects both approvals until `limit`. The joining device sends its own
+    /// right away. The host gets its own back, to send once it has saved the
+    /// other device.
+    async fn approve(
+        &mut self,
+        mut comparison: Comparison,
+        host: bool,
+        operator: &mut impl Operator,
+        limit: impl Future<Output = ()>,
+    ) -> Result<(Approved, Option<Frame>)> {
+        let words = comparison.words();
+        let mut other = pin!(read(&self.connection, &mut self.recv));
+        let mut limit = pin!(limit);
+        let mut received = false;
+        {
+            let mut answer = pin!(operator.compare(words));
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut limit => return Err(Ending::Expired),
+                    vote = &mut other, if !received => {
+                        comparison = comparison.receive(&vote?)?;
+                        received = true;
+                    }
+                    _ = self.connection.closed(), if received => {
+                        return Err(Ending::from_closed(&self.connection));
+                    }
+                    same = &mut answer => {
+                        if !same {
+                            return Err(Ending::Cancelled);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let (mut comparison, vote) = comparison.approve()?;
+        let vote = if host {
+            Some(vote)
+        } else {
+            // The host cannot use an approval that is only partly sent, so
+            // stopping here still means that nothing was saved.
+            let sent = write(&self.connection, &mut self.send, &vote);
+            unless_cancelled(operator, sent).await?;
+            None
+        };
+        if !received {
+            // From here on, only the host knows whether it has saved this device,
+            // unless it says why it closed the connection.
+            let late = |ending| match ending {
+                Ending::Lost if !host => Ending::LostLate,
+                Ending::Cancelled if !host => Ending::CancelledLate,
+                other => other,
+            };
+            let vote = tokio::select! {
+                biased;
+                vote = other => vote,
+                () = operator.cancelled() => Err(Ending::Cancelled),
+                () = limit => Err(if host { Ending::Expired } else { Ending::Lost }),
+            };
+            comparison = vote
+                .and_then(|vote| Ok(comparison.receive(&vote)?))
+                .map_err(late)?;
+        }
+        Ok((comparison.finish()?, vote))
     }
 
-    /// Ends the prompt if the other party cancels, disconnects, or times out.
-    pub async fn interrupted(&mut self) -> &'static str {
+    /// Saves the other device, says so, and waits for it to do the same.
+    async fn save(
+        &mut self,
+        (approved, vote): (Approved, Option<Frame>),
+        operator: &mut impl Operator,
+        store: &mut impl Store,
+    ) -> Result<bool> {
+        let known = store.save(&approved.peer())?;
+        let (saved, receipt) = approved.saved();
+        let mut confirmed = false;
+        let finish = async {
+            if let Some(vote) = vote {
+                write(&self.connection, &mut self.send, &vote).await?;
+            }
+            write(&self.connection, &mut self.send, &receipt).await?;
+            self.send.finish().map_err(|_| Ending::Lost)?;
+            saved.confirm(&read(&self.connection, &mut self.recv).await?)?;
+            confirmed = matches!(self.recv.read(&mut [0]).await, Ok(None));
+            // Closing the connection could still discard the receipt on its way.
+            let _ = self.send.stopped().await;
+            Ok::<_, Ending>(())
+        };
         tokio::select! {
             biased;
-            reason = async {
-                match &mut self.side {
-                    #[cfg(feature = "host")]
-                    Side::Owner(stream) => stream.read_u8().await.ok().and_then(|status| Reason::from_code(status.into())),
-                    Side::Guest(guest) => {
-                        let _ = guest.recv.read(&mut [0]).await;
-                        close_reason(&guest.connection)
-                    }
-                }
-            } => reason.unwrap_or(Reason::Disconnected).message(),
-            _ = sleep_until(self.deadline) => {
-                match &mut self.side {
-                    #[cfg(feature = "host")]
-                    Side::Owner(stream) => { let _ = stream.try_write(&[Reason::Expired as u8]); }
-                    Side::Guest(guest) => guest.shutdown(Reason::Expired as u32).await,
-                }
-                EXPIRED
-            },
+            _ = timeout(CONFIRM, finish) => {}
+            () = async { operator.cancelled().await; sleep(GRACE).await } => {}
         }
+        if !confirmed {
+            return Err(Ending::Unconfirmed);
+        }
+        Ok(known)
     }
+}
 
-    /// Withdraws an open comparison without reporting a mismatched code.
-    pub async fn cancel(self) -> Result<()> {
-        self.decide(Err(Reason::Cancelled), std::future::pending())
-            .await
+/// Stops `work` once the operator gives up. Use this only for work that asks the
+/// operator nothing and saves nothing.
+async fn unless_cancelled<T>(
+    operator: &mut impl Operator,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = operator.cancelled() => Err(Ending::Cancelled),
+        result = work => result,
     }
+}
 
-    /// Confirms the local comparison and waits for the other device.
-    /// Dropping this future after sending approval cannot undo a host commit.
-    pub async fn confirm(self, matches: bool) -> Result<()> {
-        self.confirm_until(matches, std::future::pending()).await
-    }
-
-    /// Withdraws a pending comparison on interruption and flushes the client close.
-    pub async fn confirm_until(
-        self,
-        matches: bool,
-        cancelled: impl Future<Output = ()>,
-    ) -> Result<()> {
-        let decision = if matches {
-            Ok(())
-        } else {
-            Err(Reason::Declined)
-        };
-        self.decide(decision, cancelled).await
-    }
-
-    async fn decide(
-        self,
-        decision: std::result::Result<(), Reason>,
-        cancelled: impl Future<Output = ()>,
-    ) -> Result<()> {
-        let decision = if Instant::now() >= self.deadline {
-            Err(Reason::Expired)
-        } else {
-            decision
-        };
-        match self.side {
-            #[cfg(feature = "host")]
-            Side::Owner(mut stream) => {
-                if let Err(reason) = decision {
-                    let _ = stream.write_u8(reason as u8).await;
-                    return Err(reason.message());
-                }
-                if stream.write_u8(1).await.is_err() {
-                    return Err(stream
-                        .read_u8()
-                        .await
-                        .ok()
-                        .and_then(|code| Reason::from_code(code.into()))
-                        .unwrap_or(Reason::Disconnected)
-                        .message());
-                }
-                let result = tokio::select! {
-                    biased;
-                    result = timeout_at(self.deadline + COMPLETION_WAIT, stream.read_u8()) => result,
-                    _ = cancelled => return Err(HOST_UNKNOWN),
-                };
-                match result {
-                    Ok(Ok(SAVED)) => (),
-                    Ok(Ok(CONFLICT)) => return Err(PEER_CONFLICT),
-                    Ok(Ok(status)) if Reason::from_code(status.into()).is_some() => {
-                        return Err(terminal_message(status));
-                    }
-                    Ok(Ok(FAILED)) => return Err(HOST_STORAGE),
-                    _ => return Err(HOST_UNKNOWN),
-                }
-                // Even EOF after SAVED means the host committed. Delivery alone
-                // cannot tell the owner whether the client saved its record.
-                match timeout(COMPLETION_WAIT + Duration::from_secs(1), stream.read_u8()).await {
-                    Ok(Ok(OK)) => Ok(()),
-                    Ok(Ok(FAILED)) => Err(CLIENT_FAILURE),
-                    Ok(Ok(DELIVERED)) => Err(DELIVERY_ONLY),
-                    _ => Err(CLIENT_UNKNOWN),
-                }
-            }
-            Side::Guest(mut guest) => {
-                let (result, status) = match decision {
-                    Err(reason) => (Err(reason.message()), reason as u32),
-                    Ok(()) => tokio::select! {
-                        biased;
-                        _ = cancelled => (Err(INCOMPLETE), Reason::Cancelled as u32),
-                        result = timeout_at(self.deadline, guest.complete()) => match result {
-                            // Confirm may already have reached the host. A local
-                            // deadline cannot tell us whether the write committed.
-                            Err(_) => {
-                                #[cfg(all(test, feature = "host"))]
-                                deadline::client_expired();
-                                (Err(CLIENT_EXPIRED), Reason::Expired as u32)
-                            },
-                            Ok(Ok(())) => {
-                                #[cfg(all(test, feature = "host"))]
-                                deadline::record(deadline::Event::ClientSaved);
-                                (Ok(()), CLIENT_SAVED)
-                            },
-                            Ok(Err(CLIENT_STORAGE)) => (Err(CLIENT_STORAGE), CLIENT_FAILED),
-                            Ok(Err(error)) => (Err(error), 0),
-                        },
-                    },
-                };
-                guest.shutdown(status).await;
-                result
-            }
+/// Connects to the host that was found. If it is silent, this tries again until
+/// `patience` runs out, which is safe because only a claim uses up the code.
+///
+/// When a terminal app other than Terminal first uses the local network, macOS
+/// asks the operator and refuses packets from that app until it has an answer
+/// (Apple's technical note TN3179). This can happen on either device, and the
+/// joining one only sees a host that does not answer.
+async fn reach(
+    bind: IpAddr,
+    offer: &Offer,
+    patience: Duration,
+    operator: &mut impl Operator,
+) -> Result<(EndpointId, Client, Connection)> {
+    let host = EndpointId::from_bytes(&offer.listing.key).map_err(|_| Ending::Lost)?;
+    let started = Instant::now();
+    let mut told = false;
+    loop {
+        let key = SecretKey::generate();
+        let local = key.public();
+        let connect = Client::connect(key, (bind, 0).into(), host, offer.address);
+        match unless_cancelled(operator, async { Ok(connect.await) }).await? {
+            Ok((client, connection)) => return Ok((local, client, connection)),
+            Err(transport::Error::TimedOut) if started.elapsed() < patience => {}
+            Err(transport::Error::TimedOut) if told => return Err(Ending::NoAnswer),
+            // The host refused, or it fell silent right after it had answered.
+            Err(_) => return Err(Ending::Lost),
+        }
+        if !told {
+            operator.unanswered();
+            told = true;
         }
     }
 }
 
-impl Guest {
-    async fn shutdown(&mut self, code: u32) {
-        self.connection.close(code.into(), b"");
-        if let Some(client) = self.client.take() {
-            client.close().await;
+/// Uses a code with the host that was found for it. Returns whether that host
+/// was already saved.
+async fn claim(
+    identity: &SecretKey,
+    bind: IpAddr,
+    (code, offer): (Code, Offer),
+    (window, patience): (Duration, Duration),
+    store: &mut impl Store,
+    operator: &mut impl Operator,
+) -> Result<bool> {
+    let (local, client, connection) = reach(bind, &offer, patience, operator).await?;
+    let open = async {
+        let opened = timeout(STEP, connection.open_bi()).await;
+        opened
+            .map_err(|_| Ending::Lost)?
+            .map_err(|_| Ending::from_closed(&connection))
+    };
+    let result = match unless_cancelled(operator, open).await {
+        Ok((send, recv)) => {
+            let mut link = Link {
+                connection: connection.clone(),
+                send,
+                recv,
+            };
+            let (own, code) = ((local, identity), (code, offer));
+            let result = guest(&mut link, own, code, window, store, operator).await;
+            // Close the connection before the stream, whose end says nothing.
+            close(&connection, result);
+            result
         }
-    }
-
-    async fn complete(&mut self) -> Result<()> {
-        if self.send.write_all(&[CONFIRM]).await.is_err() || self.send.finish().is_err() {
-            return Err(close_reason(&self.connection).map_or(INCOMPLETE, Reason::message));
+        Err(ending) => {
+            close(&connection, Err(ending));
+            Err(ending)
         }
-        if !matches!(self.recv.read_to_end(1).await.as_deref(), Ok([COMPLETE])) {
-            return Err(close_reason(&self.connection).map_or(INCOMPLETE, Reason::message));
-        }
-        #[cfg(all(test, feature = "host"))]
-        deadline::record(deadline::Event::Received(Instant::now()));
-        match &mut self.store {
-            #[cfg(feature = "host")]
-            Store::Profile(profile, label) => profile
-                .state
-                .save_peer(self.connection.remote_id().as_bytes(), label)
-                .map_err(|_| CLIENT_STORAGE),
-            #[cfg(feature = "client")]
-            Store::Caller(save) => save().then_some(()).ok_or(CLIENT_STORAGE),
-        }
-    }
+    };
+    client.close().await;
+    result
 }
 
-#[cfg(all(test, feature = "host"))]
-pub(crate) mod deadline {
-    use std::sync::Arc;
+/// The joining device's side, on the one connection that carries it.
+async fn guest(
+    link: &mut Link,
+    (local, identity): (EndpointId, &SecretKey),
+    (code, offer): (Code, Offer),
+    window: Duration,
+    store: &mut impl Store,
+    operator: &mut impl Operator,
+) -> Result<bool> {
+    let seed = Zeroizing::new(identity.to_bytes());
+    let (exchange, frame) = Exchange::join(code, &offer.listing, link.channel(local)?, seed)?;
+    // Sending the claim is what uses up the code.
+    store.count()?;
+    let comparison = unless_cancelled(operator, link.exchange(exchange, frame)).await?;
+    store.check(&comparison.peer())?;
+    // The host ends the attempt when the time is up. This one only matters if the
+    // host never does, so it leaves the decision to the host's clock.
+    let limit = sleep(window + STEP);
+    let approved = link.approve(comparison, false, operator, limit).await?;
+    let saved = link.save(approved, operator, store).await;
+    saved.map_err(|ending| match ending {
+        // The host saved this device before it sent its approval.
+        Ending::Failed(_) | Ending::Conflict => Ending::NotSaved,
+        other => other,
+    })
+}
 
-    use tokio::sync::{Notify, mpsc};
+/// Joins with an identity and a store that the caller owns. `address` is the one
+/// that the host shows with its code.
+#[cfg(feature = "client")]
+pub async fn join_with_identity(
+    identity: SecretKey,
+    name: &str,
+    code: &str,
+    address: SocketAddr,
+    mut store: impl Store,
+    mut operator: impl Operator,
+) -> Result<bool> {
+    validate(name)?;
+    let code = Code::parse(code).ok_or("invalid code")?;
+    let bind = crate::client::source(address).ok_or(Ending::NotFound)?;
+    let ask = async { Ok(discovery::ask(bind, code.number(), address).await?) };
+    let offer = unless_cancelled(&mut operator, ask).await?;
+    let (store, operator) = (&mut store, &mut operator);
+    // The host has just answered, so there is nothing to wait for.
+    let limits = (WINDOW, Duration::ZERO);
+    claim(&identity, bind, (code, offer), limits, store, operator).await
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod tests {
+    use std::collections::HashSet;
+
+    use tokio::net::UdpSocket;
+    use tokio::sync::watch;
 
     use super::*;
-
-    #[derive(Debug, PartialEq, Eq)]
-    pub(crate) enum Event {
-        Armed,
-        Open,
-        ProxyForwarding(bool),
-        Confirm,
-        Approved,
-        Committed,
-        OwnerNotified,
-        Paused,
-        ClientExpired,
-        Released,
-        Writing,
-        Received(Instant),
-        ClientSaved,
-    }
-
-    #[derive(Clone)]
-    pub(crate) struct Probe {
-        pub events: mpsc::UnboundedSender<Event>,
-        pub release: Option<Arc<Notify>>,
-    }
-
-    // Scope observations to the two futures for this invitation. Other
-    // pairings in the same test process must neither wait nor signal.
-    tokio::task_local!(pub(crate) static PROBE: Probe);
-
-    pub(crate) fn record(event: Event) {
-        let _ = PROBE.try_with(|probe| probe.events.send(event).unwrap());
-    }
-
-    pub(crate) async fn observe_host<T>(probe: Option<Probe>, serve: impl Future<Output = T>) -> T {
-        let Some(probe) = probe else {
-            return serve.await;
-        };
-        let armed = probe.release.is_some();
-        PROBE
-            .scope(probe, async {
-                record(if armed { Event::Armed } else { Event::Open });
-                serve.await
-            })
-            .await
-    }
-
-    pub(crate) fn client_expired() {
-        record(Event::ClientExpired);
-        let _ = PROBE.try_with(|probe| {
-            if let Some(release) = &probe.release {
-                release.notify_one();
-            }
-        });
-    }
-
-    pub(crate) async fn before_complete() {
-        if let Ok(Some(release)) = PROBE.try_with(|probe| probe.release.clone()) {
-            record(Event::Paused);
-            // Bound the wait on the host runtime even if the client task stalls.
-            timeout(Duration::from_secs(5), release.notified())
-                .await
-                .expect("host timed out waiting for the Complete barrier release");
-            record(Event::Released);
-        }
-    }
-}
-
-#[cfg(all(test, feature = "host", feature = "client"))]
-mod portable_tests {
-    use super::*;
+    use crate::enrollment::Listing;
     use crate::transport::pairing::Listener;
-    use iroh::SecretKey;
-    use std::net::Ipv4Addr;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const LOCAL: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+    /// Allows the local network once the command says that the host is silent.
+    struct Person {
+        told: usize,
+        allow: watch::Sender<bool>,
+        gives_up: Duration,
+    }
+
+    impl Person {
+        fn new(gives_up: u64) -> Self {
+            Self {
+                told: 0,
+                allow: watch::Sender::new(false),
+                gives_up: Duration::from_secs(gives_up),
+            }
+        }
+    }
+
+    impl Operator for Person {
+        async fn compare(&mut self, _: [&str; 3]) -> bool {
+            unreachable!()
+        }
+
+        async fn cancelled(&mut self) {
+            sleep(self.gives_up).await;
+        }
+
+        fn unanswered(&mut self) {
+            self.told += 1;
+            self.allow.send_replace(true);
+        }
+    }
+
+    /// Passes packets on between two devices, but loses all of them until they are
+    /// allowed.
+    async fn relay(socket: UdpSocket, host: SocketAddr, allowed: watch::Receiver<bool>) {
+        let (mut packet, mut guest) = (vec![0; 65536], None);
+        loop {
+            let (size, from) = socket.recv_from(&mut packet).await.unwrap();
+            let to = if from == host {
+                guest
+            } else {
+                guest = Some(from);
+                Some(host)
+            };
+            if let Some(to) = to.filter(|_| *allowed.borrow()) {
+                socket.send_to(&packet[..size], to).await.unwrap();
+            }
+        }
+    }
+
+    fn offer(host: EndpointId, address: SocketAddr) -> Offer {
+        let listing = Listing {
+            number: *b"074",
+            id: [1; 16],
+            expiry: 0,
+            key: *host.as_bytes(),
+        };
+        Offer { listing, address }
+    }
+
+    /// Joins a host that never answers. Returns how that ended, how often the
+    /// operator heard about it, and the number of tries.
+    async fn ignored(patience: u64, mut person: Person) -> (Option<Ending>, usize, usize) {
+        let socket = UdpSocket::bind(LOCAL).await.unwrap();
+        let offer = offer(SecretKey::generate().public(), socket.local_addr().unwrap());
+        // Every try uses a new port.
+        let mut ports = HashSet::new();
+        let receives = async {
+            loop {
+                ports.insert(socket.recv_from(&mut [0; 2048]).await.unwrap().1);
+            }
+        };
+        let patience = Duration::from_secs(patience);
+        let ending = tokio::select! {
+            reached = reach(LOCAL.ip(), &offer, patience, &mut person) => reached.err(),
+            () = receives => unreachable!(),
+        };
+        (ending, person.told, ports.len())
+    }
+
+    #[tokio::test]
+    async fn a_silent_host_is_tried_again_until_it_answers() {
+        let key = SecretKey::generate();
+        let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+        let socket = UdpSocket::bind(LOCAL).await.unwrap();
+        let offer = offer(key.public(), socket.local_addr().unwrap());
+        let mut person = Person::new(300);
+        tokio::spawn(relay(socket, host.address(), person.allow.subscribe()));
+        let accepts = tokio::spawn(async move { host.accept().await.map(|c| (c, host)) });
+        let patience = Duration::from_secs(60);
+        let reached = reach(LOCAL.ip(), &offer, patience, &mut person).await;
+        let (local, client, _connection) = reached.ok().unwrap();
+        let (accepted, _host) = accepts.await.unwrap().ok().unwrap();
+        assert!(accepted.remote_id() == local);
+        assert_eq!(person.told, 1);
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_never_answers_ends_the_attempt_once_the_time_is_up() {
+        // A try takes about ten seconds, so there are three in this time. A slow
+        // computer can lose one of them.
+        let (ending, told, tries) = ignored(25, Person::new(300)).await;
+        assert_eq!((ending, told), (Some(Ending::NoAnswer), 1));
+        assert!(tries > 1);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_has_just_answered_gets_a_single_try() {
+        let ended = ignored(0, Person::new(300)).await;
+        assert_eq!(ended, (Some(Ending::Lost), 0, 1));
+    }
+
+    #[tokio::test]
+    async fn the_operator_can_give_up_on_a_silent_host() {
+        let ended = ignored(60, Person::new(1)).await;
+        assert_eq!(ended, (Some(Ending::Cancelled), 0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_refuses_is_not_tried_again() {
+        let key = SecretKey::generate();
+        let mut host = Listener::bind(key.clone(), LOCAL).await.unwrap();
+        host.stop_accepting().await;
+        let offer = offer(key.public(), host.address());
+        let mut person = Person::new(300);
+        let reached = reach(LOCAL.ip(), &offer, Duration::from_secs(60), &mut person).await;
+        assert_eq!((reached.err(), person.told), (Some(Ending::Lost), 0));
+    }
+}
+
+#[cfg(all(test, feature = "desktop", feature = "client"))]
+mod portable_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::AsyncWriteExt;
+
+    use super::profile::{APPROVE, CODE, ENDED, PAIRED, Request, WORDS};
+    use super::*;
+    use crate::policy::Policy;
+    use crate::state::{Profile, State, UNCONFIGURED};
+
+    const IP: [u8; 4] = [127, 0, 0, 1];
+
+    struct Host {
+        server: Server,
+        request: Request,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Host {
+        fn invite(key: SecretKey) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            std::fs::File::create_new(&path).unwrap();
+            let mut state = State::open(&path).unwrap();
+            let profile = Profile {
+                id: "a".repeat(32),
+                public_key: *key.public().as_bytes(),
+            };
+            state
+                .initialize(dir.path(), UNCONFIGURED.as_ref(), &profile)
+                .unwrap();
+            state.prepare_unconfigured().unwrap();
+            let mut server = Server::new(key, state);
+            let (request, mut command) = std::os::unix::net::UnixStream::pair().unwrap();
+            command.write_all(b"\x05phone\x00").unwrap();
+            server.invite(request, Some(IP.into()));
+            command.set_nonblocking(true).unwrap();
+            let request = Request {
+                stream: tokio::net::UnixStream::from_std(command).unwrap(),
+                received: Zeroizing::default(),
+            };
+            Self {
+                server,
+                request,
+                _dir: dir,
+            }
+        }
+
+        async fn reports(&mut self, tag: u8) -> Zeroizing<String> {
+            assert!(self.request.ready().await);
+            let (reported, text) = self.request.take().unwrap();
+            assert_eq!(reported, tag, "{}", *text);
+            text
+        }
+    }
+
+    /// The app's identity, store, and screen.
+    struct Phone {
+        allowed: bool,
+        saves: bool,
+        host: Arc<Policy>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Store for Phone {
+        fn count(&mut self) -> Result<()> {
+            self.calls.lock().unwrap().push("count");
+            self.allowed.then_some(()).ok_or(Ending::Limit(1))
+        }
+
+        fn check(&mut self, _: &[u8; 32]) -> Result<()> {
+            self.calls.lock().unwrap().push("check");
+            Ok(())
+        }
+
+        fn save(&mut self, _: &[u8; 32]) -> Result<bool> {
+            // The host has already saved the phone by the time that it approves.
+            assert!(
+                self.host
+                    .lock()
+                    .unwrap()
+                    .state
+                    .peer("phone")
+                    .unwrap()
+                    .is_some()
+            );
+            self.calls.lock().unwrap().push("save");
+            self.saves.then_some(false).ok_or(Ending::Failed("storage"))
+        }
+    }
+
+    struct Approves;
+
+    impl Operator for Approves {
+        async fn compare(&mut self, words: [&str; 3]) -> bool {
+            words.iter().all(|word| !word.is_empty())
+        }
+
+        async fn cancelled(&mut self) {
+            std::future::pending().await
+        }
+    }
 
     #[tokio::test]
     async fn caller_storage_controls_the_completion_report() {
-        timeout(Duration::from_secs(15), async {
-            for saved in [false, true] {
-                let host = SecretKey::generate();
-                let pin = host.public();
-                let phone = SecretKey::generate();
-                let local = Ipv4Addr::LOCALHOST;
-                let mut listener = Listener::bind(host, (local, 0).into()).await.unwrap();
-                let invitation = Invitation::issue(pin, listener.address()).unwrap();
-                let token = invitation.encode();
-                let wrote = Arc::new(AtomicBool::new(false));
-                let write = wrote.clone();
-                let compare = join_with_identity(
-                    phone,
-                    local.into(),
-                    "mac",
-                    &token,
-                    move |key| key == pin,
-                    move |key| {
-                        assert_eq!(key, pin);
-                        write.store(true, Ordering::SeqCst);
-                        saved
-                    },
-                );
-                let owner = async {
-                    let connection = listener.accept().await.unwrap();
-                    connection.set_max_concurrent_bi_streams(1u32.into());
-                    let (mut send, mut recv) = connection.accept_bi().await.unwrap();
-                    let mut claim = Claim::default();
-                    recv.read_exact(&mut claim[..]).await.unwrap();
-                    assert!(invitation.matches(&claim));
-                    send.write_all(&[READY]).await.unwrap();
-                    (connection, send, recv)
+        let limit = Duration::from_secs(20);
+        for (allowed, saves) in [(false, true), (true, false), (true, true)] {
+            timeout(limit, async {
+                let mut host = Host::invite(SecretKey::generate());
+                let shown = host.reports(CODE).await;
+                let (code, address) = shown.split_at(12);
+                let calls = Arc::default();
+                let phone = Phone {
+                    allowed,
+                    saves,
+                    host: host.server.state.clone(),
+                    calls: Arc::clone(&calls),
                 };
-                let (guest, (connection, mut send, mut recv)) = tokio::join!(compare, owner);
-                let guest = guest.unwrap();
-                let expected = invitation
-                    .comparison(&connection, connection.remote_id())
-                    .unwrap();
-                assert!(guest.code() == display(expected));
-                let owner = async {
-                    assert_eq!(recv.read_to_end(1).await.unwrap(), [CONFIRM]);
-                    assert!(!wrote.load(Ordering::SeqCst));
-                    send.write_all(&[COMPLETE]).await.unwrap();
-                    send.finish().unwrap();
-                    let ConnectionError::ApplicationClosed(close) = connection.closed().await
-                    else {
-                        panic!("missing completion report")
-                    };
-                    assert!(wrote.load(Ordering::SeqCst));
-                    let code = if saved { CLIENT_SAVED } else { CLIENT_FAILED };
-                    assert_eq!(close.error_code, code.into());
-                };
-                let (result, ()) = tokio::join!(guest.confirm(true), owner);
-                assert_eq!(result.is_ok(), saved);
-                if !saved {
-                    assert_eq!(failure(result.unwrap_err()), Failure::Storage);
+                let key = SecretKey::generate();
+                let address = address.parse().unwrap();
+                let joined = join_with_identity(key, "mac", code, address, phone, Approves);
+                if !allowed {
+                    // Without an attempt of its own, the phone does not use up the code.
+                    assert_eq!(joined.await, Err(Ending::Limit(1)));
+                    let wait = timeout(Duration::from_millis(100), host.request.ready());
+                    assert!(wait.await.is_err());
+                    assert_eq!(*calls.lock().unwrap(), ["count"]);
+                    return;
                 }
-                listener.close().await;
-            }
-        })
-        .await
-        .unwrap();
+                let approves = async {
+                    host.reports(WORDS).await;
+                    host.request.stream.write_u8(APPROVE).await.unwrap();
+                    host.reports(if saves { PAIRED } else { ENDED }).await
+                };
+                let (joined, report) = tokio::join!(joined, approves);
+                assert_eq!(*calls.lock().unwrap(), ["count", "check", "save"]);
+                if saves {
+                    assert_eq!(joined, Ok(false));
+                } else {
+                    assert_eq!(joined, Err(Ending::NotSaved));
+                    assert_eq!(*report, Ending::Unconfirmed.text("phone"));
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 }

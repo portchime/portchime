@@ -2,3 +2,11 @@
 members = ["crates/portchime", "crates/portchime-android", "ci/relay", "lab/forward"]
 default-members = ["crates/portchime"]
 resolver = "3"
+
+# Without optimization, the password step of pairing takes more than a second on
+# each device, and the tests repeat it dozens of times.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3

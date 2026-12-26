@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **Pairing now uses a ten-digit code and three words instead of an invitation.** Run `portchime pair invite <device>` on the host and `portchime pair join <host>` on the client, and approve on both screens. The commands `pair approve` and `pair cancel` and the `--host` and `--label` options are gone. Both devices need this version to pair with each other, including the Android app.
+- **The first command that opens a profile upgrades it to schema version 5.** Paired devices and their grants stay as they are, so nothing has to be paired again. An older version cannot open an upgraded profile, so keep a copy of the profile directory if going back has to remain possible.
+- Pairing is now part of the `desktop` and `client` features. A build with only `host` and `network` can no longer pair.
+
 ## [0.1.0-alpha.6](https://github.com/portchime/portchime/compare/v0.1.0-alpha.5...v0.1.0-alpha.6) - 2026-12-24
 
 ### Added

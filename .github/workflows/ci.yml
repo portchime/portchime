@@ -48,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        features: [default, network, client, host, 'host,network', desktop]
+        features: [default, network, client, host, desktop]
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -57,15 +57,10 @@ jobs:
           - os: macos-latest
             features: default
             extra: host
-          - os: macos-latest
-            features: 'host,network'
-            extra: network
-        # Share two macOS runners across the four configurations.
+        # macOS tests the host along with the default features to save a runner.
         exclude:
           - os: macos-latest
             features: host
-          - os: macos-latest
-            features: network
           # Only the Android app uses the portable client.
           - os: macos-latest
             features: client
@@ -89,7 +84,7 @@ jobs:
         run: cargo fetch --locked
 
       - name: Install native dependencies for the Linux host
-        if: (contains(matrix.features, 'host') || matrix.features == 'desktop') && runner.os == 'Linux'
+        if: (matrix.features == 'host' || matrix.features == 'desktop') && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
@@ -115,14 +110,16 @@ jobs:
           cargo test --workspace --frozen "${flags[@]}"
 
       - name: Build the CLI for the loopback checks
-        if: matrix.features == 'desktop' || (matrix.features == 'host,network' && runner.os == 'Linux')
-        run: cargo build --frozen -p portchime --features '${{ matrix.features }}'
+        if: matrix.features == 'desktop'
+        run: cargo build --frozen -p portchime --features desktop
 
-      - name: Pair two CLI profiles with a disposable Secret Service
-        if: (matrix.features == 'host,network' || matrix.features == 'desktop') && runner.os == 'Linux'
-        run: |
-          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
-          python3 -B ci/pairing.py target/debug/portchime
+      - name: Install a disposable Secret Service
+        if: matrix.features == 'desktop' && runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
+
+      - name: Pair two CLI profiles with a code and three words
+        if: matrix.features == 'desktop'
+        run: python3 -B ci/pairing.py target/debug/portchime
 
       - name: Exercise grant, forward, revoke, and unpair with two services
         id: desktop
@@ -146,7 +143,7 @@ jobs:
         run: cargo test --frozen -p portchime --features desktop,client --lib pairing::portable_tests
 
       - name: Exercise the private relay separately to isolate server features
-        if: matrix.features == 'network' || matrix.extra == 'network'
+        if: matrix.features == 'network'
         run: |
           cargo clippy --frozen -p portchime-relay-tests --features relay --all-targets -- -D warnings
           cargo test --frozen -p portchime-relay-tests --features relay
@@ -158,7 +155,7 @@ jobs:
           cargo test --frozen -p portchime-relay-tests --features relay-sessions
 
       - name: Check the unpublished forward with two loopback processes
-        if: matrix.features == 'network' || matrix.extra == 'network'
+        if: matrix.features == 'network'
         run: |
           cargo clippy --frozen -p portchime-forward-lab --features probe --all-targets -- -D warnings
           cargo build --frozen -p portchime-forward-lab --features probe
@@ -166,7 +163,7 @@ jobs:
           PORTCHIME_LAB="$PWD/target/debug/portchime-forward-lab" python3 -B lab/forward/run.py
 
       - name: Verify both TCP endpoints after unexpected process exit
-        if: matrix.features == 'network' || matrix.extra == 'network'
+        if: matrix.features == 'network'
         timeout-minutes: 3
         run: PORTCHIME_LAB="$PWD/target/debug/portchime-forward-lab" python3 -B lab/forward/crash.py --ci
 

@@ -1,15 +1,21 @@
 package com.portchime.android
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.portchime.android.fake.FakePairScenario
 import com.portchime.android.fake.FakePortchime
 import com.portchime.android.storage.AndroidKeystoreCipher
 import com.portchime.android.storage.FilePeerStore
@@ -17,7 +23,10 @@ import com.portchime.android.storage.KeystoreIdentityStore
 import com.portchime.android.storage.RoutePreferencesStore
 import com.portchime.android.ui.PortchimeRoot
 import com.portchime.android.ui.PortchimeTheme
+import com.portchime.client.Failure
 import com.portchime.client.Forward
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertTrue
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
@@ -33,6 +42,7 @@ class PortchimeAppUiTest {
     private lateinit var testDir: File
     private lateinit var cipher: AndroidKeystoreCipher
     private lateinit var controller: PortchimeController
+    private val fake = FakePortchime(stepDelayMs = 25L)
 
     @Before
     fun setUp() {
@@ -41,7 +51,6 @@ class PortchimeAppUiTest {
         cipher = AndroidKeystoreCipher("com.portchime.android.test.ui.wrap.v1").apply {
             runCatching { deleteKey() }
         }
-        val fake = FakePortchime(stepDelayMs = 25L)
         controller = PortchimeController(
             identityStore = KeystoreIdentityStore(File(testDir, "identity.bin"), cipher),
             peerStore = FilePeerStore(File(testDir, "peers.tsv")),
@@ -62,9 +71,9 @@ class PortchimeAppUiTest {
         testDir.deleteRecursively()
     }
 
-    @Test
-    fun pairCompareListOpenAndStopFlowWorksEndToEnd() {
-        composeRule.setContent {
+    private fun showPairing(): StateRestorationTester {
+        val restoration = StateRestorationTester(composeRule)
+        restoration.setContent {
             PortchimeTheme {
                 PortchimeRoot(
                     controller = controller,
@@ -80,42 +89,93 @@ class PortchimeAppUiTest {
             composeRule.onAllNodesWithTag("pair_mac_action").fetchSemanticsNodes().isNotEmpty()
         }
 
-        // Open pairing screen and enter expected Mac LAN IP.
-        composeRule.onNodeWithTag("pair_mac_action").performClick()
-        composeRule.onNodeWithTag("pair_host_ip_input").performTextInput("192.168.1.42")
+        composeRule.onNodeWithTag("pair_mac_action").assertTextContains("Pair a Mac").performClick()
+        composeRule.onNodeWithText("portchime pair invite phone --qr").assertIsDisplayed()
+        composeRule.onNodeWithTag("pair_label_input").performTextInput("laptop")
+        return restoration
+    }
 
-        // 1. Expired invitation surfaces an expired error.
-        composeRule.onNodeWithTag("pair_invitation_input").performTextInput("${FakePortchime.PREFIX_EXPIRED}sample")
-        composeRule.onNodeWithTag("pair_submit_button").performClick()
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithTag("pair_error_card").fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithText("Invitation expired").assertIsDisplayed()
+    private fun submit(code: String = "0745380261") {
+        composeRule.onNodeWithTag("pair_code_input").performTextReplacement(code)
+        composeRule.onNodeWithTag("pair_address_input").performTextReplacement("192.168.1.42:52811")
+        composeRule.onNodeWithTag("pair_submit_button").performScrollTo().performClick()
+    }
 
-        // 2. Codes that do not match decline without saving.
-        composeRule.onNodeWithTag("pair_invitation_input").performTextInput("demo:laptop")
-        composeRule.onNodeWithTag("pair_submit_button").performClick()
+    private fun waitForTag(tag: String) {
         composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithTag("comparison_code_text").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithTag("codes_mismatch_button").performClick()
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithTag("pair_error_card").fetchSemanticsNodes().isNotEmpty()
-        }
+    }
 
-        // 3. Matching codes complete pairing and save the host.
-        composeRule.onNodeWithTag("pair_invitation_input").performTextInput("demo:laptop")
-        composeRule.onNodeWithTag("pair_submit_button").performClick()
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithTag("codes_match_button").fetchSemanticsNodes().isNotEmpty()
+    @Test
+    fun typoStaysEditableButDoesNotSurviveRecreation() {
+        val restoration = showPairing()
+        submit("0745380262")
+        composeRule.onNodeWithText("Check the ten digits", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("pair_code_input").assertTextContains("0745380262")
+        restoration.emulateSavedInstanceStateRestore()
+        composeRule.onNodeWithTag("pair_code_input").assertTextContains("")
+        composeRule.onNodeWithTag("pair_submit_button").assertIsNotEnabled()
+    }
+
+    @Test
+    fun wrongCodeRemoteCancellationAndExpiryDoNotSaveTheMac() {
+        showPairing()
+        fake.setPairScenario(FakePairScenario.WrongCode)
+        submit()
+        waitForTag("pair_error_card")
+        composeRule.onNodeWithText("The code did not match", substring = true).assertIsDisplayed()
+        fake.setPairScenario(FakePairScenario.Normal)
+        for ((reason, text) in listOf(
+            Failure.OtherCancelled to "The Mac cancelled pairing",
+            Failure.Expired to "The code expired",
+        )) {
+            submit()
+            waitForTag("comparison_words")
+            runBlocking { fake.interruptComparison(reason) }
+            waitForTag("pair_error_card")
+            composeRule.onNodeWithText(text, substring = true).assertIsDisplayed()
+            composeRule.onNodeWithTag("comparison_words").assertDoesNotExist()
+            assertTrue(controller.uiState.value.peers.isEmpty())
         }
-        composeRule.onNodeWithTag("codes_match_button").performClick()
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithTag("open_paired_host_button").fetchSemanticsNodes().isNotEmpty()
+    }
+
+    @Test
+    fun comparisonRequiresANewTapAndCancelSavesNothing() {
+        showPairing()
+        composeRule.mainClock.autoAdvance = false
+        try {
+            submit()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                controller.uiState.value.pairState is PairUiState.Comparing
+            }
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.onNodeWithTag("words_match_button").assertIsNotEnabled()
+            composeRule.onNodeWithTag("cancel_pair_button").assertIsNotEnabled()
+            composeRule.mainClock.advanceTimeBy(1000)
+        } finally {
+            composeRule.mainClock.autoAdvance = true
         }
+        composeRule.onNodeWithTag("cancel_pair_button").assertIsEnabled().performClick()
+        waitForTag("pair_error_card")
+        composeRule.onNodeWithText("Pairing cancelled. Nothing was saved.").assertIsDisplayed()
+        assertTrue(controller.uiState.value.peers.isEmpty())
+    }
+
+    @Test
+    fun pairCompareListOpenAndStopFlowWorksEndToEnd() {
+        showPairing()
+        submit()
+        waitForTag("comparison_words")
+        composeRule.onNodeWithText("Compare all three words, in this order, with the other screen.").assertIsDisplayed()
+        composeRule.onNodeWithTag("comparison_words").assertTextContains("harbor\nwalnut\nlantern")
+        composeRule.mainClock.advanceTimeBy(1000)
+        composeRule.onNodeWithTag("words_match_button").assertIsEnabled().performClick()
+        waitForTag("open_paired_host_button")
+        composeRule.onNodeWithText("Pairing shares nothing by itself.", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("portchime grant phone <service>").assertIsDisplayed()
         composeRule.onNodeWithTag("open_paired_host_button").performClick()
 
-        // 4. Switch to Relay route, enter an approved relay URL, load services, open t3-code.
         composeRule.onNodeWithTag("route_relay_chip").performClick()
         composeRule.onNodeWithTag("route_relay_input").performTextInput("https://relay.example.com")
         composeRule.onNodeWithTag("load_services_button").performClick()
@@ -135,7 +195,6 @@ class PortchimeAppUiTest {
         }
         composeRule.onNodeWithTag("active_forward_address").assertTextContains("127.0.0.1:13773", substring = true)
 
-        // 5. Stop the forward and verify it closes cleanly.
         composeRule.onNodeWithTag("stop_forward_button").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithTag("active_forward_address").fetchSemanticsNodes().isEmpty()

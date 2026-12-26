@@ -31,9 +31,9 @@ use tokio::time::{
     Instant, Interval, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at,
 };
 
+use crate::Result;
 use crate::forward::{self, Error, Listener, Open};
 use crate::protocol::session::{self, FULL, FrameError, ListReply, Status, UNPAIRED};
-use crate::state::Result;
 use crate::transport::{self, Endpoint, Route};
 
 /// The host refused the service or no longer lists its grant.

@@ -2,6 +2,7 @@
 #![cfg(all(target_os = "android", feature = "android"))]
 
 mod client;
+mod ending;
 
 use std::sync::OnceLock;
 

@@ -3,6 +3,7 @@ package com.portchime.android.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -38,21 +39,26 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -69,6 +75,7 @@ import com.portchime.client.Failure
 import com.portchime.client.Forward
 import com.portchime.client.Peer
 import com.portchime.client.Route
+import kotlinx.coroutines.delay
 
 enum class Screen {
     Home,
@@ -145,16 +152,15 @@ fun PortchimeRoot(
                     },
                     onDisposeScreen = controller::resetPairState,
                     onStopForward = controller::stopForward,
-                    onSubmitInvitation = { invitation, label, hostIp ->
-                        controller.startPairing(invitation, label, hostIp)
-                    },
+                    onSubmit = controller::startPairing,
+                    onScan = controller::startScannedPairing,
+                    onCancel = controller::cancelPairing,
                     onConfirm = controller::confirmPairing,
                     onOpenPairedHost = { label ->
                         controller.selectHost(label)
                         controller.resetPairState()
                         screen = Screen.HostServices
                     },
-                    onTryAgain = controller::resetPairState,
                 )
                 Screen.HostServices -> {
                     val host = uiState.selectedHost
@@ -315,7 +321,7 @@ private fun HomeScreen(
                         onClick = onPairClick,
                         modifier = Modifier.testTag("pair_mac_action"),
                     ) {
-                        Text("Pair Mac")
+                        Text("Pair a Mac")
                     }
                 },
             )
@@ -374,7 +380,7 @@ private fun HomeScreen(
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
-                                text = "Pair on the same Wi-Fi as your Mac by scanning its invitation QR code. After pairing, you can reach your Mac directly or through a relay.",
+                                text = "Pair on the same Wi-Fi as your Mac by scanning its QR code or entering its code and address. After pairing, you can reach your Mac directly or through a relay.",
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                             Button(
@@ -649,41 +655,34 @@ private fun PairScreen(
     onBack: () -> Unit,
     onDisposeScreen: () -> Unit,
     onStopForward: () -> Unit,
-    onSubmitInvitation: (invitation: String, label: String, hostIp: String) -> Unit,
+    onSubmit: (code: String, label: String, address: String) -> Unit,
+    onScan: (text: String, label: String) -> Unit,
+    onCancel: () -> Unit,
     onConfirm: (Boolean) -> Unit,
     onOpenPairedHost: (label: String) -> Unit,
-    onTryAgain: () -> Unit,
 ) {
-    var label by rememberSaveable { mutableStateOf("laptop") }
-    var hostIp by rememberSaveable { mutableStateOf("") }
-    // Keep private invitation text out of saved instance state and clear it on submit/back.
-    var manualInvitation by remember { mutableStateOf("") }
-    var useCamera by rememberSaveable { mutableStateOf(false) }
-
-    BackHandler {
-        manualInvitation = ""
-        onBack()
-    }
-
-    DisposableEffect(Unit) {
+    var label by remember { mutableStateOf("") }
+    val comparing = pairState is PairUiState.Comparing
+    val pending = comparing || pairState is PairUiState.Confirming || pairState == PairUiState.Claiming
+    val back = if (pending) onCancel else onBack
+    BackHandler(onBack = back)
+    val activity = LocalActivity.current
+    DisposableEffect(activity) {
         onDispose {
-            manualInvitation = ""
-            onDisposeScreen()
+            // The application still owns the comparison across a rotation.
+            if (activity?.isChangingConfigurations != true) onDisposeScreen()
         }
     }
 
+    val scroll = rememberScrollState()
+    LaunchedEffect(pairState) { scroll.scrollTo(0) }
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Pair a Mac") },
                 navigationIcon = {
-                    TextButton(
-                        onClick = {
-                            manualInvitation = ""
-                            onBack()
-                        },
-                    ) {
-                        Text("Back")
+                    if (!comparing && !(pairState is PairUiState.Confirming && pairState.cancelling)) {
+                        TextButton(onClick = back) { Text(if (pending) "Cancel" else "Back") }
                     }
                 },
             )
@@ -693,7 +692,7 @@ private fun PairScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scroll)
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -719,32 +718,8 @@ private fun PairScreen(
             }
 
             when (pairState) {
-                is PairUiState.Comparing -> {
-                    ComparisonCard(
-                        label = pairState.label,
-                        code = pairState.code,
-                        confirming = false,
-                        onMatch = { onConfirm(true) },
-                        onMismatch = { onConfirm(false) },
-                        onCancel = {
-                            manualInvitation = ""
-                            onBack()
-                        },
-                    )
-                }
-                is PairUiState.Confirming -> {
-                    ComparisonCard(
-                        label = pairState.label,
-                        code = pairState.code,
-                        confirming = true,
-                        onMatch = {},
-                        onMismatch = {},
-                        onCancel = {
-                            manualInvitation = ""
-                            onBack()
-                        },
-                    )
-                }
+                is PairUiState.Comparing -> ComparisonCard(pairState.words, null, onConfirm)
+                is PairUiState.Confirming -> ComparisonCard(pairState.words, pairState.cancelling, onConfirm)
                 is PairUiState.Paired -> {
                     Card(
                         modifier = Modifier
@@ -760,9 +735,10 @@ private fun PairScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "No services are granted yet. Run 'portchime grant' on your Mac, then configure the session route (Direct IP:port or Relay HTTPS URL) to list and forward services.",
+                                text = "Pairing shares nothing by itself. To allow a service, run this on your Mac (replace <service> with its name).",
                                 style = MaterialTheme.typography.bodyMedium,
                             )
+                            Text("portchime grant phone <service>", fontFamily = FontFamily.Monospace)
                             Button(
                                 onClick = { onOpenPairedHost(pairState.label) },
                                 modifier = Modifier.testTag("open_paired_host_button"),
@@ -780,7 +756,7 @@ private fun PairScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             CircularProgressIndicator()
-                            Text("Connecting to Mac and verifying invitation...")
+                            Text("Connecting to the Mac...")
                         }
                     }
                 }
@@ -788,87 +764,14 @@ private fun PairScreen(
                 is PairUiState.Error -> {
                     if (pairState is PairUiState.Error) {
                         ErrorCard(
-                            title = when (pairState.failure) {
-                                Failure.Expired -> "Invitation expired"
-                                Failure.PairingFailed -> "Pairing did not complete"
-                                Failure.Storage -> "Storage conflict"
-                                Failure.Unavailable -> "Host unreachable"
-                                else -> "Pairing error"
-                            },
+                            title = if (pairState.failure == Failure.Storage) "Phone storage" else "Pairing did not complete",
                             message = pairState.message,
                             tag = "pair_error_card",
                         )
                     }
-
-                    Text(
-                        text = "Pair on the same Wi-Fi as your Mac. Run 'portchime pair invite --bind <Mac IP>' on your Mac, then scan the QR code or enter the invitation below.",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-
-                    OutlinedTextField(
-                        value = label,
-                        onValueChange = { label = it },
-                        label = { Text("Host name (local label)") },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("pair_label_input"),
-                    )
-
-                    OutlinedTextField(
-                        value = hostIp,
-                        onValueChange = { hostIp = it },
-                        label = { Text("Expected Mac LAN IP") },
-                        placeholder = { Text("192.168.1.42") },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("pair_host_ip_input"),
-                    )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = useCamera,
-                            onClick = { useCamera = true },
-                            label = { Text("Scan QR code") },
-                        )
-                        FilterChip(
-                            selected = !useCamera,
-                            onClick = { useCamera = false },
-                            label = { Text("Enter invitation") },
-                        )
-                    }
-
-                    if (useCamera) {
-                        QrScannerView(
-                            onScanned = { scanned ->
-                                useCamera = false
-                                onSubmitInvitation(scanned, label, hostIp)
-                            },
-                        )
-                    } else {
-                        OutlinedTextField(
-                            value = manualInvitation,
-                            onValueChange = { manualInvitation = it },
-                            label = { Text("Invitation code") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("pair_invitation_input"),
-                        )
-                        Button(
-                            onClick = {
-                                val submitted = manualInvitation
-                                manualInvitation = ""
-                                onTryAgain()
-                                onSubmitInvitation(submitted, label, hostIp)
-                            },
-                            enabled = !hasActiveForward && manualInvitation.isNotBlank(),
-                            modifier = Modifier.testTag("pair_submit_button"),
-                        ) {
-                            Text("Verify invitation")
-                        }
+                    // Neither the fields nor their internal editing state should survive recreation.
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                        PairForm(label, { label = it }, !hasActiveForward, onSubmit, onScan)
                     }
                 }
             }
@@ -877,79 +780,135 @@ private fun PairScreen(
 }
 
 @Composable
-private fun ComparisonCard(
+private fun PairForm(
     label: String,
-    code: String,
-    confirming: Boolean,
-    onMatch: () -> Unit,
-    onMismatch: () -> Unit,
-    onCancel: () -> Unit,
+    onLabelChange: (String) -> Unit,
+    enabled: Boolean,
+    onSubmit: (String, String, String) -> Unit,
+    onScan: (String, String) -> Unit,
 ) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("comparison_card"),
-    ) {
+    var code by remember { mutableStateOf("") }
+    var address by remember { mutableStateOf("") }
+    var useCamera by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    Text("On the same Wi-Fi, run this on your Mac.")
+    Text("portchime pair invite phone --qr", fontFamily = FontFamily.Monospace)
+    OutlinedTextField(
+        value = label,
+        onValueChange = onLabelChange,
+        label = { Text("Name for the Mac") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth().testTag("pair_label_input"),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(
+            selected = useCamera,
+            enabled = enabled && label.isNotBlank(),
+            onClick = {
+                focus.clearFocus()
+                code = ""
+                useCamera = true
+            },
+            label = { Text("Scan QR code") },
+        )
+        FilterChip(
+            selected = !useCamera,
+            onClick = { useCamera = false },
+            label = { Text("Enter code") },
+        )
+    }
+    if (useCamera) {
+        QrScannerView(
+            onScanned = { text ->
+                useCamera = false
+                onScan(text, label)
+            },
+        )
+    } else {
+        OutlinedTextField(
+            value = code,
+            onValueChange = { code = it },
+            label = { Text("Ten-digit code") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth().testTag("pair_code_input"),
+        )
+        OutlinedTextField(
+            value = address,
+            onValueChange = { address = it },
+            label = { Text("Mac address and port") },
+            placeholder = { Text("192.168.1.10:52811") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+            modifier = Modifier.fillMaxWidth().testTag("pair_address_input"),
+        )
+        Button(
+            onClick = {
+                focus.clearFocus()
+                onSubmit(code, label, address)
+            },
+            enabled = enabled && label.isNotBlank() && code.isNotBlank() && address.isNotBlank(),
+            modifier = Modifier.testTag("pair_submit_button"),
+        ) {
+            Text("Connect to Mac")
+        }
+    }
+}
+
+@Composable
+private fun ComparisonCard(
+    words: String,
+    cancelling: Boolean?,
+    onConfirm: (Boolean) -> Unit,
+) {
+    // A second tap on Connect must not vote on a comparison that just appeared.
+    val doubleTapTimeout = LocalViewConfiguration.current.doubleTapTimeoutMillis
+    var ready by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(doubleTapTimeout)
+        ready = true
+    }
+
+    Card(modifier = Modifier.fillMaxWidth().testTag("comparison_card")) {
         Column(
             modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                text = "Compare codes on both screens",
+                text = "Compare all three words, in this order, with the other screen.",
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                text = "Run 'portchime pair approve' on '$label' and check that both screens show this exact code.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Box(
+                text = words.replace(' ', '\n'),
+                fontSize = 32.sp,
+                lineHeight = 42.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(
-                        MaterialTheme.colorScheme.primaryContainer,
-                        RoundedCornerShape(12.dp),
-                    )
-                    .padding(vertical = 20.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = code,
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.testTag("comparison_code_text"),
-                )
-            }
-            if (confirming) {
-                CircularProgressIndicator()
-                Text("Waiting for confirmation on both devices...")
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                    .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(12.dp))
+                    .padding(vertical = 20.dp)
+                    .testTag("comparison_words"),
+            )
+            if (cancelling == null) {
+                Text("If any word differs, cancel pairing.")
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(
-                        onClick = onMismatch,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("codes_mismatch_button"),
-                    ) {
-                        Text("Codes do not match")
-                    }
+                        onClick = { onConfirm(false) },
+                        enabled = ready,
+                        modifier = Modifier.weight(1f).testTag("cancel_pair_button"),
+                    ) { Text("Cancel") }
                     Button(
-                        onClick = onMatch,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("codes_match_button"),
-                    ) {
-                        Text("Codes match")
-                    }
+                        onClick = { onConfirm(true) },
+                        enabled = ready,
+                        modifier = Modifier.weight(1f).testTag("words_match_button"),
+                    ) { Text("Words match") }
                 }
-                TextButton(onClick = onCancel) {
-                    Text("Cancel pairing")
-                }
+            } else {
+                Text(if (cancelling) "Cancelling pairing..." else "Approved here. Waiting for the Mac...")
+                CircularProgressIndicator()
             }
         }
     }

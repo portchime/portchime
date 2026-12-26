@@ -2,9 +2,8 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use crate::pair_cli::{cancellation, prompt, terminal};
+use crate::pair_cli::{Signals, prompt, terminal};
 use clap::{Args, Subcommand};
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use portchime::{client, host::desktop};
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -77,13 +76,12 @@ fn also(text: &str) -> Result<(String, SocketAddr)> {
 async fn grant(dir: &Path, label: &str, name: &str) -> Result<()> {
     let mut tty = terminal()?;
     let (token, target, revision) = desktop::preview(dir, label, name)?;
-    let cancelled = cancellation()?;
-    fcntl(&tty, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| "terminal unavailable")?;
+    let mut signals = Signals::new()?;
     writeln!(tty, "Grant {label} access to {name} at {target} (revision {revision})? This replaces any existing grant.").map_err(|_| "terminal unavailable")?;
     let answer = tokio::select! {
         biased;
-        _ = cancelled => return Err("grant cancelled"),
-        input = prompt(&tty, "Type the device name to allow it, or press Enter to cancel (input hidden) ") => input.map_err(|_| "grant cancelled")?,
+        () = signals.any() => return Err("grant cancelled"),
+        input = prompt(&tty, "Type the device name to allow it, or press Enter to cancel (input hidden) ", true) => input.map_err(|_| "grant cancelled")?,
     };
     if answer.is_empty() {
         return Err("grant cancelled");

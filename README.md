@@ -21,7 +21,7 @@ Portchime controls who can reach a service through Portchime, and nothing else. 
    | macOS on Apple silicon | `portchime-macos-arm64` | Pairing, forwarding, and configuration |
    | Linux x86-64 | `portchime-linux-x86_64` | Configuration commands only, which work offline |
 
-2. From the download directory, verify the checksum and use the [GitHub CLI](https://cli.github.com/) to confirm that the Portchime release workflow built the executable from `main`. On Linux, set `binary=portchime-linux-x86_64` in the first line. Stop if either check fails.
+2. Install the [GitHub CLI](https://cli.github.com/) and sign in once with `gh auth login`, because it does not verify anything without a GitHub account. Then, from the download directory, verify the checksum and confirm that the Portchime release workflow built the executable from `main`. On Linux, set `binary=portchime-linux-x86_64` in the first line. Stop if either check fails.
 
    ```sh
    binary=portchime-macos-arm64
@@ -31,12 +31,18 @@ Portchime controls who can reach a service through Portchime, and nothing else. 
      --source-ref refs/heads/main
    ```
 
-3. Install the verified executable as `portchime` for the current user. The `-m 755` option sets execute permission because the download may omit it. Add `$HOME/.local/bin` to `PATH` if needed.
+3. Install the verified executable as `portchime` for the current user. The `-m 755` option sets execute permission because the download may omit it. The last line adds the folder to `PATH`, because a new Mac does not search it. On Linux, use `~/.bashrc` instead of `~/.zshrc`.
 
    ```sh
    mkdir -p "$HOME/.local/bin"
    install -m 755 "$binary" "$HOME/.local/bin/portchime"
-   "$HOME/.local/bin/portchime" --version
+   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+   ```
+
+4. Open a new terminal, so that the change to `PATH` takes effect, and check that the command is found.
+
+   ```sh
+   portchime --version
    ```
 
 The release workflow signs the macOS CLI with a Developer ID Application certificate and submits the executable to Apple for notarization. Note that [0.1.0-alpha.3](https://github.com/portchime/portchime/blob/v0.1.0-alpha.3/README.md#precompiled-cli) and [0.1.0-alpha.4](https://github.com/portchime/portchime/blob/v0.1.0-alpha.4/README.md#precompiled-cli) use archives. Signing and notarization started with `0.1.0-alpha.4`. Versions through `0.1.0-alpha.2` require a source installation.
@@ -55,7 +61,7 @@ Note that macOS can refuse to let a new unsigned build read a key that an earlie
 
 The **host** is the Mac running the service, and the **client** is the Mac that will use it. Install Portchime on both. The examples call the host `studio` and the client `laptop`, and they share a T3 Code server on port 3773 under the name `code`.
 
-Pairing needs both Macs on the same network, because an invitation can only be used over a direct connection. Once they are paired, a [relay](#using-a-relay) lets the client connect from anywhere.
+Pairing needs both Macs on the same network, because the two Macs connect directly while pairing. Once they are paired, a [relay](#using-a-relay) lets the client connect from anywhere.
 
 ### 1. Start the Host
 
@@ -82,61 +88,102 @@ Pairing needs both Macs on the same network, because an invitation can only be u
    portchime host setup
    ```
 
-4. Start the host and leave it running in this terminal. `en0` is usually the Wi-Fi interface. If macOS asks whether Portchime can accept incoming connections, allow it so that the client can reach the host.
+4. Find the host's IP address on the local network. `en0` is usually Wi-Fi.
 
    ```sh
    HOST_IP=$(ipconfig getifaddr en0)
+   echo "Host IP: $HOST_IP"
+   ```
+
+   If `Host IP:` is empty (for example, on a Mac using Ethernet or a USB adapter), open **System Settings > Network**, select the active connection, click **Details...**, and set `HOST_IP` to the **IP address** shown there (such as `HOST_IP=192.168.1.10`). Note the address, because the client needs it in Step 3.
+
+5. Start the host and leave it running in this terminal. If macOS asks whether Portchime can accept incoming connections, allow it so that the client can reach the host.
+
+   ```sh
    portchime host run --session "$HOST_IP:43773"
    ```
 
 ### 2. Pair the Macs
 
-Pairing tells each Mac exactly which device to trust from then on. That trust rests on two checks, and **both are required**.
+Pairing tells each Mac which device to trust from then on. The host shows a ten-digit code, the client enters it, and both Macs then show the same three words. The code makes sure that both Macs mean the same attempt, and the words confirm that no other device came in between.
 
-- **The invitation has to travel over a trusted channel.** It contains the host's public key, so anyone who can replace it can pose as the host, and anyone who can read it can use it first. For example, Universal Clipboard or AirDrop between two Macs signed in to the same Apple Account works well. Do not use a shared chat, or any channel where the sender could be someone else.
-- **The codes have to match on both screens.** Compare them on the two displays themselves. Matching codes do not make up for an invitation that came over an untrusted channel.
+**Compare all three words in order on both screens before typing `match`.** Approving words that differ, or that only one Mac shows, can pair the wrong device.
 
-1. On the host, open a second terminal in the same directory and create an invitation. Keep the screen private, because the QR code and the text below it are the same secret. The invitation lasts ten minutes and can be used once.
-
-   ```sh
-   HOST_IP=$(ipconfig getifaddr en0)
-   portchime pair invite --bind "$HOST_IP"
-   ```
-
-2. On the client, start joining. Set `HOST_IP` to the address read from the host itself, so that an invitation cannot send the client somewhere else. Copy the text of the invitation from the host, and paste it at the prompt. The input stays hidden.
+1. **On the host**, open a second terminal in the same directory and show a code. The host saves the client under the name `laptop`. Leave the command running until both Macs are done.
 
    ```sh
-   HOST_IP=192.168.1.10
-   CLIENT_IP=$(ipconfig getifaddr en0)
-   portchime pair join --create-profile --bind "$CLIENT_IP" --host "$HOST_IP" --label studio
+   portchime pair invite laptop
    ```
 
-3. On the host, approve the device. The label is the host's own name for it.
+   ```text
+   Code     074 538 0261
+   Address  192.168.1.10:52811  (only if the other device asks for it)
+   Expires in 5 minutes and works once. Press Control-C to cancel.
+   ```
+
+   The host pairs over the network of the address given to `host run --session`. Pass `--bind <IP>` to choose another one.
+
+2. **On the client**, join the host, which the client saves under the name `studio`. The `--create-profile` option creates the client's profile and its key in the macOS Keychain on first use. It keeps a profile that already exists, so the same command can be repeated.
 
    ```sh
-   portchime pair approve --label laptop
+   portchime pair join studio --create-profile
    ```
 
-4. Both terminals now show a code such as `01AB 2C3D`. If the codes match, type the code from the other Mac's screen into each terminal. **If they differ, press Enter on a blank line at both prompts and do not continue**, because the two Macs are not connected to each other. Do the same if only one Mac shows a code.
+   Enter the code from the host's screen. Spaces are optional. Portchime notices most typing mistakes and asks again, which does not use up the code.
 
-Both terminals end with `Paired. No services granted.` If one of them reports a problem instead, repeat these steps with a new invitation and the same labels. Leave out `--create-profile` if the client already created its profile. The client cannot open anything yet, because pairing and access are separate decisions.
+   ```text
+   Enter the code shown on the other Mac: 074 538 0261
+   Looking for the other Mac...
+   ```
+
+   If the client is on more than one network (e.g. Wi-Fi and Ethernet), Portchime first lists them and asks for the one that the host uses.
+
+   **If the client cannot find the host**, it asks for the address on the host's screen. This happens on networks that block local discovery. If the command on the host has already ended, the address does not help either. In that case, press Enter to cancel and run both commands again for a new code.
+
+   ```text
+   Could not find the other Mac. Enter the address on its screen, or press Enter to cancel:
+   ```
+
+3. **On both Macs**, compare the three words within five minutes. Type `match` on each Mac only if they are the same and in the same order on both screens. Either Mac can go first.
+
+   ```text
+   Compare all three words, in this order, with the other screen.
+
+       harbor   walnut   lantern
+
+   Type "match" only if they are the same on both screens. Press Enter to cancel: match
+   Approved here. Waiting for the other device...
+   ```
+
+   **If anything differs, or one screen does not show the words, cancel on both Macs.** Press Enter on a blank line, or press Control-C on a Mac where `match` was already entered. Cancelling before both Macs have approved saves nothing. If a Mac already says `Paired` at that point, it may have saved the wrong device:
+
+   - On the host, run `portchime unpair laptop` and start again.
+   - On the client, do not use the name `studio`. Pair again under a different name, because a client cannot remove a saved host yet.
+
+The host finishes with `Paired with laptop. Nothing is shared yet.` and the client with `Paired with studio. Pairing shares nothing by itself.` The client cannot open anything yet, because pairing and access are separate decisions.
+
+**If only one Mac saved the other one** (for example, because the connection was lost at the last moment), one of the screens says so. Run both commands again with the same names. This adds the missing side and leaves everything that is already shared as it is.
+
+Note that macOS does not ask for permission to use the local network when Portchime runs in Terminal. Other terminal apps need it once on each Mac, so macOS can ask on either one while they are pairing. Allow it, and pairing usually continues by itself within a few seconds. If the client has already given up, run `portchime pair join` again. The same code works for as long as the host is still waiting. If the app was refused earlier, macOS does not ask again. In that case, turn on the app that runs `portchime host run` or `portchime pair join` under **System Settings > Privacy & Security > Local Network**.
 
 ### 3. Grant and Open a Service
 
-1. On the host, grant access to one service. Check the destination that Portchime shows, then type the device's name (`laptop`) to allow it. A blank line or any other name grants nothing.
+1. **On the host**, grant access to one service. Check the destination that Portchime shows, then type the device's name (`laptop`) to allow it. A blank line or any other name grants nothing.
 
    ```sh
    portchime grant laptop code
    ```
 
-2. On the client, list the services the host has granted, then open one on a local port. The first word on each line of the list is the service name.
+2. **On the client**, set `HOST_IP` to the address noted in Step 1 on the host (replace `192.168.1.10` with that IP), list the services the host has granted, and open one on a local port. If `ipconfig getifaddr en0` prints nothing for `CLIENT_IP`, look up the client's IP address in **System Settings > Network** and set `CLIENT_IP` manually (such as `CLIENT_IP=192.168.1.11`). The first word on each line of the list is the service name.
 
    ```sh
+   HOST_IP=192.168.1.10
+   CLIENT_IP=$(ipconfig getifaddr en0)
    portchime list studio --bind "$CLIENT_IP" --route "$HOST_IP:43773"
    portchime open studio code --bind "$CLIENT_IP" --route "$HOST_IP:43773" --listen 127.0.0.1:13773
    ```
 
-3. Once the command prints `Listening.`, open `http://127.0.0.1:13773` on the client. Leave the command running for as long as the service is needed, and press Ctrl-C to stop it.
+3. **On the client**, once the command prints `Listening.`, open `http://127.0.0.1:13773`. Leave the command running for as long as the service is needed, and press Ctrl-C to stop it.
 
 If the connection drops, `open` prints `Connection lost. Reconnecting.` and keeps the local port while it tries again. Connections that were open at that moment close, and Portchime never resends their data, so the application has to reconnect. T3 Code does this without help.
 
@@ -151,6 +198,7 @@ A relay is a server that both Macs connect to when neither can reach the other d
 
    ```sh
    portchime host stop
+   HOST_IP=${HOST_IP:-$(ipconfig getifaddr en0)}
    portchime host run --session "$HOST_IP:43773" --relay https://use1-1.relay.n0.iroh.link./
    ```
 
@@ -194,6 +242,8 @@ Note that Portchime cannot undo what an application already did or end a login t
 ## Known Limits
 
 - **Security** - No one outside the project has reviewed the pairing, encryption, or revocation.
+- **Three codes in 15 minutes** - Each profile can show three codes and enter three codes in that time. A typing mistake that Portchime notices by itself does not count.
+- **Pairing on a shared network** - Anyone on the same network can see the first three digits of an active code and connect first. This uses up the code and gives them one guess at the six secret digits (one in a million). The three words still have to match on both screens. Doing this three times blocks new codes for up to 15 minutes, so use another network if it keeps happening.
 - **One direction for each pairing** - The client can open the host's services, and not the other way around. For the reverse, pair again with the roles swapped and give the new profiles their own directory with `--profile` (e.g. `--profile "$HOME/.portchime-reverse"`).
 - **Four forwards per device** - Without a relay, each device can run four `open` commands at once. A fifth prints `Listening.` but refuses traffic until one of the others ends. With a relay, use one `open` command and add services with `--also`.
 - **Slow transfers on the public relays** - iroh limits their speed. A 2 MiB download took 17 seconds in one test, so the first load of a web application can take a while. Traffic between two different private networks normally stays on the relay, with or without `--bind`.

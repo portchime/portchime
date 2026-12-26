@@ -6,7 +6,7 @@ use super::*;
 use crate::forward::Open;
 
 pub(crate) const UNCONFIRMED: &str =
-    "repeat desktop pairing from the trusted host display with the existing profiles and labels";
+    "pair this device again with the same names before granting access";
 pub(crate) const STALE: &str =
     "the device or service is missing or has changed. Check status before granting access";
 
@@ -47,8 +47,8 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     .map_err(|_| MIGRATION)
 }
 
-// A v3 record has no invitation provenance. Only a completed desktop
-// ceremony, including an exact retry, can confirm the existing key.
+// A v3 record does not say how the device was paired. Only a completed
+// attempt, including one with the same names, can confirm the existing key.
 pub(super) fn confirm(tx: &Transaction<'_>, key: &[u8; 32]) -> Result<()> {
     tx.execute(
         "INSERT INTO confirmed_peers VALUES (?1) ON CONFLICT(public_key) DO NOTHING",
@@ -334,7 +334,8 @@ mod tests {
             state
                 .0
                 .execute_batch(
-                    "DROP VIEW current_grants;
+                    "DROP TABLE pairing_attempts;
+                     DROP VIEW current_grants;
                      DROP TABLE grants;
                      DROP TABLE confirmed_peers;
                      UPDATE peers SET approved_at = 123;
@@ -352,7 +353,7 @@ mod tests {
             assert_eq!(version(&state.0), Ok(3));
             assert_eq!(state.profile(&dir, &binding).unwrap().id, profile.id);
             state.activate(&services).unwrap();
-            assert_eq!(version(&state.0), Ok(4));
+            assert_eq!(version(&state.0), Ok(SCHEMA_VERSION));
             assert_eq!(
                 state.profile(&dir, &binding).unwrap().public_key,
                 profile.public_key

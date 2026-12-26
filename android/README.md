@@ -1,6 +1,6 @@
 # Portchime for Android
 
-The Android app pairs a phone with a Mac by QR code and makes the Mac's services available to other apps on the phone, whether both are on the same network or far apart.
+The Android app pairs a phone with a Mac and makes the Mac's services available to other apps on the phone, whether both are on the same network or far apart.
 
 **The app is an early alpha, and its security has not been independently reviewed.** There is no published download, so the app must be built from source. The [known limits](../README.md#known-limits) of Portchime also apply to the app.
 
@@ -33,12 +33,20 @@ The Android app pairs a phone with a Mac by QR code and makes the Mac's services
 
 ## Pair and Open a Service
 
-1. Connect the phone to the same network as the Mac, because pairing needs a direct connection. On the Mac, start the host and create an invitation as described in [Pair the Macs](../README.md#2-pair-the-macs).
-2. In the app, tap **Pair a Mac**. Enter a name for the Mac and the address read from the Mac itself, so that an invitation cannot send the phone somewhere else. Scan the QR code and tap **Verify invitation**.
-3. On the Mac, run `portchime pair approve --label phone`. Compare the codes on both screens. If they match, tap **Codes match** and type the phone's code on the Mac. **If they differ, tap Codes do not match and press Enter on a blank line on the Mac.**
-4. On the Mac, run `portchime grant phone code` to allow the service called `code`.
-5. In the app, open **Services** for the Mac. Choose **Direct** and enter the host's session address, or choose **Relay** and enter the host's relay. Tap **Load services**, and then tap **Open** next to the service.
-6. In the other app, use the address that Portchime shows (e.g. `http://127.0.0.1:13773`).
+1. Connect the phone to the same network as the Mac, because the devices connect directly while pairing. [Start the host](../README.md#1-start-the-host) on the Mac and leave it running.
+2. In a second terminal in the same directory, run the following command to show a QR code, the ten digits, and the address for pairing. Leave the terminal open so that both devices can show the words. The Mac will use the name `phone` for this device.
+
+   ```sh
+   portchime pair invite phone --qr
+   ```
+
+3. In the app, tap **Pair a Mac** and enter a name for the Mac (e.g. `studio`). Tap **Scan QR code** and point the camera at the Mac's screen. The phone connects as soon as it reads the code. To pair without the camera, enter the ten digits and the address (including the port) from the same screen and tap **Connect to Mac**.
+4. **Compare all three words, in this order, with the other screen.** If the words and their order are the same, tap **Words match** on the phone and type `match` on the Mac. Otherwise, tap **Cancel** and press Enter on a blank line on the Mac, because approving a different or missing set of words can pair the wrong device.
+5. Pairing shares nothing by itself. On the Mac, run `portchime grant phone code` and type `phone` at the prompt to allow the service called `code`.
+6. In the app, open **Services** for the Mac. Choose **Direct** and enter the address from `host run --session`, or choose **Relay** and enter the host's relay. Note that the address shown with the ten digits is only used for pairing. Tap **Load services**, and then tap **Open** next to the service.
+7. In the other app, use the address that Portchime shows (e.g. `http://127.0.0.1:13773`).
+
+The code works once and expires in five minutes. The phone can use three codes in 15 minutes, even if the app is restarted. A typing mistake caught by the check digit leaves the code in the field for correction and does not count. Note that another device on the same network can use up a code, so start again with a new code if the attempt ends early. If only one device saved the pairing, repeat the steps with the same names.
 
 Android keeps the connection open while the notification is visible. Tap **Stop** in the notification to close it. Note that every app on the phone can reach an open port, so each service still needs its own login.
 

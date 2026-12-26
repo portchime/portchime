@@ -7,18 +7,60 @@ import com.portchime.client.PeerStore
 import com.portchime.client.PortchimeException
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 
 /**
  * Synchronous, durable store for paired hosts.
  *
  * Uses a strict tab-separated format (label + tab + 64 lowercase hex public key) and atomic
- * fsync-and-rename commits because v1 pairing reports save success to the Mac only after
+ * fsync-and-rename commits because pairing reports save success to the Mac only after
  * save() returns without error.
  */
 class FilePeerStore(
     private val storageFile: File,
+    private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
 ) : PeerStore {
     private val lock = Any()
+
+    override fun countAttempt(): Int = synchronized(lock) {
+        val file = File(storageFile.parentFile, "pairing-attempts")
+        val now = nowSeconds()
+        val saved = readAttempts(file)
+        if (saved == null) {
+            // Count a damaged record as a full window once. Replacing it makes
+            // the wait expire even across restarts and repeated retries.
+            writeAttempts(file, List(ATTEMPT_LIMIT) { now })
+            return WINDOW_SECONDS / 60
+        }
+        // Persist the correction even when refusing a code. Otherwise setting
+        // the clock back could start another 15 minutes on every retry.
+        val recent = saved.map { minOf(it, now) }.filter { it > now - WINDOW_SECONDS }
+        val allowed = recent.size < ATTEMPT_LIMIT
+        if (allowed || recent != saved) {
+            writeAttempts(file, if (allowed) recent + now else recent)
+        }
+        if (allowed) 0 else ((recent.min() + WINDOW_SECONDS - now + 59) / 60).toInt()
+    }
+
+    private fun readAttempts(file: File): List<Long>? {
+        val text = try {
+            Files.readAllBytes(file.toPath()).toString(Charsets.UTF_8)
+        } catch (_: NoSuchFileException) {
+            return emptyList()
+        }
+        val lines = text.split('\n')
+        if (lines.size > ATTEMPT_LIMIT) return null
+        return lines.map { line ->
+            val time = line.toLongOrNull() ?: return null
+            if (time < 0 || time.toString() != line) return null
+            time
+        }
+    }
+
+    private fun writeAttempts(file: File, times: List<Long>) {
+        KeystoreIdentityStore.atomicWrite(file, times.joinToString("\n").toByteArray())
+    }
 
     override fun load(): List<Peer> = synchronized(lock) {
         readLocked()
@@ -143,6 +185,8 @@ class FilePeerStore(
     }
 
     companion object {
+        private const val ATTEMPT_LIMIT = 3
+        private const val WINDOW_SECONDS = 15 * 60
         private const val HEADER = "# portchime-peers-v1"
     }
 }

@@ -22,17 +22,25 @@ updates:
         update-types: [patch, minor]
         patterns:
           - "aws-lc-*"
+          - crypto-bigint
           - "curve25519-*"
           - "dbus*"
           - "ed25519*"
+          - elliptic-curve
+          - hkdf
+          - hmac
           - "iroh*"
           - keccak
           - ml-kem
           - module-lattice
           - "noq*"
           - "openssl*"
+          - p256
+          - "pakery-*"
+          - primeorder
           - ring
           - "rustls*"
+          - scrypt
           - "security-framework*"
           - "sha*"
           - subtle

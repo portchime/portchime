@@ -1,17 +1,20 @@
-//! A listener exists only for the lifetime of one invitation.
+//! Each pairing attempt uses new endpoints with temporary keys, so there is no
+//! earlier session to resume and a key says nothing about the device.
 
 use super::*;
+pub(super) use crate::enrollment::exchange::ALPN;
 
-pub(crate) const ALPN: &[u8] = b"portchime/pair/1";
+/// An unreachable peer must not hold up a stopping host or a finished command.
+const CLOSE: Duration = Duration::from_millis(500);
 
-#[cfg(feature = "host")]
+#[cfg(feature = "desktop")]
 pub(crate) struct Listener {
     socket: Restricted,
     budget: HandshakeBudget,
     refusals: JoinSet<()>,
 }
 
-#[cfg(feature = "host")]
+#[cfg(feature = "desktop")]
 impl Listener {
     pub async fn bind(key: SecretKey, address: SocketAddr) -> Result<Self, Error> {
         let socket = Restricted::bind(key, Route::Direct(address), Purpose::PairingHost).await?;
@@ -42,13 +45,13 @@ impl Listener {
         check(connection)
     }
 
-    pub async fn stop_accepting(&mut self, denied: u32) {
+    pub async fn stop_accepting(&mut self) {
         self.socket.inner.set_alpns(Vec::new());
         let mut pending = self.socket.pending.lock().await;
         pending.abort_all();
         while let Some(result) = pending.join_next().await {
             if let Ok(Ok(connection)) = result {
-                connection.close(denied.into(), b"");
+                connection.close(1u32.into(), b"denied");
             }
         }
         // Disabling the ALPN alone leaves Incoming packets queued. A single
@@ -63,8 +66,7 @@ impl Listener {
     }
 
     pub async fn close(&self) {
-        // An unreachable claimant must not hold the owner socket past its two-second timeout.
-        let _ = timeout(Duration::from_millis(500), self.socket.close()).await;
+        let _ = timeout(CLOSE, self.socket.close()).await;
     }
 }
 
@@ -96,7 +98,7 @@ impl Client {
     }
 
     pub async fn close(&self) {
-        self.0.close().await;
+        let _ = timeout(CLOSE, self.0.close()).await;
     }
 }
 
@@ -110,7 +112,7 @@ fn check(connection: Connection) -> Result<Connection, Error> {
 
 // Hold a full set of one-way routes, optionally returning the Retry to
 // validate the address. Neither case permits the TLS handshake to complete.
-#[cfg(all(test, feature = "host"))]
+#[cfg(all(test, feature = "desktop"))]
 pub(crate) async fn stall_handshakes(
     host: EndpointId,
     address: SocketAddr,
@@ -151,7 +153,29 @@ pub(crate) async fn stall_handshakes(
     stalled
 }
 
-#[cfg(all(test, feature = "host"))]
+/// An endpoint on loopback that accepts only this many bytes on a connection. The
+/// test has to set the receive window to zero after connecting, because reading
+/// makes room for more otherwise.
+#[cfg(all(test, feature = "desktop"))]
+pub(crate) async fn frugal(key: SecretKey, bytes: u32) -> iroh::Endpoint {
+    let transport = QuicTransportConfig::builder().receive_window(bytes.into());
+    iroh::Endpoint::builder(presets::Empty)
+        .clear_ip_transports()
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .secret_key(key)
+        .crypto_provider(Arc::new(CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            ..aws_lc_rs::default_provider()
+        }))
+        .transport_config(transport.build())
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap()
+}
+
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
     use iroh::endpoint::ZeroRttStatus;

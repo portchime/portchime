@@ -13,7 +13,7 @@ use crate::forward::Open;
 use crate::protocol::session::{FULL, Status, UNPAIRED, page};
 use crate::state::{Catalog, PEER_CONFLICT, Preview, Result, STALE, State};
 
-pub(crate) const STOPPED: &str = "profile stopped. Check storage, restart without --session, verify status, and repeat the change before serving";
+pub(crate) const STOPPED: &str = "the host could not save a change and stopped serving. Check storage, run portchime host stop, start the host without --session, and verify status before repeating the change";
 const TEARDOWN: Duration = Duration::from_millis(1500);
 const HOST_LIMIT: usize = 128;
 const PEER_LIMIT: usize = 32;
@@ -31,7 +31,7 @@ pub(crate) struct Policy {
 }
 
 pub(crate) struct Owner {
-    state: State,
+    pub state: State,
     stopped: bool,
     pending: Option<([u8; 16], Preview)>,
     sessions: HashMap<u64, Connection>,
@@ -55,15 +55,13 @@ impl Work {
 }
 
 impl Owner {
-    pub fn save_peer(&mut self, peer: &Key, label: &str) -> Result<()> {
-        match self.state.save_peer(peer, label) {
-            Ok(()) => Ok(()),
-            Err(PEER_CONFLICT) => Err(PEER_CONFLICT),
-            Err(_) => {
-                self.stop();
-                Err(STOPPED)
-            }
+    pub fn save_peer(&mut self, peer: &Key, label: &str) -> Result<bool> {
+        let saved = self.state.save_peer(peer, label);
+        if !matches!(saved, Ok(_) | Err(PEER_CONFLICT)) {
+            self.stop();
+            return Err(STOPPED);
         }
+        saved
     }
 
     fn stop(&mut self) {

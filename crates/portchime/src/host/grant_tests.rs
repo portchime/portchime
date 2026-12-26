@@ -40,8 +40,7 @@ impl Desktop {
         .unwrap();
         let route = UdpSocket::bind(LOCAL).unwrap().local_addr().unwrap();
         let policy = run(&mut lab, route);
-        let (host, guest) = lab.codes().await;
-        tokio::try_join!(host.confirm(true), guest.confirm(true)).unwrap();
+        lab.pair().await;
         let client = lab.client.client();
         let host = client.state.confirmed_peer("laptop").unwrap().unwrap();
         assert!(host == *lab.host.key.public().as_bytes());
@@ -443,7 +442,7 @@ async fn a_grant_request_that_carries_a_key_is_refused() {
 }
 
 #[tokio::test]
-async fn pending_retry_and_old_grant_prompt_cannot_undo_unpair_or_revoke() {
+async fn an_attempt_in_progress_and_an_old_grant_prompt_cannot_undo_unpair_or_revoke() {
     timeout(LIMIT, async {
         let mut d = Desktop::new().await;
         let connection = d.connect().await;
@@ -452,10 +451,11 @@ async fn pending_retry_and_old_grant_prompt_cannot_undo_unpair_or_revoke() {
         desktop::revoke(d.dir(), "phone", "code").unwrap();
         assert!(desktop::allow(d.dir(), "phone", "code", token).is_err());
         denied(&connection, code).await;
-        let (host, guest) = d.lab.codes().await;
+        let (host, mut guest) = d.lab.compare().await;
+        guest.approves().await;
         assert_eq!(desktop::unpair(d.dir(), "phone"), Ok(true));
-        let (a, b) = tokio::join!(host.confirm(true), guest.confirm(true));
-        assert!(a.is_err() && b.is_err());
+        assert!(host.ends().await.is_err());
+        assert_eq!(guest.ends().await, Err(Ending::OtherCancelled));
         d.lab.stop();
         assert!(d.lab.host.peers().is_empty());
     })
@@ -470,14 +470,7 @@ async fn another_paired_key_cannot_use_or_revoke_the_first_devices_grant() {
         let primary = d.connect().await;
         let code = d.grant(&primary, "code").await;
         let other = Device::new(d.lab.root.path(), "other", Path::new(""));
-        let invitation = d.lab.issue();
-        let (a, b) = tokio::try_join!(
-            approve(d.dir(), "other"),
-            start(other.client(), LOCAL, "laptop", invitation)
-        )
-        .unwrap();
-        assert!(a.code() == b.code());
-        tokio::try_join!(a.confirm(true), b.confirm(true)).unwrap();
+        d.lab.pair_with(&other, "other").await;
         let endpoint = Endpoint::bind(other.key, d.lab.host.key.public(), Route::Direct(LOCAL))
             .await
             .unwrap();
@@ -494,6 +487,73 @@ async fn another_paired_key_cannot_use_or_revoke_the_first_devices_grant() {
         assert!(desktop::unpair(d.dir(), "other").unwrap());
         peer.closed().await;
         active.exchange(b"still", b"ok").await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pairing_supplies_the_device_for_grants_forwards_restarts_and_revokes() {
+    timeout(Duration::from_secs(20), async {
+        let mut d = Desktop::new().await;
+        let session = d.connect().await;
+        assert!(list(&session, None).await.is_empty());
+        let code = d.grant(&session, "code").await;
+        let mut live = Active::open(&session, code, &d.code).await;
+        live.exchange(b"hey", b"ok").await;
+        // Pairing the same devices again leaves the open forward alone.
+        let (line, known) = d.lab.pair().await;
+        assert_eq!(line, "Paired with phone. Existing access has not changed.");
+        assert!(known);
+        live.exchange(b"still", b"ok").await;
+
+        d.restart();
+        let session = d.connect().await;
+        let mut live = Active::open(&session, code, &d.code).await;
+        live.exchange(b"again", b"ok").await;
+        assert_eq!(desktop::revoke(d.dir(), "phone", "code"), Ok(true));
+        closed(&mut live.2).await;
+        denied(&session, code).await;
+        d.restart();
+        denied(&d.connect().await, code).await;
+        quiet(&d.code).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_upgrade_from_version_4_keeps_the_device_and_its_grant() {
+    timeout(Duration::from_secs(20), async {
+        let mut d = Desktop::new().await;
+        let code = d.grant(&d.connect().await, "code").await;
+        d.lab.stop();
+        // Version 5 only adds this table.
+        let previous = "DROP TABLE pairing_attempts; PRAGMA user_version = 4;";
+        let saved = [d.lab.host.peers(), d.lab.client.peers()];
+        for device in [&d.lab.host, &d.lab.client] {
+            device.db().execute_batch(previous).unwrap();
+        }
+
+        d.policy = run(&mut d.lab, d.route);
+        let pinned = d.lab.client.client().state.confirmed_peer("laptop");
+        assert_eq!(pinned, Ok(Some(*d.lab.host.key.public().as_bytes())));
+        let session = d.connect().await;
+        assert!(list(&session, None).await == [(code, "code".to_owned())]);
+        let mut live = Active::open(&session, code, &d.code).await;
+        live.exchange(b"hey", b"ok").await;
+        assert!(d.lab.pair().await.1);
+        assert!(list(&session, None).await == [(code, "code".to_owned())]);
+        assert_eq!(desktop::revoke(d.dir(), "phone", "code"), Ok(true));
+        denied(&session, code).await;
+        d.lab.stop();
+        assert!(saved == [d.lab.host.peers(), d.lab.client.peers()]);
+        for device in [&d.lab.host, &d.lab.client] {
+            let version = device
+                .db()
+                .query_row("PRAGMA user_version", [], |row| row.get(0));
+            assert_eq!(version, Ok(5));
+        }
     })
     .await
     .unwrap();
@@ -856,9 +916,12 @@ mod profile {
 
             let worker = thread::spawn(move || first.serve());
             assert_eq!(status(&a.dir).unwrap().services, 1);
-            let invitation = Invitation::parse(&invite(&a.dir, IP).unwrap(), IP).unwrap();
-            assert_ne!(invitation.address, here);
-            cancel(&a.dir).unwrap();
+            // Without --bind, a code uses the same network as the sessions.
+            let mut host = show_code(&a, "phone", None);
+            let (_, address) = offer(&mut host).await;
+            assert!(address.ip() == here.ip() && address != here);
+            host.interrupts();
+            host.ends().await.unwrap_err();
             write_config(&path, listen);
             assert_eq!(desktop::apply(&a.dir), Err(desktop::UNAPPLIED));
             write_config(&path, local.local_addr().unwrap());

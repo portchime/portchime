@@ -12,6 +12,26 @@ object ClientValidation {
 
     fun isValidHostLabel(label: String): Boolean = LABEL_REGEX.matches(label)
 
+    fun isValidPairingLabel(label: String): Boolean {
+        if (!isValidHostLabel(label)) return false
+        // A misplaced code must never become a saved name, even with separators.
+        val digits = label.filter { it.isDigit() }
+        return label.any { it.isLetter() } || digits.length != 10 || !digits.startsWith('0')
+    }
+
+    /** Mirrors enrollment::code so a typo can be corrected without leaving the form. */
+    fun pairingDigits(input: String): String? {
+        if (input.length > 64) return null
+        val digits = input.replace(" ", "")
+        if (digits.length != 10 || digits[0] != '0' || digits.any { it !in '0'..'9' }) return null
+        var sum = 0
+        for ((index, digit) in digits.withIndex()) {
+            val value = digit.digitToInt() * if (index % 2 == 0) 2 else 1
+            sum += if (value > 9) value - 9 else value
+        }
+        return digits.takeIf { sum % 10 == 0 }
+    }
+
     fun isValidPublicKeyHex(hex: String): Boolean = PUBLIC_KEY_HEX_REGEX.matches(hex)
 
     /**
@@ -58,11 +78,6 @@ object ClientValidation {
         }
         val port = parsePort(portText) ?: return false
         return port in 1..65535 && isValidNumericIp(host)
-    }
-
-    fun formatSocketAddress(ip: String, port: Int): String {
-        val trimmed = ip.trim()
-        return if (trimmed.contains(':')) "[$trimmed]:$port" else "$trimmed:$port"
     }
 
     fun isValidRelayUrl(raw: String): Boolean {

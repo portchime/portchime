@@ -28,6 +28,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,7 +79,7 @@ fun QrScannerView(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "Camera permission is required to scan the invitation QR code from your Mac.",
+                    text = "Camera permission is required to scan the QR code from your Mac.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
@@ -104,6 +105,7 @@ fun QrScannerView(
         return
     }
 
+    val deliver by rememberUpdatedState(onScanned)
     val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context) }
 
@@ -132,7 +134,7 @@ fun QrScannerView(
                         if (!disposed.get() && delivered.compareAndSet(false, true)) {
                             ContextCompat.getMainExecutor(context).execute {
                                 if (!disposed.get()) {
-                                    onScanned(text)
+                                    deliver(text)
                                 }
                             }
                         }
@@ -149,7 +151,7 @@ fun QrScannerView(
                     boundAnalysis = analysis
                 } catch (_: Exception) {
                     if (!disposed.get()) {
-                        cameraError = "Could not open camera. Switch to manual invitation entry below."
+                        cameraError = "Could not open camera. Tap Enter code to type the code and address."
                     }
                 }
             },
