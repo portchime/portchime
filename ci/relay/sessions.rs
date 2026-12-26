@@ -43,7 +43,7 @@ impl Lab {
             directory: Directory::new(),
             key: SecretKey::generate(),
             client: SecretKey::generate(),
-            udp: udp_address(),
+            udp: fixed_address(),
             code: Target::bind(local()).await.unwrap(),
             web: Target::bind(local()).await.unwrap(),
         }
@@ -70,8 +70,7 @@ impl Lab {
     }
 
     fn open(&self, relay: relay_tests::Relay) -> Forwards {
-        let port = || TcpListener::bind(local()).unwrap().local_addr().unwrap();
-        let services = [("code".to_owned(), port()), ("web".to_owned(), port())];
+        let services = ["code", "web"].map(|name| (name.to_owned(), fixed_address()));
         let ports = [services[0].1, services[1].1];
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
