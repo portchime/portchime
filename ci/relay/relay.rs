@@ -13,6 +13,7 @@ use rustls::crypto::SupportedKxGroup;
 use rustls::pki_types::CertificateDer;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use support::*;
 use tokio::time::{Instant, sleep, timeout};
@@ -234,8 +235,20 @@ async fn relay_failure_does_not_probe_cleartext_http() {
     relay.server.shutdown().await.unwrap();
 }
 
-fn udp_address() -> SocketAddr {
-    UdpSocket::bind(local()).unwrap().local_addr().unwrap()
+/// An address for a host or a listener that starts later, or that comes back on
+/// the same port. macOS picks UDP ports at random, so a port that it chose and that
+/// is free again can go to another test in the meantime. This stays below the ports
+/// that macOS (from 49152) and Linux (from 32768) assign. Tests in other processes
+/// start somewhere else.
+fn fixed_address() -> SocketAddr {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let next = std::process::id() * 16 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let address = SocketAddr::new(local().ip(), 20_000 + (next % 10_000) as u16);
+        if UdpSocket::bind(address).is_ok() && TcpListener::bind(address).is_ok() {
+            return address;
+        }
+    }
 }
 
 async fn wait_for_relay(host: &relay_tests::Host, connected: bool) {
@@ -256,7 +269,7 @@ async fn anywhere_host_accepts_direct_while_offline_and_recovers_twice() {
         let host_key = SecretKey::generate();
         let client_key = SecretKey::generate();
         let (host_id, client_id) = (host_key.public(), client_key.public());
-        let udp = udp_address();
+        let udp = fixed_address();
         let mut host = timeout(
             Duration::from_secs(2),
             fixture.host(host_key, client_id, udp),
@@ -329,7 +342,7 @@ async fn anywhere_moves_from_relay_to_direct() {
         let fixture = relay.fixture();
         let (a, b) = (SecretKey::generate(), SecretKey::generate());
         let (client_id, host_id) = (a.public(), b.public());
-        let mut host = fixture.host(b, client_id, udp_address()).await.unwrap();
+        let mut host = fixture.host(b, client_id, fixed_address()).await.unwrap();
         wait_for_relay(&host, true).await;
         let client = fixture.client(a, host_id, Some(local())).await.unwrap();
         // The client gets just the relay URL. Both peers have to learn the
