@@ -168,19 +168,24 @@ pub mod desktop {
         }
 
         /// Disappears without closing its sessions, like a crashed computer.
-        /// Iroh's own tasks can hold the socket for a few milliseconds longer,
-        /// and a replacement host needs the same port.
         pub async fn crash(self) {
             self.task.abort();
             let _ = self.task.await;
-            while std::net::UdpSocket::bind(self.bind).is_err() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+            released(self.bind).await;
         }
 
         pub async fn stop(self) {
             self.stop.send(()).unwrap();
             self.task.await.unwrap();
+            released(self.bind).await;
+        }
+    }
+
+    /// Iroh's own tasks can hold the socket for a few milliseconds after a host is
+    /// gone, and a replacement host needs the same port.
+    async fn released(bind: SocketAddr) {
+        while std::net::UdpSocket::bind(bind).is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
 
